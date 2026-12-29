@@ -25,7 +25,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::bots::MusicBotSettings;
+use crate::{bots::MusicBotSettings, voice::Wanted};
 
 /// In percent. The steps in between are up to the page.
 pub const MIN_ZOOM: u32 = 70;
@@ -46,11 +46,24 @@ pub struct Settings {
 	/// The name of a camera. Nothing means the first one that works.
 	pub camera: Option<String>,
 	pub screen: ScreenSettings,
-	/// Also share what the computer plays.
-	pub screen_sound: bool,
+	/// What the others hear while they see our screen.
+	pub shared_sound: SharedSound,
+	/// The names of the programs that were chosen for that. They stay here while something else is chosen.
+	pub shared_programs: Vec<String>,
 	pub keys: KeySettings,
 	pub notifications: NotificationSettings,
 	pub music_bot: MusicBotSettings,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SharedSound {
+	Nothing,
+	/// Only some programs. Nobody hears anything by accident with this.
+	#[default]
+	Chosen,
+	/// All programs, but not the call.
+	Everything,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -202,7 +215,8 @@ impl Default for Settings {
 			sound: SoundSettings::default(),
 			camera: None,
 			screen: ScreenSettings::default(),
-			screen_sound: true,
+			shared_sound: SharedSound::default(),
+			shared_programs: Vec::new(),
 			keys: KeySettings::default(),
 			notifications: NotificationSettings::default(),
 			music_bot: MusicBotSettings::default(),
@@ -284,6 +298,16 @@ impl Settings {
 		let Some(path) = path() else { return };
 		if let Err(e) = save_to(&path, self) {
 			tracing::error!("Could not save the settings to {}: {e}", path.display());
+		}
+	}
+
+	/// Which programs others should hear with our screen, if any.
+	pub fn wanted_sound(&self) -> Option<Wanted> {
+		match self.shared_sound {
+			SharedSound::Nothing => None,
+			SharedSound::Chosen if self.shared_programs.is_empty() => None,
+			SharedSound::Chosen => Some(Wanted::Only(self.shared_programs.clone())),
+			SharedSound::Everything => Some(Wanted::Everything),
 		}
 	}
 
@@ -394,7 +418,7 @@ mod tests {
 		assert_eq!(screen.max_height, Some(1080));
 		assert!(settings.sound.noise_suppression && settings.notifications.messages);
 
-		assert!(settings.screen_sound && settings.keys.everywhere);
+		assert!(settings.wanted_sound().is_none() && settings.keys.everywhere);
 
 		// This was off by default once, and only a choice made since then counts.
 		fs::write(&path, r#"{"keys": {"everywhere": false}}"#).unwrap();

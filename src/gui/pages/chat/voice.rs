@@ -134,11 +134,15 @@ fn controls(view: &View, ui: &mut UiContext, key: WidgetKey, call: &Call, size: 
 		true => PhosphorIcon::VideoCamera,
 		false => PhosphorIcon::VideoCameraSlash,
 	};
+	let screen = match call.screen {
+		true => Action::ToggleScreen,
+		false => Action::OpenShare,
+	};
 	let buttons = [
 		(microphone, off(calls.is_muted()), Action::ToggleMute),
 		(ear, off(calls.is_deaf()), Action::ToggleDeaf),
 		(camera, on(call.camera), Action::ToggleCamera),
-		(PhosphorIcon::Monitor, on(call.screen), Action::ToggleScreen),
+		(PhosphorIcon::Monitor, on(call.screen), screen),
 		(PhosphorIcon::PhoneDisconnect, Look::Red, Action::LeaveCall),
 	];
 	for (i, (icon, look, action)) in buttons.into_iter().enumerate() {
@@ -535,6 +539,18 @@ fn tile_box(
 		let tp = theme.tp_regular(FONT_SIZE_SM).color(theme.text_secondary);
 		let text = ui.label(wk!([key]), &text, &tp).center().build();
 		ui.add_child(holder, text);
+		if is_ours {
+			let sound = (ButtonBuilder::new())
+				.style(ButtonStyle::Secondary)
+				.size(ButtonSize::Small)
+				.label(Some(&t!("share.change")))
+				.anchorigin(uing::Anchor::CENTER)
+				.build(ui, theme, wk!([key]));
+			if sound.l_clicked() {
+				view.act(Action::OpenShare);
+			}
+			ui.add_child(holder, sound);
+		}
 		if call.is_some() && !is_ours && !is_watching {
 			let watch = (ButtonBuilder::new())
 				.size(ButtonSize::Small)

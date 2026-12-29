@@ -249,8 +249,10 @@ settings:
   prefer_about: If the connection or the computer is too slow, the first one stays sharp, and the second one stays smooth.
   bitrate: Bitrate, at most
   bitrate_about: More looks better, but needs a faster upload. If the connection can't do it, it goes lower by itself.
-  screen_sound: Share the sound too
-  screen_sound_about: Others also hear what your computer plays, except for the call itself. It's the sound of all programs, even if you only share one window.
+  screen_sound: What the others hear
+  sound_nothing: Only you hear your apps.
+  sound_chosen: "The others hear these apps: %{names}."
+  sound_everything: The others hear all your apps, but not the call itself.
 
   busy: Your status is "Do not disturb", so there are no notifications right now.
   messages: Show new messages
@@ -268,6 +270,22 @@ settings:
 
   zoom: Zoom
   zoom_about: Ctrl and +, − or 0 work everywhere in Fluster.
+
+share:
+  title: Share your screen
+  title_sharing: What the others hear
+  about: Which apps should the others hear?
+  nothing: No sound
+  nothing_about: The others only see your screen.
+  chosen: Only some apps
+  chosen_about: Apps show up here once they play something.
+  everything: All apps
+  everything_about: Also other voice chats that you are in. Only the sound of this call is left out.
+  quiet: quiet right now
+  change: Choose what they hear
+  start: Choose a screen
+  cancel: Cancel
+  done: Done
 
 keys:
   title: Keys

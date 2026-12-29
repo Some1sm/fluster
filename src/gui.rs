@@ -48,7 +48,7 @@ use crate::{
 	session,
 	settings::{KeyAction, Settings},
 	store::{Page, Store},
-	voice::KeySource,
+	voice::{KeySource, Programs},
 };
 pub use context::*;
 
@@ -194,6 +194,9 @@ impl MainScene {
 			state.on_event(event, ui, renderer);
 		}
 		(state.videos).start_frame(ui, renderer, &state.chat.frames());
+		if (state.chat.share.as_ref()).is_some_and(Programs::has_changed) {
+			state.settle_frames = SETTLE_FRAMES;
+		}
 		if state.settle_frames > 0 {
 			state.settle_frames -= 1;
 			ui.request_next_frame();
@@ -527,6 +530,11 @@ impl SceneState {
 		}
 
 		let chat = &mut self.chat;
+		if chat.share.is_some() && key_event.logical_key == Key::Named(NamedKey::Escape) {
+			chat.share = None;
+			self.settle_frames = SETTLE_FRAMES;
+			return true;
+		}
 		if chat.fullscreen.is_some() && key_event.logical_key == Key::Named(NamedKey::Escape) {
 			chat.fullscreen = None;
 			self.settle_frames = SETTLE_FRAMES;

@@ -62,6 +62,7 @@ pub use audio::{Ringtone, SoundDevice, SoundTest, TestPhase};
 use capture::{Capture, CaptureEvent, Source};
 pub use processing::{KeySource, TalkKey};
 use screen_sound::ScreenSound;
+pub use screen_sound::{Programs, Wanted};
 
 mod audio;
 mod camera;
@@ -532,21 +533,27 @@ impl Call {
 
 	/// Start or stop to send what the computer plays, whatever fits to the settings.
 	async fn update_screen_sound(&mut self) {
-		let is_wanted = self.settings.screen_sound;
+		let wanted = self.settings.wanted_sound();
 		// It starts when the picture does, and not while the person still looks for the right window.
 		let Some(sending) = self.captures[1].as_mut().filter(|sending| sending.track.is_some()) else {
 			return;
 		};
-		if is_wanted == sending.sound.is_some() {
-			return;
-		}
-		if let Some((sound, track)) = sending.sound.take() {
-			drop(sound);
-			return self.unpublish(Some(track)).await;
-		}
+		let wanted = match (wanted, sending.sound.take()) {
+			(None, None) => return,
+			(Some(wanted), Some((sound, track))) => {
+				sound.change(wanted);
+				sending.sound = Some((sound, track));
+				return;
+			}
+			(None, Some((sound, track))) => {
+				drop(sound);
+				return self.unpublish(Some(track)).await;
+			}
+			(Some(wanted), None) => wanted,
+		};
 
 		let source = screen_sound::new_source();
-		let problem = match ScreenSound::start(source.clone()) {
+		let problem = match ScreenSound::start(source.clone(), wanted) {
 			Ok(sound) => {
 				let track = LocalAudioTrack::create_audio_track("screen sound", RtcAudioSource::Native(source));
 				let options = TrackPublishOptions {

@@ -58,7 +58,8 @@ use crate::{
 	settings::{KeyAction, Settings},
 	store::{Page, Pending, Store},
 	voice::{
-		CameraTest, Engine, Frames, KeySource, Ringtone, StreamId, TalkKey, VoiceCommand, VoiceEvent, list_devices,
+		CameraTest, Engine, Frames, KeySource, Programs, Ringtone, StreamId, TalkKey, VoiceCommand, VoiceEvent,
+		list_devices,
 	},
 };
 
@@ -70,6 +71,7 @@ mod search;
 pub use search::search_key;
 mod settings;
 pub use settings::{BotAction, Bots, Section, SettingsPage, zoom_in, zoom_out};
+mod share;
 mod sidebar;
 mod voice;
 
@@ -141,6 +143,10 @@ pub enum Action {
 	ToggleDeaf,
 	ToggleCamera,
 	ToggleScreen,
+	/// Ask what the others should hear, before the desktop asks what they should see.
+	OpenShare,
+	CloseShare,
+	StartSharing,
 	/// Start or stop to look at someone's screen.
 	Watch(StreamId),
 	/// Cover the whole screen with it, or stop that.
@@ -220,6 +226,8 @@ pub struct ChatState {
 	focused_tile: Option<StreamId>,
 	/// What covers the whole screen.
 	pub fullscreen: Option<StreamId>,
+	/// The dialog about what the others hear, with the programs to choose from.
+	pub share: Option<Programs>,
 	/// Where the mouse is, and since when.
 	mouse: Option<(Vec2, Instant)>,
 	ringtone: Option<Ringtone>,
@@ -353,6 +361,11 @@ pub fn chat(state: &mut SceneState, ui: &mut UiContext) -> WidgetReaction {
 		ui.add_child(root, cover);
 	}
 
+	if let Some(programs) = &view.chat.share {
+		let dialog = share::dialog(&view, ui, programs);
+		ui.add_child(root, dialog);
+	}
+
 	let actions = view.actions.into_inner();
 	let SceneState { store, chat, net, .. } = state;
 	// Keys only count once.
@@ -465,6 +478,9 @@ impl ChatState {
 		if (self.fullscreen.as_ref()).is_some_and(|stream| !watching.is_some_and(|all| all.contains(stream))) {
 			self.fullscreen = None;
 		}
+		if self.calls.current.is_none() {
+			self.share = None;
+		}
 	}
 
 	/// Whether the mouse only is in the way of a picture that covers everything.
@@ -484,7 +500,8 @@ impl ChatState {
 	pub fn change_settings(&mut self, settings: Settings) {
 		let now = &self.settings;
 		let is_for_calls = (settings.sound != now.sound || settings.camera != now.camera)
-			|| (&settings.screen, settings.screen_sound) != (&now.screen, now.screen_sound)
+			|| settings.screen != now.screen
+			|| settings.wanted_sound() != now.wanted_sound()
 			|| settings.notifications.call_sounds != now.notifications.call_sounds;
 		if is_for_calls && let Some(engine) = &self.engine {
 			engine.send(VoiceCommand::Change(Box::new(settings.clone())));
@@ -1155,6 +1172,18 @@ impl ChatState {
 					page.camera_test = None;
 				}
 				let effects = self.calls.toggle_camera();
+				self.carry_out(effects, net);
+			}
+			Action::OpenShare => {
+				// Or what is typed would go to something behind it.
+				ui.focus_on(None);
+				let events = net.event_sender();
+				self.share = Some(Programs::watch(move || events.wake()));
+			}
+			Action::CloseShare => self.share = None,
+			Action::StartSharing => {
+				self.share = None;
+				let effects = self.calls.toggle_screen();
 				self.carry_out(effects, net);
 			}
 			Action::ToggleScreen => {

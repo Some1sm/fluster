@@ -46,7 +46,7 @@ use crate::{
 	net::{desktop::DesktopKeys, types::Status},
 	settings::{
 		Codec, KeyAction, MAX_BITRATE, MAX_NOISE_STRENGTH, MAX_VOLUME, MAX_ZOOM, MIN_BITRATE, MIN_ZOOM, NoiseFilter,
-		Settings, SoundSettings, VoiceMode,
+		Settings, SharedSound, SoundSettings, VoiceMode,
 	},
 	voice::{CameraTest, Devices, Ringtone, SoundTest, StreamId, TestPhase},
 };
@@ -1152,9 +1152,15 @@ impl Content<'_> {
 		self.note(ui, wk!(), &t!("settings.bitrate_about"), color);
 
 		self.divider(ui, wk!());
-		let (name, about) = (t!("settings.screen_sound"), t!("settings.screen_sound_about"));
-		let is_on = self.switch(ui, wk!(), &name, &about, self.settings().screen_sound);
-		self.change(|settings| settings.screen_sound = is_on);
+		self.heading(ui, wk!(), &t!("settings.screen_sound"));
+		let settings = self.settings();
+		let about = match settings.shared_sound {
+			SharedSound::Everything => t!("settings.sound_everything"),
+			_ if settings.wanted_sound().is_none() => t!("settings.sound_nothing"),
+			_ => t!("settings.sound_chosen", names => settings.shared_programs.join(", ")),
+		};
+		self.note(ui, wk!(), &about, color);
+		self.button(ui, wk!(), PhosphorIcon::Monitor, &t!("share.change"), Action::OpenShare);
 	}
 
 	fn notifications(&self, ui: &mut UiContext) {
