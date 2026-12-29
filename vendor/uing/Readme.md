@@ -7,4 +7,5 @@ What is different:
 
 - What is typed into text inputs has the size that the scale factor asks for, and the cursor, the selection and the
   mouse fit to it. Before, it always had the size for a scale of 100 %.
+- Images that have their real size are drawn exactly on the pixels of the screen.
 - `UiContext::copy_to_clipboard` copies any text, not only what is selected.

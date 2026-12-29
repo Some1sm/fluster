@@ -35,7 +35,7 @@ pub const MAX_VOLUME: u32 = 200;
 pub const MAX_NOISE_STRENGTH: u32 = 4;
 /// For shared screens, in kilobits per second.
 pub const MIN_BITRATE: u32 = 500;
-pub const MAX_BITRATE: u32 = 20_000;
+pub const MAX_BITRATE: u32 = 100_000;
 pub const MAX_FRAMES_PER_SECOND: u32 = 60;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -30,7 +30,7 @@ use winit::{
 	event::{ElementState, KeyEvent},
 	event_loop::EventLoopProxy,
 	keyboard::{Key, NamedKey},
-	window::{UserAttentionType, Window},
+	window::{Fullscreen, UserAttentionType, Window},
 };
 
 use crate::{
@@ -95,6 +95,8 @@ struct SceneState {
 	settle_frames: u8,
 	/// A key like Shift that is held, as long as nothing else was pressed at the same time.
 	lone_modifier: Option<String>,
+	is_fullscreen: bool,
+	is_mouse_hidden: bool,
 	viewport: Vec2,
 	theme: Theme,
 
@@ -159,6 +161,8 @@ impl MainScene {
 				window,
 				settle_frames: SETTLE_FRAMES,
 				lone_modifier: None,
+				is_fullscreen: false,
+				is_mouse_hidden: false,
 				viewport,
 				theme,
 				logo_128: None,
@@ -189,10 +193,12 @@ impl MainScene {
 			ui.request_next_frame();
 		}
 
-		match state.page_id {
+		let page = match state.page_id {
 			PageId::Login => pages::login::login(state, ui, renderer),
 			PageId::Chat => pages::chat::chat(state, ui),
-		}
+		};
+		state.update_window();
+		page
 	}
 }
 
@@ -386,6 +392,20 @@ impl SceneState {
 		self.on_button(ui, &name, (is_pressed, key_event.repeat), is_writing)
 	}
 
+	/// Cover the whole screen if something wants that, and hide the mouse if it's in the way.
+	fn update_window(&mut self) {
+		let is_fullscreen = self.page_id == PageId::Chat && self.chat.fullscreen.is_some();
+		let is_mouse_hidden = is_fullscreen && self.chat.is_mouse_idle();
+		if is_fullscreen != self.is_fullscreen {
+			self.is_fullscreen = is_fullscreen;
+			(self.window).set_fullscreen(is_fullscreen.then_some(Fullscreen::Borderless(None)));
+		}
+		if is_mouse_hidden != self.is_mouse_hidden {
+			self.is_mouse_hidden = is_mouse_hidden;
+			self.window.set_cursor_visible(!is_mouse_hidden);
+		}
+	}
+
 	/// Returns whether this was all it means.
 	fn on_button(
 		&mut self,
@@ -499,6 +519,11 @@ impl SceneState {
 		}
 
 		let chat = &mut self.chat;
+		if chat.fullscreen.is_some() && key_event.logical_key == Key::Named(NamedKey::Escape) {
+			chat.fullscreen = None;
+			self.settle_frames = SETTLE_FRAMES;
+			return true;
+		}
 		if chat.settings_page.is_some() && key_event.logical_key == Key::Named(NamedKey::Escape) {
 			chat.close_settings();
 			return true;

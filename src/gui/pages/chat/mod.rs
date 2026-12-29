@@ -31,7 +31,7 @@ use std::{
 use rust_i18n::t;
 use uing::{
 	TextInputAction, UiContext, WidgetId, WidgetKeyHash, WidgetReaction,
-	glam::Vec4,
+	glam::{Vec2, Vec4},
 	prelude::{FILL, HUG_ROUND},
 	wk,
 };
@@ -78,6 +78,8 @@ const TYPING_INTERVAL: Duration = Duration::from_secs(8);
 const TOAST_DURATION: Duration = Duration::from_secs(8);
 /// Two presses of the same key in this time are one that both the window and the desktop have seen.
 const SAME_PRESS: Duration = Duration::from_millis(200);
+/// In fullscreen, when the mouse stays where it is.
+const HIDE_MOUSE_AFTER: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub enum Connection {
@@ -141,6 +143,8 @@ pub enum Action {
 	ToggleScreen,
 	/// Start or stop to look at someone's screen.
 	Watch(StreamId),
+	/// Cover the whole screen with it, or stop that.
+	Fullscreen(Option<StreamId>),
 	/// Show only this picture, or all of them again.
 	FocusTile(StreamId),
 
@@ -214,6 +218,10 @@ pub struct ChatState {
 	pub calls: Calls,
 	engine: Option<Engine>,
 	focused_tile: Option<StreamId>,
+	/// What covers the whole screen.
+	pub fullscreen: Option<StreamId>,
+	/// Where the mouse is, and since when.
+	mouse: Option<(Vec2, Instant)>,
 	ringtone: Option<Ringtone>,
 	/// The conversation whose call we were told about.
 	ringing: Option<Id>,
@@ -338,6 +346,13 @@ pub fn chat(state: &mut SceneState, ui: &mut UiContext) -> WidgetReaction {
 		}
 	}
 
+	let root = ui.build_widget(wk!()).size_fill().build();
+	ui.add_child(root, window_frame);
+	if let Some(stream) = &view.chat.fullscreen {
+		let cover = voice::fullscreen(&view, ui, stream);
+		ui.add_child(root, cover);
+	}
+
 	let actions = view.actions.into_inner();
 	let SceneState { store, chat, net, .. } = state;
 	// Keys only count once.
@@ -378,7 +393,7 @@ pub fn chat(state: &mut SceneState, ui: &mut UiContext) -> WidgetReaction {
 		net.send(Command::FetchImage(url));
 	}
 
-	window_frame
+	root
 }
 
 /// Bad news goes above everything else.
@@ -441,6 +456,20 @@ impl ChatState {
 		if self.channel.is_some_and(|id| store.channel(id).is_none()) {
 			self.channel = None;
 		}
+
+		let mouse = ui.mouse().pos;
+		if self.mouse.is_none_or(|(pos, _)| pos != mouse) {
+			self.mouse = Some((mouse, Instant::now()));
+		}
+		let watching = self.calls.current.as_ref().map(|call| &call.watching);
+		if (self.fullscreen.as_ref()).is_some_and(|stream| !watching.is_some_and(|all| all.contains(stream))) {
+			self.fullscreen = None;
+		}
+	}
+
+	/// Whether the mouse only is in the way of a picture that covers everything.
+	pub fn is_mouse_idle(&self) -> bool {
+		self.fullscreen.is_some() && self.mouse.is_some_and(|(_, since)| since.elapsed() > HIDE_MOUSE_AFTER)
 	}
 
 	/// Where moving pictures come from: the current call, and the settings page.
@@ -1137,6 +1166,16 @@ impl ChatState {
 				self.carry_out(effects, net);
 				let is_watching = (self.calls.current.as_ref()).is_some_and(|call| call.watching.contains(&stream));
 				self.focused_tile = is_watching.then_some(stream);
+			}
+			Action::Fullscreen(stream) => {
+				// Or what is typed would go to something that nobody can see.
+				ui.focus_on(None);
+				self.mouse = None;
+				if stream.is_some() {
+					// The button is on top of the box, so that was clicked too.
+					self.focused_tile = stream.clone();
+				}
+				self.fullscreen = stream;
 			}
 			Action::FocusTile(stream) => {
 				self.focused_tile = match self.focused_tile.take() {

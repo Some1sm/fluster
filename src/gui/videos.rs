@@ -23,6 +23,7 @@ use std::{cell::RefCell, collections::HashMap};
 use uing::{
 	UiContext,
 	frienderer::{RawImage, Renderer, TextureHandle},
+	glam::Vec2,
 };
 
 use crate::voice::{Frames, StreamId};
@@ -43,8 +44,8 @@ pub struct Videos {
 
 impl Videos {
 	/// Get the current picture to draw. The size is in pixels of the screen.
-	pub fn get(&self, id: &StreamId, max_width: f32, max_height: f32) -> Option<Picture> {
-		let size = (max_width.max(2.0) as u32, max_height.max(2.0) as u32);
+	pub fn get(&self, id: &StreamId, max_size: Vec2) -> Option<Picture> {
+		let size = (max_size.x.max(2.0) as u32, max_size.y.max(2.0) as u32);
 		self.wanted.borrow_mut().insert(id.clone(), size);
 		self.pictures.get(id).copied()
 	}

@@ -29,7 +29,7 @@ small changes, are in [vendor](vendor). Each one has a Readme.md that says what 
 - Communities, channels and direct messages, with unread marks and mention counts, in your own order.
 - Reading and writing messages: history, replies, edits, deleting, reactions, typing indicators.
 - **Voice and video**: voice channels, and calls in direct messages and groups with ringing. With your camera,
-  screen sharing with sound, and watching what others share, all end-to-end encrypted if the server wants that.
+  screen sharing with sound, and watching what others share, also in fullscreen, all end-to-end encrypted if the server wants that.
 - **Sending files**: with the paperclip, by pasting files or a picture, or by dropping them on the window.
 - **Desktop notifications** for messages and calls. They follow the notification settings of your account, and
   you can answer or decline a call right there.
@@ -65,6 +65,8 @@ Calls:
 - The sound that comes with it is the one of all programs, even if you only share one window. The call itself is left
   out. It needs PipeWire or PulseAudio, and can be turned off in the settings, below *Screen sharing*.
 - What others send is played in mono.
+- H.264 is encoded by the graphics card if possible. On a Radeon RX 7900, that made the card's video unit hang in a test
+  with nothing but noise at a very low bitrate, and Fluster crashed. If that happens to you, use another codec.
 
 Files and notifications:
 
@@ -157,7 +159,7 @@ fill it in.
 | <kbd>Ctrl</kbd>+<kbd>V</kbd> | Paste text, files or a picture |
 | <kbd>Ctrl</kbd>+<kbd>F</kbd> | Search |
 | <kbd>Ctrl</kbd>+<kbd>+</kbd>, <kbd>−</kbd> or <kbd>0</kbd> | Zoom in, out, or back to 100 % |
-| <kbd>Esc</kbd> | Cancel a reply or an edit, or close the search or the settings |
+| <kbd>Esc</kbd> | Leave fullscreen, cancel a reply or an edit, or close the search or the settings |
 | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>M</kbd> | In a call: turn the microphone on or off |
 | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>D</kbd> | In a call: turn all sound on or off |
 

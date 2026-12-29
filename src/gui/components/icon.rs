@@ -39,6 +39,8 @@ pub enum PhosphorIcon {
 	Check = 0xe182,
 	Control = 0xeca6,
 	Copy = 0xe1ca,
+	CornersIn = 0xe1ce,
+	CornersOut = 0xe1d0,
 	Ear = 0xe70c,
 	EarSlash = 0xe70e,
 	Eye = 0xe220,

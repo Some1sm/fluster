@@ -24,7 +24,7 @@ use rust_i18n::t;
 use uing::{
 	Anchor, UiContext, WidgetId, WidgetKey, WidgetReaction,
 	components::{ButtonColors, ToggleSwitchColors},
-	glam::Vec4,
+	glam::{Vec4, vec2},
 	parley::FontWeight,
 	prelude::{FILL, HUG_ROUND, fixed},
 	wk,
@@ -1057,8 +1057,10 @@ impl Content<'_> {
 			.border_radius(Vec4::splat(RADIUS_LG))
 			.clip_content()
 			.build();
-		let scale = ui.scale_factor();
-		match view.videos.get(&stream, max_width * scale, max_height * scale) {
+		match view
+			.videos
+			.get(&stream, vec2(max_width, max_height) * ui.scale_factor())
+		{
 			Some(picture) => {
 				let (width, height) = (picture.width as f32, picture.height as f32);
 				let factor = (max_width / width).min(max_height / height);

@@ -22,7 +22,7 @@ use rust_i18n::t;
 use uing::{
 	UiContext, WidgetDim, WidgetKey, WidgetReaction,
 	components::ButtonColors,
-	glam::Vec4,
+	glam::{Vec2, Vec4, vec2},
 	parley::FontWeight,
 	prelude::{FILL, HUG_ROUND, fixed},
 	wk,
@@ -38,8 +38,8 @@ use crate::{
 			button::{ButtonBuilder, ButtonSize, ButtonStyle},
 			icon::{PhosphorIcon, phosphor_icon},
 		},
-		images::fit,
 		theme::*,
+		videos::Picture,
 	},
 	net::types::{Channel, VoiceState},
 	voice::StreamId,
@@ -491,9 +491,11 @@ fn tile_box(
 	let is_ours = call.is_some_and(|call| call.connection.as_ref() == Some(&stream.connection));
 	let is_watching = call.is_some_and(|call| call.watching.contains(stream));
 
-	let scale = ui.scale_factor();
+	// Inside of the border. In fullscreen it's already somewhere else.
+	let inner = vec2(width - 4.0, height - 4.0);
 	let picture = (call.filter(|call| call.streams.contains(stream) && !(is_ours && stream.is_screen)))
-		.and_then(|_| view.videos.get(stream, width * scale, height * scale));
+		.filter(|_| view.chat.fullscreen.as_ref() != Some(stream))
+		.and_then(|_| view.videos.get(stream, inner * ui.scale_factor()));
 
 	let speaking = !stream.is_screen && is_speaking(view, state);
 	let border = if speaking {
@@ -517,17 +519,8 @@ fn tile_box(
 	}
 
 	if let Some(picture) = picture {
-		let (max_width, max_height) = (f64::from(width - 4.0), f64::from(height - 4.0));
-		// It can be smaller than its place, and then it's made bigger.
-		let shape = (f64::from(picture.width) * 1000.0, f64::from(picture.height) * 1000.0);
-		if let Some((width, height)) = fit(shape.0, shape.1, max_width, max_height) {
-			let image = (ui.build_widget(wk!([key])))
-				.size_fixed(width, height)
-				.center()
-				.image(picture.texture)
-				.build();
-			ui.add_child(tile, image);
-		}
+		let image = image(ui, wk!([key]), picture, inner);
+		ui.add_child(tile, image);
 	} else if stream.is_screen {
 		let holder = (ui.build_widget(wk!([key])))
 			.size_hug_round()
@@ -598,8 +591,20 @@ fn tile_box(
 		let corner = (ui.build_widget(wk!([key])))
 			.size_hug_round()
 			.pad_all(SPACING_2)
+			.flex_row(SPACING_2)
 			.top_right()
 			.build();
+		if picture.is_some() {
+			let bigger = (ButtonBuilder::new())
+				.style(ButtonStyle::Secondary)
+				.size(ButtonSize::Small)
+				.icon_start(Some(PhosphorIcon::CornersOut))
+				.build(ui, theme, wk!([key]));
+			if bigger.l_clicked() {
+				view.act(Action::Fullscreen(Some(stream.clone())));
+			}
+			ui.add_child(corner, bigger);
+		}
 		let stop = (ButtonBuilder::new())
 			.style(ButtonStyle::Secondary)
 			.size(ButtonSize::Small)
@@ -614,9 +619,89 @@ fn tile_box(
 	tile
 }
 
+/// A picture that is as big as possible. The space is in units of the interface.
+fn image(ui: &mut UiContext, key: WidgetKey, picture: Picture, space: Vec2) -> WidgetReaction {
+	let scale = ui.scale_factor();
+	let size = shown_size(vec2(picture.width as f32, picture.height as f32), space * scale) / scale;
+	(ui.build_widget(key))
+		.size_fixed(size.x, size.y)
+		.center()
+		.image(picture.texture)
+		.build()
+}
+
+/// How many pixels to use for a picture. Making it just a bit bigger or smaller only makes text blurry, so then it stays
+/// as it is.
+fn shown_size(picture: Vec2, space: Vec2) -> Vec2 {
+	let scale = (space / picture).min_element();
+	match (1.0..1.1).contains(&scale) {
+		true => picture,
+		false => picture * scale,
+	}
+}
+
+/// One stream that covers everything else.
+pub fn fullscreen(view: &View, ui: &mut UiContext, stream: &StreamId) -> WidgetReaction {
+	let cover = (ui.build_widget(wk!()))
+		.size_fill()
+		.color(0x000000ff)
+		.clickable()
+		.clip_content()
+		.build();
+	let space = ui.viewport_size();
+	if let Some(picture) = view.videos.get(stream, space * ui.scale_factor()) {
+		let image = image(ui, wk!(), picture, space);
+		ui.add_child(cover, image);
+	} else {
+		let tp = view.theme.tp_regular(FONT_SIZE_SM).color(WHITE);
+		let text = ui.label(wk!(), &t!("chat.loading"), &tp).center().build();
+		ui.add_child(cover, text);
+	}
+	if view.chat.is_mouse_idle() {
+		return cover;
+	}
+
+	let corner = (ui.build_widget(wk!()))
+		.size_hug_round()
+		.pad_all(SPACING_3)
+		.top_right()
+		.build();
+	let smaller = (ButtonBuilder::new())
+		.style(ButtonStyle::Secondary)
+		.size(ButtonSize::Small)
+		.icon_start(Some(PhosphorIcon::CornersIn))
+		.build(ui, view.theme, wk!());
+	if smaller.l_clicked() {
+		view.act(Action::Fullscreen(None));
+	}
+	ui.add_child(corner, smaller);
+	ui.add_child(cover, corner);
+
+	if let Some(call) = &view.chat.calls.current {
+		let bottom = (ui.build_widget(wk!()))
+			.size_hug_round()
+			.pad_all(SPACING_3)
+			.anchorigin(uing::Anchor::BOTTOM_CENTER)
+			.build();
+		let controls = controls(view, ui, wk!(), call, 44.0);
+		ui.add_child(bottom, controls);
+		ui.add_child(cover, bottom);
+	}
+	cover
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn sizes() {
+		let screen = vec2(2560.0, 1440.0);
+		assert_eq!(shown_size(screen, screen), screen);
+		assert_eq!(shown_size(screen, vec2(2700.0, 1500.0)), screen);
+		assert_eq!(shown_size(screen, vec2(1280.0, 1000.0)), vec2(1280.0, 720.0));
+		assert_eq!(shown_size(vec2(1280.0, 720.0), screen), screen);
+	}
 
 	#[test]
 	fn grids() {

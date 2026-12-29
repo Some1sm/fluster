@@ -108,6 +108,16 @@ impl PeerTransport {
     ) -> EngineResult<()> {
         let mut inner = self.inner.lock().await;
 
+        let mut remote_description = remote_description;
+        if remote_description.sdp_type() == SdpType::Answer {
+            if let Some(start_kbps) = Self::compute_start_bitrate_kbps(inner.max_send_bitrate_bps) {
+                let sdp = Self::start_faster(&remote_description.to_string(), start_kbps);
+                match SessionDescription::parse(&sdp, SdpType::Answer) {
+                    Ok(parsed) => remote_description = parsed,
+                    Err(e) => log::warn!("Failed to parse the changed answer, using the original: {e}"),
+                }
+            }
+        }
         self.peer_connection.set_remote_description(remote_description).await?;
 
         for ic in inner.pending_candidates.drain(..) {
@@ -155,7 +165,41 @@ impl PeerTransport {
             return None;
         }
 
-        Some(start_kbps.min(ultimate_kbps))
+        // Changed for Fluster: not more than what most connections can do. From there, it gets faster quickly.
+        Some(start_kbps.min(10_000))
+    }
+
+    /// Added for Fluster. What counts for sending is what the answer of the server says, and the changes to our offer
+    /// don't come back for every codec. Without this, a video starts with 0.3 Mbit/s and only slowly gets better.
+    fn start_faster(sdp: &str, start_kbps: u32) -> String {
+        const CODECS: [&str; 5] = ["VP8/", "VP9/", "AV1/", "H264/", "H265/"];
+        const NAME: &str = "x-google-start-bitrate=";
+
+        let video_id = |line: &str| {
+            let (id, codec) = line.strip_prefix("a=rtpmap:")?.split_once(' ')?;
+            CODECS.iter().any(|name| codec.starts_with(name)).then(|| id.to_string())
+        };
+        let ids: Vec<String> = sdp.lines().filter_map(video_id).collect();
+        let has_parameters = |id: &str| sdp.lines().any(|line| line.starts_with(&format!("a=fmtp:{id} ")));
+
+        let mut out = Vec::new();
+        for line in sdp.lines() {
+            let parameters = line.strip_prefix("a=fmtp:").and_then(|rest| rest.split_once(' '));
+            match parameters {
+                Some((id, parameters)) if ids.iter().any(|video| video == id) => {
+                    let mut all: Vec<String> =
+                        parameters.split(';').filter(|p| !p.trim().starts_with(NAME)).map(String::from).collect();
+                    all.push(format!("{NAME}{start_kbps}"));
+                    out.push(format!("a=fmtp:{id} {}", all.join(";")));
+                }
+                _ => out.push(line.to_string()),
+            }
+            // Some have no parameters at all.
+            if let Some(id) = video_id(line).filter(|id| !has_parameters(id)) {
+                out.push(format!("a=fmtp:{id} {NAME}{start_kbps}"));
+            }
+        }
+        out.join("\r\n") + "\r\n"
     }
 
     /// Munge SDP to change a=inactive to a=recvonly for audio m-lines in single PC mode
@@ -420,6 +464,20 @@ impl PeerTransport {
 #[cfg(test)]
 mod tests {
     use super::PeerTransport;
+
+    #[test]
+    fn every_video_starts_faster() {
+        let sdp = "a=rtpmap:111 opus/48000/2\r\na=fmtp:111 stereo=1\r\na=rtpmap:96 VP8/90000\r\n\
+                   a=rtpmap:97 rtx/90000\r\na=fmtp:97 apt=96\r\na=rtpmap:125 H264/90000\r\n\
+                   a=fmtp:125 x-google-start-bitrate=5;packetization-mode=1\r\n";
+        let expected = "a=rtpmap:111 opus/48000/2\r\na=fmtp:111 stereo=1\r\na=rtpmap:96 VP8/90000\r\n\
+                        a=fmtp:96 x-google-start-bitrate=700\r\n\
+                        a=rtpmap:97 rtx/90000\r\na=fmtp:97 apt=96\r\na=rtpmap:125 H264/90000\r\n\
+                        a=fmtp:125 packetization-mode=1;x-google-start-bitrate=700\r\n";
+        let kbps = PeerTransport::compute_start_bitrate_kbps(Some(1_000_000)).unwrap();
+        assert_eq!(PeerTransport::start_faster(sdp, kbps), expected);
+        assert_eq!(PeerTransport::compute_start_bitrate_kbps(Some(100_000_000)), Some(10_000));
+    }
 
     #[test]
     fn no_vp9_or_av1_is_noop() {

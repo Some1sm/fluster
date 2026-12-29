@@ -1108,7 +1108,17 @@ impl UiContext {
 								}
 							}
 						} else {
-							size = solved_rect.size;
+							// If it's meant to have its real size, use exactly the pixels of the screen. Otherwise it
+							// gets blurry when the scale factor isn't a whole number.
+							let pixels = self.image_sizes[&image.handle].as_vec2();
+							let is_real_size = image.uv_size == Vec2::ONE
+								&& (solved_rect.size * scale_factor - pixels).abs().max_element() < 1.0;
+							if is_real_size {
+								pos = (pos * scale_factor).round() / scale_factor;
+								size = pixels / scale_factor;
+							} else {
+								size = solved_rect.size;
+							}
 							uv_pos = image.uv_pos;
 							uv_size = image.uv_size;
 						}
