@@ -64,7 +64,6 @@ Calls:
   to share.
 - The sound that comes with it is the one of all programs, even if you only share one window. The call itself is left
   out. It needs PipeWire or PulseAudio, and can be turned off in the settings, below *Screen sharing*.
-- What others send is played in mono.
 - H.264 is encoded by the graphics card if possible. On a Radeon RX 7900, that made the card's video unit hang in a test
   with nothing but noise at a very low bitrate, and Fluster crashed. If that happens to you, use another codec.
 

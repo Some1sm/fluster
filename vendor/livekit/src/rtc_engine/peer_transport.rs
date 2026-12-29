@@ -140,7 +140,13 @@ impl PeerTransport {
         options: AnswerOptions,
     ) -> EngineResult<SessionDescription> {
         self.set_remote_description(offer).await?;
-        let answer = self.peer_connection().create_answer(options).await?;
+        let mut answer = self.peer_connection().create_answer(options).await?;
+        // Added for Fluster: what we receive is only stereo if we say that we want that.
+        let sdp = Self::munge_stereo_for_audio(&answer.to_string());
+        match SessionDescription::parse(&sdp, answer.sdp_type()) {
+            Ok(parsed) => answer = parsed,
+            Err(e) => log::warn!("Failed to parse the stereo answer, using the original: {e}"),
+        }
         self.peer_connection().set_local_description(answer.clone()).await?;
 
         Ok(answer)

@@ -10,5 +10,7 @@ What is different:
   after it had to use the codec of the first one, no matter what was chosen for them.
 - `TrackPublishOptions` has `stereo`, and `publish_track` tells the server about it. Without that, the server answers in
   a way that turns everything into mono.
+- Sound is received in stereo (`create_anwser` in `src/rtc_engine/peer_transport.rs`). Before, everything was turned into
+  mono.
 - Videos start with up to 10 Mbit/s, or 70 % of what is allowed, with every codec (`start_faster` in
   `src/rtc_engine/peer_transport.rs`). Before, VP8 and H.264 started with 0.3 Mbit/s and needed minutes to look good.
