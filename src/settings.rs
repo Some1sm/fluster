@@ -25,6 +25,8 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
+use crate::bots::MusicBotSettings;
+
 /// In percent. The steps in between are up to the page.
 pub const MIN_ZOOM: u32 = 70;
 pub const MAX_ZOOM: u32 = 160;
@@ -44,6 +46,7 @@ pub struct Settings {
 	pub camera: Option<String>,
 	pub screen: ScreenSettings,
 	pub notifications: NotificationSettings,
+	pub music_bot: MusicBotSettings,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -101,6 +104,7 @@ impl Default for Settings {
 			camera: None,
 			screen: ScreenSettings::default(),
 			notifications: NotificationSettings::default(),
+			music_bot: MusicBotSettings::default(),
 		}
 	}
 }
@@ -174,6 +178,7 @@ fn load_from(path: &Path) -> Option<Settings> {
 	screen.max_height = screen.max_height.map(|height| height.max(240));
 	screen.frames_per_second = screen.frames_per_second.clamp(1, MAX_FRAMES_PER_SECOND);
 	screen.bitrate = screen.bitrate.clamp(MIN_BITRATE, MAX_BITRATE);
+	settings.music_bot.clamp();
 	Some(settings)
 }
 

@@ -1944,6 +1944,28 @@ impl UiContext {
 		}
 	}
 
+	/// Copy something that isn't selected anywhere. Returns whether that worked.
+	///
+	/// Clipboard managers are asked not to remember a secret.
+	pub fn copy_to_clipboard(&mut self, text: &str, is_secret: bool) -> bool {
+		let Some(clipboard) = &mut self.clipboard else { return false };
+		let set = clipboard.set();
+		#[cfg(target_os = "linux")]
+		let set = match is_secret {
+			true => arboard::SetExtLinux::exclude_from_history(set),
+			false => set,
+		};
+		#[cfg(not(target_os = "linux"))]
+		let _ = is_secret;
+		match set.text(text) {
+			Ok(()) => true,
+			Err(e) => {
+				tracing::error!("Cannot copy to clipboard: {e}");
+				false
+			}
+		}
+	}
+
 	/// Process a text input action.
 	///
 	/// `uing` is keyboard-shortcut-agnostic, you are responsible for matching

@@ -163,6 +163,7 @@ settings:
   default_device: Same as the desktop
   default_camera: The first one that works
   device_missing: Not connected. Using the default until it's back
+  choice_missing: It is gone. Choose another one
   microphone: Microphone
   microphone_volume: Microphone volume
   test_microphone: Test the microphone
@@ -217,3 +218,72 @@ settings:
 
   zoom: Zoom
   zoom_about: Ctrl and +, − or 0 work everywhere in Fluster.
+
+bots:
+  title: Bots
+  about: Everything to set up a bot, for example the music bot. The website isn't needed for it.
+  busy: One moment…
+  retry: Try again
+
+  yours: Your bots
+  none: You have none yet. Make one here.
+  name: Name of a new bot
+  create: Create
+  no_name: Give it a name first.
+  created: "%{name} is ready. Now add it to a community."
+
+  token: "Token of %{name}"
+  token_ready: Fluster has it, and puts it into the settings file below. It forgets it when it's closed, so copy one of them now. Whoever has the token controls the bot.
+  token_unknown: The server only shows a token when it's new. If you don't have it anymore, make a new one.
+  copy_token: Copy the token
+  make_token: Make a new token
+  sure: The old one stops working right away. If the bot runs already, it goes offline until it gets the new one.
+  new_token: Here is the new one. The old one doesn't work anymore.
+  proof_password: The server wants to know that it's you.
+  proof_code: The server wants to know that it's you. Enter the code from your authenticator app.
+  proof_website: Your account needs a security key or a code by email for this, and only the website can do that. You find the bot there in your settings, below "Applications".
+  code: Code
+  confirm: Confirm
+  wrong_password: That's not your password.
+  copied: Copied.
+  not_copied: The clipboard didn't take it. Try again.
+
+  community: Add it to a community
+  community_about: It gets a role that can read and write messages, and connect and speak in voice channels.
+  choose_community: Choose a community
+  no_community: Choose a community first.
+  add: "Add %{name}"
+  added: It's there now.
+  already_there: It's there already.
+  not_allowed: You can't add bots there. That needs the permission "Manage Community".
+
+  music: Music bot
+  music_about: These choices go into the settings file below.
+  channel: Voice channel
+  channel_later: Choose a community above to pick one of its channels. Without one, it goes to whoever asks for music.
+  any_channel: Where the person is who asks for music
+  stay: Always stay there
+  stay_about: Also when nothing plays.
+  leave_after: Leave after nothing played for
+  minutes: "%{count} min"
+  who: Who can play music
+  everyone: Everyone
+  only_some: Only some
+  only_some_about: People who can manage the community always can. The others can still search and look at the queue.
+  role: And everyone with this role
+  no_role: No role
+  people: And these people
+  people_example: Usernames, with commas in between
+  volume: Volume
+  prefix: Commands look like
+  spotify: Spotify Connect
+  spotify_about: The bot shows up as a speaker in Spotify. Takes more memory, and links from Spotify work without it.
+  authority: The server has its own certificate authority
+  authority_about: Only for servers whose certificate a browser doesn't trust by itself.
+
+  file: Settings file
+  file_about: Save it as data-fluxer/ts3-musicbot.toml in the folder of the music bot. Put COMPOSE_PROFILES=fluxer into the file .env there, and run "docker compose up -d".
+  file_authority: The certificate of your authority goes next to it, as data-fluxer/ca.pem.
+  file_no_token: Fluster doesn't have the token, so its line stays empty. Make a new one above, or paste yours there.
+  copy_file: Copy the settings file
+  copied_without_token: Copied, but the token is missing.

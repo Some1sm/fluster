@@ -35,6 +35,7 @@ use winit::{
 
 use crate::gui::{FlusterApp, MainScene, Scene};
 
+mod bots;
 mod call;
 mod gui;
 mod net;

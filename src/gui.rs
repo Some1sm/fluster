@@ -90,6 +90,7 @@ struct SceneState {
 	window: Arc<Window>,
 	/// Frames left to draw even if nothing else happens.
 	settle_frames: u8,
+	viewport: Vec2,
 	theme: Theme,
 
 	logo_128: Option<TextureHandle>,
@@ -149,6 +150,7 @@ impl MainScene {
 			state: SceneState {
 				window,
 				settle_frames: SETTLE_FRAMES,
+				viewport,
 				theme,
 				logo_128: None,
 				page_id: PageId::Login,
@@ -298,6 +300,10 @@ impl UingApp<KeyEvent> for MainScene {
 				self.ui.resize(viewport);
 
 				let state = &mut self.state;
+				if state.viewport != viewport {
+					state.viewport = viewport;
+					state.settle_frames = SETTLE_FRAMES;
+				}
 				(self.ui).build_interface(renderer, |ui, renderer| Self::interface(state, ui, renderer));
 
 				self.ui.solve_layout(scale_factor);
@@ -369,6 +375,11 @@ impl SceneState {
 		let chat = &mut self.chat;
 		if chat.settings_page.is_some() && key_event.logical_key == Key::Named(NamedKey::Escape) {
 			chat.close_settings();
+			return true;
+		}
+		if chat.settings_page.is_some() && is_enter && ui.is_focus_text() {
+			// Whoever has the focus knows what it means.
+			chat.submit_setting = !key_event.repeat;
 			return true;
 		}
 		if ui.modifier_ctrl() && key_event.logical_key == Key::Character("f".into()) {
@@ -501,6 +512,7 @@ impl SceneState {
 				}
 			}
 			Event::CameraTestFailed(error) => self.chat.on_camera_test_failed(&error),
+			Event::Bots(answer) => self.chat.bots.on_answer(answer, ui),
 
 			Event::Resumed => {
 				self.chat.connection = Connection::Online;

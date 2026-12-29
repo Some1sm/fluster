@@ -47,6 +47,9 @@ use crate::{
 	voice::{CameraTest, Devices, Ringtone, SoundTest, StreamId, TestPhase},
 };
 
+mod bots;
+pub use bots::{BotAction, Bots};
+
 const NAVIGATION_WIDTH: f32 = 240.0;
 const MAX_CONTENT_WIDTH: f32 = 640.0;
 const ZOOM_STEP: u32 = 10;
@@ -59,14 +62,24 @@ pub enum Section {
 	Screen,
 	Notifications,
 	Appearance,
+	Bots,
 }
 
-/// A list that can be opened to pick a device.
+/// A list that can be opened to pick something.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Picker {
 	Microphone,
 	Speakers,
 	Camera,
+	Community,
+	MusicChannel,
+	MusicRole,
+}
+
+impl Picker {
+	pub fn is_device(self) -> bool {
+		matches!(self, Self::Microphone | Self::Speakers | Self::Camera)
+	}
 }
 
 /// Everything here stops when the page is closed.
@@ -141,6 +154,7 @@ pub fn settings(view: &View, ui: &mut UiContext, page: &SettingsPage) -> WidgetR
 			(Section::Screen, PhosphorIcon::Monitor, t!("settings.screen")),
 			(Section::Notifications, PhosphorIcon::Bell, t!("settings.notifications")),
 			(Section::Appearance, PhosphorIcon::Palette, t!("settings.appearance")),
+			(Section::Bots, PhosphorIcon::Robot, t!("bots.title")),
 		];
 		for (i, (section, icon, name)) in sections.into_iter().enumerate() {
 			let is_open = page.section == section;
@@ -206,6 +220,7 @@ pub fn settings(view: &View, ui: &mut UiContext, page: &SettingsPage) -> WidgetR
 					Section::Screen => content.screen(ui),
 					Section::Notifications => content.notifications(ui),
 					Section::Appearance => content.appearance(ui),
+					Section::Bots => content.bots(ui),
 				}
 				ui.add_child(area, column);
 			}
@@ -477,7 +492,8 @@ impl Content<'_> {
 
 	/// A list with the chosen one on top. The choices show up below it. Returns the one that was picked.
 	///
-	/// The first choice always is to leave it to the computer, which is `None`.
+	/// The first choice always is `None`: to leave it to the computer, for example. There has to be a community, so that
+	/// list only has the ones that exist.
 	fn picker(
 		&self,
 		ui: &mut UiContext,
@@ -501,12 +517,15 @@ impl Content<'_> {
 			.build();
 
 		let found = choices.iter().find(|(id, _)| Some(*id) == chosen);
-		let missing = t!("settings.device_missing");
+		let missing = match picker.is_device() {
+			true => t!("settings.device_missing"),
+			false => t!("settings.choice_missing"),
+		};
 		let shown = match (chosen, found) {
 			(None, _) => automatic,
 			(_, Some((_, name))) => name,
 			// Until the list is there, nobody knows.
-			_ if self.page.devices.is_none() => "…",
+			_ if picker.is_device() && self.page.devices.is_none() => "…",
 			_ => &missing,
 		};
 		let colors = ButtonColors {
@@ -546,7 +565,7 @@ impl Content<'_> {
 			.pad_all(SPACING_1)
 			.build();
 		let all = std::iter::once((None, automatic)).chain(choices.iter().map(|(id, name)| (Some(*id), *name)));
-		for (i, (id, name)) in all.enumerate() {
+		for (i, (id, name)) in all.skip(usize::from(picker == Picker::Community)).enumerate() {
 			let row = choice_row(self.view, ui, wk!([key], i), Mark::None, name, id == chosen);
 			if id == chosen {
 				let check = (phosphor_icon_bold(ui, wk!([key], i), PhosphorIcon::Check, 16.0, theme.text_primary))

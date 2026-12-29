@@ -37,6 +37,8 @@ small changes, are in [vendor](vendor). Each one has a Readme.md that says what 
 - **Settings**, behind the gear at the bottom left: your status, which microphone, speakers and camera to use and
   how loud, noise and echo removal, codec, resolution, frame rate and bitrate for screen sharing, what notifications
   show, and the zoom.
+- **Bots**, also in the settings: make a bot, get its token, add it to a community, and write the settings file for a
+  music bot. See [below](#setting-up-a-music-bot).
 - Pictures, embeds, links, mentions, code blocks and spoilers.
 - Joining a community with an invite link.
 - Reconnecting by itself.
@@ -79,6 +81,20 @@ In the settings, below *Voice and video*:
 
 *Notifications* has a button that shows one. All of these stay on your computer, and you can change devices in the
 middle of a call.
+
+## Setting up a music bot
+
+*Settings → Bots* does everything that needs your account. Fluster doesn't run the bot itself, that's what the music
+bot is for.
+
+1. Give the bot a name and press *Create*. Fluster keeps its token until you close it, and never saves or shows it.
+   For a bot that you have already, press *Make a new token*. The server asks for your password or a code then.
+2. Choose a community and add the bot to it. You need the permission "Manage Community" there.
+3. Choose the voice channel, who can play music, the volume and so on.
+4. Press *Copy the settings file* and save it as `data-fluxer/ts3-musicbot.toml` on the computer that runs the bot.
+
+The choices are saved with your other settings. The bot only reads its file when it starts, so copy it again and
+restart the bot after a change.
 
 ## Running it
 
@@ -131,9 +147,9 @@ Type some words and press <kbd>Enter</kbd>. These narrow it down:
 ## Tests
 
 `cargo test` runs the ones that need nothing else. The others sign in on a real server: `two_people_talk`
-chats, `files_and_search` uploads files and finds them again, and `two_people_call` makes a call with a test
-picture. They create accounts and communities, so only point them at a server that you can throw away. The
-last one also uses your default microphone and speakers.
+chats, `files_and_search` uploads files and finds them again, `bots` makes a few bots, and `two_people_call` makes
+a call with a test picture. They create accounts and communities, so only point them at a server that you can
+throw away. The last one also uses your default microphone and speakers.
 
 ```sh
 FLUSTER_TEST_SERVER=http://localhost:8080 FLUSTER_CAMERA=test cargo test -- --include-ignored

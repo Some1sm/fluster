@@ -66,7 +66,7 @@ mod messages;
 mod search;
 pub use search::search_key;
 mod settings;
-pub use settings::{Section, SettingsPage, zoom_in, zoom_out};
+pub use settings::{BotAction, Bots, Section, SettingsPage, zoom_in, zoom_out};
 mod sidebar;
 mod voice;
 
@@ -104,6 +104,7 @@ pub enum Action {
 	TestSpeakers,
 	TestCamera(bool),
 	TestNotification,
+	Bots(BotAction),
 
 	OpenSearch,
 	CloseSearch,
@@ -190,6 +191,7 @@ pub struct ChatState {
 	/// They are written to the disk once the mouse button is up, and not for every step of a slider.
 	are_settings_unsaved: bool,
 	pub settings_page: Option<SettingsPage>,
+	pub bots: Bots,
 
 	pub calls: Calls,
 	engine: Option<Engine>,
@@ -205,6 +207,8 @@ pub struct ChatState {
 	pub cancel_search: bool,
 	pub submit: bool,
 	pub submit_invite: bool,
+	/// Enter was pressed in a text field of the settings.
+	pub submit_setting: bool,
 	pub cancel: bool,
 	pub edit_last: bool,
 	pub typed: bool,
@@ -321,6 +325,7 @@ pub fn chat(state: &mut SceneState, ui: &mut UiContext) -> WidgetReaction {
 	// Keys only count once.
 	chat.submit = false;
 	chat.submit_invite = false;
+	chat.submit_setting = false;
 	chat.submit_search = false;
 	chat.cancel_search = false;
 	chat.cancel = false;
@@ -741,6 +746,9 @@ impl ChatState {
 			// Something could have been plugged in since the last time.
 			list_devices(net.event_sender());
 		}
+		if section == Section::Bots {
+			self.bots.open(net);
+		}
 	}
 
 	pub fn close_settings(&mut self) {
@@ -881,10 +889,14 @@ impl ChatState {
 			Action::OpenPicker(picker) => {
 				if let Some(page) = &mut self.settings_page {
 					page.open_picker = picker;
-					if picker.is_some() {
+					if picker.is_some_and(settings::Picker::is_device) {
 						list_devices(net.event_sender());
 					}
 				}
+			}
+			Action::Bots(action) => {
+				let settings = &self.settings.music_bot;
+				self.bots.act(action, settings, &self.webapp, store, net, ui);
 			}
 			Action::SetStatus(status) => net.send(Command::SetStatus(status)),
 			Action::TestMicrophone(is_on) => {

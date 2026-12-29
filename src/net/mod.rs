@@ -36,11 +36,12 @@ use tokio::{
 };
 
 use crate::{
+	bots::{Bot, Proof, ProofKind, Token},
 	session::{self, Session},
 	store::Page,
 	voice::{Devices, VoiceEvent},
 };
-use api::{Api, ApiError, LoginOutcome, SearchQuery, SearchResults};
+use api::{Api, ApiError, LoginOutcome, ResetError, SearchQuery, SearchResults};
 use desktop::{Desktop, Notification, NotificationAction};
 use gateway::{GatewayCommand, OwnVoiceState};
 use types::{Channel, Emoji, Id, Message, Status, Update};
@@ -121,6 +122,19 @@ pub enum Command {
 	OpenDm(Id),
 	AcceptInvite(String),
 
+	/// All of these are answered with a [`BotAnswer`].
+	LoadBots,
+	CreateBot(String),
+	ResetBotToken {
+		bot: Id,
+		proof: Option<Proof>,
+	},
+	AddBot {
+		bot: Id,
+		guild: Id,
+		permissions: u64,
+	},
+
 	/// Show the dialog that picks files to send to this channel.
 	PickFiles(Id),
 	/// A picture that is going to be sent to this channel.
@@ -171,6 +185,7 @@ pub enum Event {
 	/// What the settings page asked for.
 	Devices(Devices),
 	CameraTestFailed(String),
+	Bots(BotAnswer),
 
 	Resumed,
 	Disconnected {
@@ -221,6 +236,19 @@ pub enum Event {
 	Tick,
 }
 
+/// How something about the person's bots went. The errors are meant to be read by people.
+#[derive(Debug)]
+pub enum BotAnswer {
+	List(Result<Vec<Bot>, String>),
+	Created(Result<(Bot, Token), String>),
+	NewToken {
+		bot: Id,
+		result: Result<Token, String>,
+	},
+	/// There's no new token without this.
+	NeedsProof(ProofKind),
+	Added(Result<(), String>),
+}
 #[derive(Debug)]
 pub struct Image {
 	pub width: u32,
@@ -738,6 +766,33 @@ impl Online {
 					Err(e) => report(&events, "Could not join", e),
 				}
 			})),
+			Command::LoadBots => drop(tokio::spawn(async move {
+				let bots = explain_bots(&events, api.bots().await);
+				events.send(Event::Bots(BotAnswer::List(bots)));
+			})),
+			Command::CreateBot(name) => drop(tokio::spawn(async move {
+				let bot = explain_bots(&events, api.create_bot(&name).await);
+				events.send(Event::Bots(BotAnswer::Created(bot)));
+			})),
+			Command::ResetBotToken { bot, proof } => drop(tokio::spawn(async move {
+				let answer = match api.reset_bot_token(bot, proof.as_ref()).await {
+					Err(ResetError::NeedsProof(kind)) => BotAnswer::NeedsProof(kind),
+					Err(ResetError::Api(e)) => BotAnswer::NewToken {
+						bot,
+						result: explain_bots(&events, Err(e)),
+					},
+					Ok(token) => BotAnswer::NewToken { bot, result: Ok(token) },
+				};
+				events.send(Event::Bots(answer));
+			})),
+			Command::AddBot {
+				bot,
+				guild,
+				permissions,
+			} => drop(tokio::spawn(async move {
+				let result = explain_bots(&events, api.add_bot(bot, guild, permissions).await);
+				events.send(Event::Bots(BotAnswer::Added(result)));
+			})),
 			_ => {}
 		}
 	}
@@ -747,6 +802,25 @@ impl Online {
 			task.abort();
 		}
 	}
+}
+
+/// Say what went wrong in a way that helps, and notice when it's because the token stopped working.
+fn explain_bots<T>(events: &Events, result: Result<T, ApiError>) -> Result<T, String> {
+	result.map_err(|e| {
+		if e.is_unauthorized() {
+			events.send(Event::SessionExpired);
+		}
+		let ApiError::Server { code, body, .. } = &e else {
+			return e.to_string();
+		};
+		let detail = body["errors"][0]["code"].as_str().unwrap_or(code);
+		match detail {
+			"INVALID_PASSWORD" => rust_i18n::t!("bots.wrong_password").into_owned(),
+			"BOT_ALREADY_IN_GUILD" => rust_i18n::t!("bots.already_there").into_owned(),
+			"MISSING_PERMISSIONS" => rust_i18n::t!("bots.not_allowed").into_owned(),
+			_ => e.to_string(),
+		}
+	})
 }
 
 /// Hand over the files that can be read, and complain about the others.
@@ -1008,6 +1082,71 @@ mod live_tests {
 		}
 	}
 
+	#[tokio::test]
+	#[ignore = "needs a server"]
+	async fn bots() {
+		use crate::bots::MUSIC_BOT_PERMISSIONS;
+
+		finish_setup().await;
+		let (alice, bob) = (sign_up("alice").await, sign_up("bob").await);
+		let guild = alice.create_guild("Bots").await.unwrap();
+
+		let (bot, first) = alice.create_bot("DJ \"é\"").await.unwrap();
+		// Usernames can have fewer characters than what was asked for.
+		assert_eq!(bot.name, "DJ_e");
+		assert!(alice.bots().await.unwrap().contains(&bot));
+		assert!(!bob.bots().await.unwrap().contains(&bot));
+
+		let reset = async |secret: Option<&str>| {
+			let proof = secret.map(|secret| Proof {
+				kind: ProofKind::Password,
+				secret: secret.to_owned(),
+			});
+			alice.reset_bot_token(bot.application, proof.as_ref()).await
+		};
+		assert!(matches!(
+			reset(None).await,
+			Err(ResetError::NeedsProof(ProofKind::Password))
+		));
+		let (events, _answers) = mpsc::channel();
+		let events = Events {
+			sender: events,
+			wake: Arc::new(|| {}),
+			expired: unbounded_channel().0,
+		};
+		let Err(ResetError::Api(wrong)) = reset(Some("not the password")).await else {
+			panic!("any password works");
+		};
+		let wrong = explain_bots::<()>(&events, Err(wrong)).unwrap_err();
+		assert_eq!(wrong, rust_i18n::t!("bots.wrong_password"));
+		let second = reset(Some("correct-horse-battery-1")).await.unwrap();
+		assert_ne!(first, second);
+
+		// Only the new one works.
+		let as_bot = |token: &Token| alice.with_token(format!("Bot {}", token.0));
+		assert!(
+			as_bot(&first)
+				.guild_channels(guild)
+				.await
+				.unwrap_err()
+				.is_unauthorized()
+		);
+		assert!(as_bot(&second).guild_channels(guild).await.is_err());
+		let add = async |api: &Api, bot: &Bot| {
+			let result = api.add_bot(bot.application, guild, MUSIC_BOT_PERMISSIONS).await;
+			explain_bots(&events, result)
+		};
+		add(&alice, &bot).await.unwrap();
+		assert!(!as_bot(&second).guild_channels(guild).await.unwrap().is_empty());
+
+		assert_eq!(
+			add(&alice, &bot).await.unwrap_err(),
+			rust_i18n::t!("bots.already_there")
+		);
+		// Someone else's community.
+		let (other, _) = bob.create_bot("Other").await.unwrap();
+		assert_eq!(add(&bob, &other).await.unwrap_err(), rust_i18n::t!("bots.not_allowed"));
+	}
 	#[tokio::test]
 	#[ignore = "needs a server"]
 	async fn files_and_search() {

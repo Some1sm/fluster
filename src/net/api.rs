@@ -30,7 +30,10 @@ use super::{
 	types::{Channel, Discovery, Id, Message, Status, parse_list},
 	upload::{self, Progress, Upload},
 };
-use crate::store::Page;
+use crate::{
+	bots::{Bot, Proof, ProofKind, Token},
+	store::Page,
+};
 
 pub const USER_AGENT: &str = concat!("Fluster/", env!("CARGO_PKG_VERSION"));
 
@@ -80,6 +83,18 @@ impl ApiError {
 			message: error_message(status, &body),
 			body,
 		}
+	}
+}
+
+#[derive(Debug)]
+pub enum ResetError {
+	NeedsProof(ProofKind),
+	Api(ApiError),
+}
+
+impl From<ApiError> for ResetError {
+	fn from(e: ApiError) -> Self {
+		Self::Api(e)
 	}
 }
 
@@ -483,6 +498,56 @@ impl Api {
 		Ok(())
 	}
 
+	/// The bots that belong to this account. Applications without a bot are left out.
+	pub async fn bots(&self) -> Result<Vec<Bot>, ApiError> {
+		let applications = (self.request(Method::GET, "/oauth2/applications/@me", None, None)).await?;
+		Ok((applications.as_array().into_iter().flatten())
+			.filter_map(read_bot)
+			.collect())
+	}
+
+	/// A bot that only its owner can add to communities.
+	pub async fn create_bot(&self, name: &str) -> Result<(Bot, Token), ApiError> {
+		let body = json!({"name": name, "redirect_uris": [], "bot_public": false});
+		let application = self.request_with_captcha("/oauth2/applications", &body).await?;
+		let token = application["bot"]["token"].as_str();
+		(read_bot(&application).zip(token))
+			.map(|(bot, token)| (bot, Token(token.to_owned())))
+			.ok_or(ApiError::Address("The server didn't send the new bot."))
+	}
+
+	/// The old token stops working. Without the right proof, the answer is what the server wants instead.
+	pub async fn reset_bot_token(&self, bot: Id, proof: Option<&Proof>) -> Result<Token, ResetError> {
+		let body = match proof {
+			None => json!({}),
+			Some(Proof {
+				kind: ProofKind::Code,
+				secret,
+			}) => json!({"mfa_method": "totp", "mfa_code": secret}),
+			Some(Proof { secret, .. }) => json!({"password": secret}),
+		};
+		let path = format!("/oauth2/applications/{bot}/bot/reset-token");
+		match self.request(Method::POST, &path, Some(&body), None).await {
+			Ok(answer) => match answer["token"].as_str() {
+				Some(token) => Ok(Token(token.to_owned())),
+				None => Err(ApiError::Address("The server didn't send the new token.").into()),
+			},
+			Err(ApiError::Server { code, body, .. }) if code == "SUDO_MODE_REQUIRED" => {
+				Err(ResetError::NeedsProof(wanted_proof(&body)))
+			}
+			Err(e) => Err(e.into()),
+		}
+	}
+
+	/// Add a bot to a community, with a role that has these permissions.
+	pub async fn add_bot(&self, bot: Id, guild: Id, permissions: u64) -> Result<(), ApiError> {
+		let body = json!({
+			"client_id": bot, "scope": "bot", "guild_id": guild, "permissions": permissions.to_string(),
+		});
+		(self.request(Method::POST, "/oauth2/authorize/consent", Some(&body), None)).await?;
+		Ok(())
+	}
+
 	#[cfg(test)]
 	pub async fn create_guild(&self, name: &str) -> Result<Id, ApiError> {
 		let guild = self
@@ -517,6 +582,28 @@ impl Api {
 			bytes.extend_from_slice(&chunk);
 		}
 		Ok(bytes)
+	}
+}
+
+fn read_bot(application: &Value) -> Option<Bot> {
+	let bot = &application["bot"];
+	Some(Bot {
+		application: serde_json::from_value(application["id"].clone()).ok()?,
+		// They can be renamed on their own, and this is the name that people see.
+		name: (bot
+			.is_object()
+			.then(|| bot["username"].as_str().or(application["name"].as_str()))?)?
+		.to_owned(),
+	})
+}
+
+/// Accounts with an authenticator can't use their password for this.
+fn wanted_proof(body: &Value) -> ProofKind {
+	let methods = &body["methods"];
+	match () {
+		_ if methods["totp"] == true => ProofKind::Code,
+		_ if methods["password"] == true => ProofKind::Password,
+		_ => ProofKind::Other,
 	}
 }
 
@@ -588,5 +675,18 @@ mod tests {
 			error_message(status, &Value::Null),
 			"The server answered with 400 Bad Request."
 		);
+	}
+
+	#[test]
+	fn bots() {
+		let application = json!({"id": "12", "name": "App", "bot": {"id": "12", "username": "DJ"}});
+		let bot = read_bot(&application).unwrap();
+		assert_eq!((bot.application, bot.name.as_str()), (Id(12), "DJ"));
+		assert_eq!(read_bot(&json!({"id": "12", "name": "App"})), None);
+
+		let wanted = |totp, password| wanted_proof(&json!({"methods": {"totp": totp, "password": password}}));
+		assert_eq!(wanted(false, true), ProofKind::Password);
+		assert_eq!(wanted(true, true), ProofKind::Code);
+		assert_eq!(wanted(false, false), ProofKind::Other);
 	}
 }
