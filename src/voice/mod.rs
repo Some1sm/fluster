@@ -34,7 +34,7 @@ use livekit::{
 		E2eeOptions, EncryptionType,
 		key_provider::{KeyProvider, KeyProviderOptions},
 	},
-	options::{TrackPublishOptions, VideoCodec, VideoEncoding},
+	options::{TrackPublishOptions, VideoCodec, VideoEncoding, audio::MUSIC_HIGH_QUALITY_STEREO},
 	participant::RemoteParticipant,
 	prelude::{ParticipantIdentity, TrackSid},
 	publication::RemoteTrackPublication,
@@ -61,12 +61,14 @@ use audio::Audio;
 pub use audio::{Ringtone, SoundDevice, SoundTest, TestPhase};
 use capture::{Capture, CaptureEvent, Source};
 pub use processing::{KeySource, TalkKey};
+use screen_sound::ScreenSound;
 
 mod audio;
 mod camera;
 mod capture;
 mod processing;
 mod screen;
+mod screen_sound;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -475,6 +477,8 @@ struct Sending {
 	capture: Capture,
 	/// Known once the first picture is there.
 	track: Option<TrackSid>,
+	/// What the computer plays. Only for screens.
+	sound: Option<(ScreenSound, TrackSid)>,
 }
 
 impl Call {
@@ -523,6 +527,54 @@ impl Call {
 		if is_new_camera && self.captures[0].is_some() {
 			self.set_capture(false, true).await;
 		}
+		self.update_screen_sound().await;
+	}
+
+	/// Start or stop to send what the computer plays, whatever fits to the settings.
+	async fn update_screen_sound(&mut self) {
+		let is_wanted = self.settings.screen_sound;
+		// It starts when the picture does, and not while the person still looks for the right window.
+		let Some(sending) = self.captures[1].as_mut().filter(|sending| sending.track.is_some()) else {
+			return;
+		};
+		if is_wanted == sending.sound.is_some() {
+			return;
+		}
+		if let Some((sound, track)) = sending.sound.take() {
+			drop(sound);
+			return self.unpublish(Some(track)).await;
+		}
+
+		let source = screen_sound::new_source();
+		let problem = match ScreenSound::start(source.clone()) {
+			Ok(sound) => {
+				let track = LocalAudioTrack::create_audio_track("screen sound", RtcAudioSource::Native(source));
+				let options = TrackPublishOptions {
+					source: TrackSource::ScreenshareAudio,
+					// This is music as much as it's speech, so it shouldn't be treated like a phone call.
+					audio_encoding: Some(MUSIC_HIGH_QUALITY_STEREO.encoding),
+					stereo: true,
+					dtx: false,
+					red: false,
+					..Default::default()
+				};
+				let us = self.room.local_participant();
+				match us.publish_track(LocalTrack::Audio(track), options).await {
+					Ok(publication) => {
+						if let Some(sending) = &mut self.captures[1] {
+							sending.sound = Some((sound, publication.sid()));
+						}
+						return;
+					}
+					Err(e) => e.to_string(),
+				}
+			}
+			Err(e) => e,
+		};
+		(self.output).problem(
+			"The others see your screen, but can't hear what your computer plays",
+			problem,
+		);
 	}
 
 	async fn on_command(&mut self, command: VoiceCommand) {
@@ -559,8 +611,12 @@ impl Call {
 
 	async fn set_capture(&mut self, is_screen: bool, is_on: bool) {
 		let slot = usize::from(is_screen);
-		if let Some(Sending { capture, track }) = self.captures[slot].take() {
+		if let Some(Sending { capture, track, sound }) = self.captures[slot].take() {
 			drop(capture);
+			if let Some((sound, track)) = sound {
+				drop(sound);
+				self.unpublish(Some(track)).await;
+			}
 			self.unpublish(track).await;
 			self.output.frames.remove(&self.own_stream(is_screen));
 			self.output.announce_streams();
@@ -578,14 +634,18 @@ impl Call {
 			false => Source::Camera(self.settings.camera.clone()),
 		};
 		let capture = Capture::start(from, self.captured.clone(), preview);
-		self.captures[slot] = Some(Sending { capture, track: None });
+		self.captures[slot] = Some(Sending {
+			capture,
+			track: None,
+			sound: None,
+		});
 	}
 
 	async fn unpublish(&self, track: Option<TrackSid>) {
 		if let Some(track) = track
 			&& let Err(e) = self.room.local_participant().unpublish_track(&track).await
 		{
-			tracing::warn!("Voice: could not take back a video: {e}");
+			tracing::warn!("Voice: could not take something back: {e}");
 		}
 	}
 
@@ -645,6 +705,7 @@ impl Call {
 							sending.track = Some(publication.sid());
 						}
 						self.output.announce_streams();
+						self.update_screen_sound().await;
 					}
 					Err(e) => {
 						self.set_capture(is_screen, false).await;

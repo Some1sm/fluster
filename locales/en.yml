@@ -186,12 +186,6 @@ settings:
   press_key: Press a key or a mouse button now…
   other_key: "%{key}, choose another one"
   no_key: Without a key, nobody can hear you.
-  key_everywhere: A key for other windows too
-  key_everywhere_about: Without this, the key only works while you're in this window. Your desktop watches this one, so nothing else can use it.
-  shortcut_waiting: Your desktop is asking which key to use.
-  shortcut_ready: "%{key}, change it"
-  shortcut_none: No key yet, choose one
-  shortcut_failed: "That didn't work: %{error}"
   shortcut_refused: your desktop said no. Turn this off and on again to be asked once more.
   shortcut_over: your desktop took it back. Turn this off and on again.
   shortcut_elsewhere: You can change this key in the settings of your desktop, below shortcuts.
@@ -255,6 +249,8 @@ settings:
   prefer_about: If the connection or the computer is too slow, the first one stays sharp, and the second one stays smooth.
   bitrate: Bitrate, at most
   bitrate_about: More looks better, but needs a faster upload. If the connection can't do it, it goes lower by itself.
+  screen_sound: Share the sound too
+  screen_sound_about: Others also hear what your computer plays, except for the call itself. It's the sound of all programs, even if you only share one window.
 
   busy: Your status is "Do not disturb", so there are no notifications right now.
   messages: Show new messages
@@ -270,6 +266,23 @@ settings:
 
   zoom: Zoom
   zoom_about: Ctrl and +, − or 0 work everywhere in Fluster.
+
+keys:
+  title: Keys
+  about: "For calls. They can have others in front, like Ctrl or Shift, and mouse buttons work too. Esc keeps the old one."
+  mute: Turn the microphone on or off
+  deafen: Turn all sound on or off
+  camera: Turn the camera on or off
+  screen: Start or stop to share the screen
+  leave: Leave the call
+  press: Press a key…
+  everywhere: Keys for other windows too
+  everywhere_about: Without this, the keys only work while you're in this window. Your desktop watches these, so nothing else can use them.
+  elsewhere: "In other windows: %{key}"
+  waiting: Your desktop is asking which keys to use.
+  change: Change the keys for other windows
+  failed: "That didn't work: %{error}"
+  talk_about: The key for push to talk is below "Voice and video".
 
 bots:
   title: Bots

@@ -29,7 +29,7 @@ use tracing_subscriber::{
 use uing::glam::Vec2;
 use winit::{
 	dpi::LogicalSize,
-	event_loop::{ControlFlow, EventLoop},
+	event_loop::{ControlFlow, EventLoop, EventLoopProxy},
 	window::{Icon, Theme, Window, WindowAttributes},
 };
 
@@ -97,11 +97,11 @@ fn main() {
 		WindowAttributesExtX11::with_name(attributes, "fluster", "fluster")
 	};
 
-	let mut app = FlusterApp::new(window_attributes, make_scene);
+	let mut app = FlusterApp::new(window_attributes, event_loop.create_proxy(), make_scene);
 
 	event_loop.run_app(&mut app).unwrap();
 }
 
-fn make_scene(window: Arc<Window>, scale_factor: f32, viewport: Vec2) -> Box<dyn Scene> {
-	Box::new(MainScene::new(window, scale_factor, viewport))
+fn make_scene(window: Arc<Window>, wake: EventLoopProxy<()>, scale_factor: f32, viewport: Vec2) -> Box<dyn Scene> {
+	Box::new(MainScene::new(window, wake, scale_factor, viewport))
 }

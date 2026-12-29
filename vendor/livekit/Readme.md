@@ -8,3 +8,5 @@ What is different:
 - `create_sender` in `src/rtc_engine/rtc_session.rs` offers all codecs for a video, with the chosen one first. Before, it
   only offered the chosen one. A server only remembers the codecs of the first video in a connection, so all videos
   after it had to use the codec of the first one, no matter what was chosen for them.
+- `TrackPublishOptions` has `stereo`, and `publish_track` tells the server about it. Without that, the server answers in
+  a way that turns everything into mono.

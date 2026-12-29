@@ -21,7 +21,7 @@
 //! What counts is where the key is on the keyboard, and not what is written on it. That's why another layout doesn't
 //! change which key it is.
 
-use uing::windowing::MouseButton;
+use uing::windowing::{Modifiers, MouseButton};
 use winit::keyboard::{NativeKeyCode, PhysicalKey};
 
 /// For the settings.
@@ -44,8 +44,33 @@ pub fn name_of_button(button: MouseButton) -> Option<String> {
 	}
 }
 
+/// Whether it's one of the keys that are usually held together with another one.
+pub fn is_modifier(name: &str) -> bool {
+	let name = name.strip_suffix("Left").or(name.strip_suffix("Right"));
+	matches!(name, Some("Control" | "Shift" | "Alt" | "Super"))
+}
+
+/// The key together with what is held at the same time, like "Ctrl+Shift+KeyM".
+pub fn with_modifiers(name: &str, held: Modifiers) -> String {
+	// While one of them is pressed, it's already held, or it isn't yet. That depends on the window system.
+	if is_modifier(name) {
+		return name.to_owned();
+	}
+	let all = [
+		(held.ctrl, "Ctrl"),
+		(held.alt, "Alt"),
+		(held.shift, "Shift"),
+		(held.meta, "Meta"),
+	];
+	let held = all.into_iter().filter(|(is_held, _)| *is_held).map(|(_, name)| name);
+	held.chain([name]).collect::<Vec<_>>().join("+")
+}
+
 /// For people: "ControlLeft" is "Left Control".
 pub fn describe(name: &str) -> String {
+	if let Some((held, name)) = name.rsplit_once('+') {
+		return format!("{held}+{}", describe(name));
+	}
 	let plain = [
 		("Key", ""),
 		("Digit", ""),
@@ -81,6 +106,10 @@ fn split_words(name: &str) -> String {
 /// For the desktop, which wants the names that X11 uses. It has none for mouse buttons, and doesn't take keys like
 /// Shift on their own.
 pub fn for_desktop(name: &str) -> Option<String> {
+	if let Some((held, name)) = name.rsplit_once('+') {
+		let held = held.to_uppercase().replace("META", "LOGO");
+		return Some(format!("{held}+{}", for_desktop(name)?));
+	}
 	if let Some(letter) = name
 		.strip_prefix("Key")
 		.filter(|rest| rest.starts_with(|c: char| c.is_ascii_uppercase()))
@@ -158,5 +187,24 @@ mod tests {
 		assert_eq!(name_of_button(MouseButton::Left), None);
 		let button = name_of_button(MouseButton::Back).unwrap();
 		assert_eq!((describe(&button), for_desktop(&button)), ("Mouse Back".into(), None));
+	}
+
+	#[test]
+	fn together() {
+		let held = Modifiers {
+			ctrl: true,
+			shift: true,
+			alt: false,
+			meta: false,
+		};
+		let name = with_modifiers("KeyM", held);
+		assert_eq!(name, "Ctrl+Shift+KeyM");
+		assert_eq!(describe(&name), "Ctrl+Shift+M");
+		assert_eq!(for_desktop(&name).as_deref(), Some("CTRL+SHIFT+m"));
+		assert_eq!(for_desktop("Meta+F8").as_deref(), Some("LOGO+F8"));
+		assert_eq!(for_desktop(&with_modifiers("MouseBack", held)), None);
+
+		assert_eq!(with_modifiers("ControlLeft", held), "ControlLeft");
+		assert!(!is_modifier("ArrowLeft") && !is_modifier("KeyM"));
 	}
 }

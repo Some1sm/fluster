@@ -47,6 +47,7 @@ pub enum PhosphorIcon {
 	GearSix = 0xe272,
 	Hash = 0xe2a2,
 	Key = 0xe2d6,
+	Keyboard = 0xe2d8,
 	MagnifyingGlass = 0xe30c,
 	Megaphone = 0xe324,
 	Microphone = 0xe326,

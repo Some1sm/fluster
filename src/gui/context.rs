@@ -21,6 +21,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use super::keys;
 use dioxus_devtools::subsecond;
 use uing::glam::{UVec2, Vec2, uvec2, vec2};
 use uing::windowing::{ImeEvent, Modifiers, MouseButton, TouchPhase, UingApp};
@@ -28,7 +29,7 @@ use uing::{frienderer::Renderer, windowing::winit::GraphicsContext};
 use uing::{handle_hot_reload_patch_request, request_hot_reload_patch};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, Ime, MouseScrollDelta, WindowEvent};
-use winit::event_loop::ActiveEventLoop;
+use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::{
 	event::KeyEvent,
 	window::{Window, WindowAttributes},
@@ -42,6 +43,8 @@ pub trait Scene: UingApp<KeyEvent> {
 	fn zoom(&self) -> f32;
 	/// The keyboard goes to this window from now on, or to another one.
 	fn on_focus(&mut self, is_focused: bool);
+	/// Someone used the proxy. Unlike drawing, this also happens while nobody can see the window.
+	fn on_wake(&mut self);
 	/// The last chance to do something.
 	fn on_close(&mut self);
 }
@@ -73,8 +76,11 @@ impl WinitUingAppState {
 	}
 }
 
+type MakeScene = fn(Arc<Window>, EventLoopProxy<()>, f32, Vec2) -> Box<dyn Scene>;
+
 pub struct FlusterApp {
 	win_attribs: WindowAttributes,
+	proxy: EventLoopProxy<()>,
 	graphics_context: GraphicsContext,
 
 	state: Option<WinitUingAppState>,
@@ -82,17 +88,18 @@ pub struct FlusterApp {
 	/// a click that starts and ends within one frame (tapping a touchpad does that) would get lost.
 	waiting_buttons: VecDeque<(bool, MouseButton)>,
 	had_button_this_frame: bool,
-	make_uing_app: fn(Arc<Window>, f32, Vec2) -> Box<dyn Scene>,
+	make_uing_app: MakeScene,
 
 	viewport: UVec2,
 }
 
 impl FlusterApp {
-	pub fn new(win_attribs: WindowAttributes, make_scene: fn(Arc<Window>, f32, Vec2) -> Box<dyn Scene>) -> Self {
+	pub fn new(win_attribs: WindowAttributes, proxy: EventLoopProxy<()>, make_scene: MakeScene) -> Self {
 		let graphics_context = GraphicsContext::new(&win_attribs);
 
 		Self {
 			win_attribs,
+			proxy,
 			graphics_context,
 
 			state: None,
@@ -126,7 +133,12 @@ impl ApplicationHandler for FlusterApp {
 		self.viewport = uvec2(win_size.width, win_size.height);
 
 		let scale_factor = window.scale_factor() as f32;
-		let scene = (self.make_uing_app)(Arc::clone(&window), scale_factor, self.viewport.as_vec2());
+		let scene = (self.make_uing_app)(
+			Arc::clone(&window),
+			self.proxy.clone(),
+			scale_factor,
+			self.viewport.as_vec2(),
+		);
 
 		window.request_redraw();
 
@@ -140,6 +152,12 @@ impl ApplicationHandler for FlusterApp {
 		};
 		state.update_scale(self.viewport);
 		self.state = Some(state);
+	}
+
+	fn user_event(&mut self, _event_loop: &ActiveEventLoop, (): ()) {
+		if let Some(state) = self.state.as_mut() {
+			state.uing_app.on_wake();
+		}
 	}
 
 	fn window_event(
@@ -265,6 +283,14 @@ impl ApplicationHandler for FlusterApp {
 					});
 				}
 			}
+
+			// With X11, everything that is held is released when the window loses the focus. That's no reason to do
+			// what a key like Alt is for: it was for switching to another window.
+			WindowEvent::KeyboardInput {
+				event: ref key_event,
+				is_synthetic: true,
+				..
+			} if keys::is_modifier(&keys::name_of_key(key_event.physical_key)) => {}
 
 			WindowEvent::KeyboardInput {
 				event: ref key_event, ..

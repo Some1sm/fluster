@@ -50,14 +50,16 @@ use crate::{
 	net::{
 		Command, NetHandle,
 		api::SearchResults,
-		desktop::{ListenForKey, Notification, NotificationAction, TalkShortcut},
+		desktop::{DesktopKeys, ListenForKeys, Notification, NotificationAction},
 		new_nonce, open_in_browser,
 		types::{Emoji, Id, Message, Status, Update, channel_type, message_type},
 		upload::{MAX_FILES, Upload},
 	},
-	settings::Settings,
+	settings::{KeyAction, Settings},
 	store::{Page, Pending, Store},
-	voice::{CameraTest, Engine, Frames, Ringtone, StreamId, TalkKey, VoiceCommand, VoiceEvent, list_devices},
+	voice::{
+		CameraTest, Engine, Frames, KeySource, Ringtone, StreamId, TalkKey, VoiceCommand, VoiceEvent, list_devices,
+	},
 };
 
 mod composer;
@@ -74,6 +76,8 @@ mod voice;
 /// The server shows "is typing" for 10 seconds.
 const TYPING_INTERVAL: Duration = Duration::from_secs(8);
 const TOAST_DURATION: Duration = Duration::from_secs(8);
+/// Two presses of the same key in this time are one that both the window and the desktop have seen.
+const SAME_PRESS: Duration = Duration::from_millis(200);
 
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub enum Connection {
@@ -104,10 +108,11 @@ pub enum Action {
 	RecordTest,
 	PlayTest,
 	StopTest,
-	/// Wait for a key, and use it for push to talk.
-	ChooseKey(bool),
-	/// The same, but the desktop asks for it.
-	ChangeDesktopKey,
+	/// Wait for a key, and use it for this.
+	ChooseKey(Option<KeyAction>),
+	RemoveKey(KeyAction),
+	/// Let the desktop ask for the ones that work in other windows.
+	ChangeDesktopKeys,
 	TestSpeakers,
 	TestCamera(bool),
 	TestNotification,
@@ -202,8 +207,9 @@ pub struct ChatState {
 
 	/// Whether the key for push to talk is held.
 	pub talk_key: TalkKey,
-	/// Only there if the desktop was asked for one.
-	pub talk_shortcut: Option<TalkShortcut>,
+	/// Only there if the desktop was asked for some.
+	pub desktop_keys: Option<DesktopKeys>,
+	last_press: Option<(KeyAction, KeySource, Instant)>,
 
 	pub calls: Calls,
 	engine: Option<Engine>,
@@ -448,8 +454,8 @@ impl ChatState {
 
 	pub fn change_settings(&mut self, settings: Settings) {
 		let now = &self.settings;
-		let is_for_calls =
-			settings.sound != now.sound || settings.camera != now.camera || settings.screen != now.screen;
+		let is_for_calls = (settings.sound != now.sound || settings.camera != now.camera)
+			|| (&settings.screen, settings.screen_sound) != (&now.screen, now.screen_sound);
 		if is_for_calls && let Some(engine) = &self.engine {
 			engine.send(VoiceCommand::Change(Box::new(settings.clone())));
 		}
@@ -457,40 +463,79 @@ impl ChatState {
 		self.are_settings_unsaved = true;
 	}
 
-	pub fn is_choosing_key(&self) -> bool {
-		self.settings_page.as_ref().is_some_and(|page| page.is_choosing_key)
+	/// What the next key is going to be for.
+	pub fn choosing_key(&self) -> Option<KeyAction> {
+		self.settings_page.as_ref()?.choosing_key
+	}
+
+	/// What the desktop calls the key for this.
+	fn desktop_key_name(&self, action: KeyAction) -> Option<&str> {
+		match &self.desktop_keys {
+			Some(DesktopKeys::Ready(names)) => names.get(&action).map(String::as_str),
+			_ => None,
+		}
 	}
 
 	/// What the key for push to talk is called. If there's only one from the desktop, it's that one.
 	fn talk_key_name(&self) -> Option<String> {
 		let ours = self.settings.sound.talk_key.as_deref().map(keys::describe);
-		ours.or_else(|| match &self.talk_shortcut {
-			Some(TalkShortcut::Ready(name)) if !name.is_empty() => Some(name.clone()),
-			_ => None,
-		})
+		ours.or_else(|| self.desktop_key_name(KeyAction::Talk).map(str::to_owned))
 	}
 
-	/// Use this key for push to talk. Without a name, the old one stays.
+	/// This is the key that everyone was waiting for. Without a name, the old one stays.
 	pub fn choose_key(&mut self, name: Option<String>) {
-		if let Some(page) = &mut self.settings_page {
-			page.is_choosing_key = false;
-		}
-		if name.is_some() {
-			let mut settings = self.settings.clone();
-			settings.sound.talk_key = name;
-			self.change_settings(settings);
+		let action = (self.settings_page.as_mut()).and_then(|page| page.choosing_key.take());
+		if let Some(action) = action
+			&& name.is_some()
+		{
+			self.set_key(action, name);
 		}
 	}
 
-	/// Ask the desktop to watch the key too, if that's wanted.
-	pub fn listen_for_key(&mut self, net: &NetHandle) {
-		let sound = &self.settings.sound;
-		let is_wanted = sound.push_to_talk && sound.talk_everywhere;
-		self.talk_shortcut = None;
-		net.send(Command::ListenForKey(is_wanted.then(|| ListenForKey {
-			key: self.talk_key.clone(),
-			wish: sound.talk_key.as_deref().and_then(keys::for_desktop),
-		})));
+	fn set_key(&mut self, action: KeyAction, name: Option<String>) {
+		let mut settings = self.settings.clone();
+		settings.set_key(action, name);
+		self.change_settings(settings);
+	}
+
+	/// Ask the desktop to watch the keys too, if that's wanted.
+	pub fn listen_for_keys(&mut self, net: &NetHandle) {
+		let wish = |action| Some((action, keys::for_desktop(self.settings.key(action)?)?));
+		let wanted = (self.settings.keys.everywhere).then(|| ListenForKeys {
+			talk_key: self.talk_key.clone(),
+			wishes: KeyAction::ALL.into_iter().filter_map(wish).collect(),
+		});
+		self.desktop_keys = None;
+		net.send(Command::ListenForKeys(wanted));
+	}
+
+	/// Do what a key is for. Outside of calls nobody would see that something changed, so nothing does.
+	pub fn use_key(
+		&mut self,
+		action: KeyAction,
+		source: KeySource,
+		store: &mut Store,
+		net: &NetHandle,
+		ui: &mut UiContext,
+	) {
+		if self.calls.current.is_none() || self.choosing_key().is_some() {
+			return;
+		}
+		let now = Instant::now();
+		let last = self.last_press.replace((action, source, now));
+		if last.is_some_and(|(what, who, when)| what == action && who != source && now - when < SAME_PRESS) {
+			return;
+		}
+		let action = match action {
+			// That one is watched elsewhere, because it matters when it's released.
+			KeyAction::Talk => return,
+			KeyAction::Mute => Action::ToggleMute,
+			KeyAction::Deafen => Action::ToggleDeaf,
+			KeyAction::Camera => Action::ToggleCamera,
+			KeyAction::Screen => Action::ToggleScreen,
+			KeyAction::Leave => Action::LeaveCall,
+		};
+		self.act(action, store, net, ui);
 	}
 
 	pub fn save_settings(&mut self) {
@@ -920,11 +965,10 @@ impl ChatState {
 			Action::CloseSettings => self.close_settings(),
 			Action::ChangeSettings(settings) => {
 				let is_new_camera = settings.camera != self.settings.camera;
-				let desktop_key = |settings: &Settings| settings.sound.push_to_talk && settings.sound.talk_everywhere;
-				let is_other_key = desktop_key(&settings) != desktop_key(&self.settings);
+				let is_everywhere_new = settings.keys.everywhere != self.settings.keys.everywhere;
 				self.change_settings(*settings);
-				if is_other_key {
-					self.listen_for_key(net);
+				if is_everywhere_new {
+					self.listen_for_keys(net);
 				}
 				if is_new_camera
 					&& self
@@ -963,12 +1007,16 @@ impl ChatState {
 					page.sound_test.stop();
 				}
 			}
-			Action::ChooseKey(is_on) => {
+			Action::ChooseKey(action) => {
 				if let Some(page) = &mut self.settings_page {
-					page.is_choosing_key = is_on;
+					page.choosing_key = action;
 				}
 			}
-			Action::ChangeDesktopKey => net.send(Command::ChangeKey),
+			Action::RemoveKey(action) => {
+				self.choose_key(None);
+				self.set_key(action, None);
+			}
+			Action::ChangeDesktopKeys => net.send(Command::ChangeKeys),
 			Action::TestSpeakers => {
 				if let Some(page) = &mut self.settings_page {
 					page.speaker_problem = None;

@@ -43,10 +43,10 @@ use crate::{
 		keys,
 		theme::*,
 	},
-	net::{desktop::TalkShortcut, types::Status},
+	net::{desktop::DesktopKeys, types::Status},
 	settings::{
-		Codec, MAX_BITRATE, MAX_NOISE_STRENGTH, MAX_VOLUME, MAX_ZOOM, MIN_BITRATE, MIN_ZOOM, NoiseFilter, Settings,
-		SoundSettings, VoiceMode,
+		Codec, KeyAction, MAX_BITRATE, MAX_NOISE_STRENGTH, MAX_VOLUME, MAX_ZOOM, MIN_BITRATE, MIN_ZOOM, NoiseFilter,
+		Settings, SoundSettings, VoiceMode,
 	},
 	voice::{CameraTest, Devices, Ringtone, SoundTest, StreamId, TestPhase},
 };
@@ -64,6 +64,7 @@ pub enum Section {
 	Account,
 	Voice,
 	Screen,
+	Keys,
 	Notifications,
 	Appearance,
 	Bots,
@@ -94,8 +95,8 @@ pub struct SettingsPage {
 	pub devices: Option<Devices>,
 	pub open_picker: Option<Picker>,
 	pub sound_test: SoundTest,
-	/// The next key is the one for push to talk.
-	pub is_choosing_key: bool,
+	/// The next key is going to do this.
+	pub choosing_key: Option<KeyAction>,
 	pub speaker_test: Option<(Ringtone, Instant)>,
 	pub speaker_problem: Option<String>,
 	pub camera_test: Option<CameraTest>,
@@ -106,7 +107,7 @@ impl SettingsPage {
 	/// Turn off everything that listens, looks or makes noise.
 	pub fn stop_tests(&mut self) {
 		self.sound_test = SoundTest::default();
-		self.is_choosing_key = false;
+		self.choosing_key = None;
 		self.speaker_test = None;
 		self.speaker_problem = None;
 		self.camera_test = None;
@@ -144,6 +145,7 @@ pub fn settings(view: &View, ui: &mut UiContext, page: &SettingsPage) -> WidgetR
 			(Section::Account, PhosphorIcon::User, t!("settings.account")),
 			(Section::Voice, PhosphorIcon::Microphone, t!("settings.voice")),
 			(Section::Screen, PhosphorIcon::Monitor, t!("settings.screen")),
+			(Section::Keys, PhosphorIcon::Keyboard, t!("keys.title")),
 			(Section::Notifications, PhosphorIcon::Bell, t!("settings.notifications")),
 			(Section::Appearance, PhosphorIcon::Palette, t!("settings.appearance")),
 			(Section::Bots, PhosphorIcon::Robot, t!("bots.title")),
@@ -210,6 +212,7 @@ pub fn settings(view: &View, ui: &mut UiContext, page: &SettingsPage) -> WidgetR
 					Section::Account => content.account(ui),
 					Section::Voice => content.voice(ui),
 					Section::Screen => content.screen(ui),
+					Section::Keys => content.keys(ui),
 					Section::Notifications => content.notifications(ui),
 					Section::Appearance => content.appearance(ui),
 					Section::Bots => content.bots(ui),
@@ -740,18 +743,22 @@ impl Content<'_> {
 		let is_on = self.switch(ui, wk!(), &name, &about, sound.push_to_talk);
 		self.change(|settings| settings.sound.push_to_talk = is_on);
 		if sound.push_to_talk {
-			let is_choosing = self.page.is_choosing_key;
+			let is_choosing = self.page.choosing_key == Some(KeyAction::Talk);
 			let label = match (&sound.talk_key, is_choosing) {
 				(_, true) => t!("settings.press_key"),
 				(Some(name), false) => t!("settings.other_key", key => keys::describe(name)),
 				(None, false) => t!("settings.choose_key"),
 			};
-			let action = Action::ChooseKey(!is_choosing);
+			let action = Action::ChooseKey((!is_choosing).then_some(KeyAction::Talk));
 			self.button(ui, wk!(), PhosphorIcon::Microphone, &label, action);
 			if !has_key && !is_choosing {
 				self.note(ui, wk!(), &t!("settings.no_key"), self.theme().text_warning);
 			}
-			self.desktop_key(ui, sound);
+			self.keys_everywhere(ui, wk!());
+			if let Some(name) = self.view.chat.desktop_key_name(KeyAction::Talk) {
+				let text = t!("keys.elsewhere", key => name);
+				self.note(ui, wk!(), &text, self.theme().text_tertiary);
+			}
 		}
 
 		let (name, about) = (t!("settings.voice_activation"), t!("settings.voice_activation_about"));
@@ -788,27 +795,110 @@ impl Content<'_> {
 		}
 	}
 
-	/// The key that the desktop watches.
-	fn desktop_key(&self, ui: &mut UiContext, sound: &SoundSettings) {
+	/// The keys that the desktop watches.
+	fn keys_everywhere(&self, ui: &mut UiContext, key: WidgetKey) {
 		let theme = self.theme();
-		let (name, about) = (t!("settings.key_everywhere"), t!("settings.key_everywhere_about"));
-		let is_on = self.switch(ui, wk!(), &name, &about, sound.talk_everywhere);
-		self.change(|settings| settings.sound.talk_everywhere = is_on);
-		match &self.view.chat.talk_shortcut {
+		let (name, about) = (t!("keys.everywhere"), t!("keys.everywhere_about"));
+		let is_on = self.switch(ui, key, &name, &about, self.settings().keys.everywhere);
+		self.change(|settings| settings.keys.everywhere = is_on);
+		match &self.view.chat.desktop_keys {
 			None => {}
-			Some(TalkShortcut::Waiting) => self.note(ui, wk!(), &t!("settings.shortcut_waiting"), theme.text_tertiary),
-			Some(TalkShortcut::Ready(name)) => {
-				let label = match name.is_empty() {
-					true => t!("settings.shortcut_none"),
-					false => t!("settings.shortcut_ready", key => name),
-				};
-				self.button(ui, wk!(), PhosphorIcon::Monitor, &label, Action::ChangeDesktopKey);
+			Some(DesktopKeys::Waiting) => self.note(ui, wk!([key]), &t!("keys.waiting"), theme.text_tertiary),
+			Some(DesktopKeys::Ready(_)) => {
+				let label = t!("keys.change");
+				(self).button(
+					ui,
+					wk!([key]),
+					PhosphorIcon::Keyboard,
+					&label,
+					Action::ChangeDesktopKeys,
+				);
 			}
-			Some(TalkShortcut::Failed(problem)) => {
-				let text = t!("settings.shortcut_failed", error => problem);
-				self.note(ui, wk!(), &text, theme.status_danger);
+			Some(DesktopKeys::Failed(problem)) => {
+				let text = t!("keys.failed", error => problem);
+				self.note(ui, wk!([key]), &text, theme.status_danger);
 			}
 		}
+	}
+
+	fn keys(&self, ui: &mut UiContext) {
+		let theme = self.theme();
+		self.title(ui, wk!(), &t!("keys.title"));
+		self.note(ui, wk!(), &t!("keys.about"), theme.text_tertiary);
+
+		let keys = [
+			(KeyAction::Mute, t!("keys.mute")),
+			(KeyAction::Deafen, t!("keys.deafen")),
+			(KeyAction::Camera, t!("keys.camera")),
+			(KeyAction::Screen, t!("keys.screen")),
+			(KeyAction::Leave, t!("keys.leave")),
+		];
+		for (i, (action, name)) in keys.into_iter().enumerate() {
+			self.key(ui, wk!(i), action, &name);
+		}
+		self.divider(ui, wk!());
+		self.keys_everywhere(ui, wk!());
+		self.divider(ui, wk!());
+		self.note(ui, wk!(), &t!("keys.talk_about"), theme.text_tertiary);
+	}
+
+	/// What something is called, and the key for it.
+	fn key(&self, ui: &mut UiContext, key: WidgetKey, action: KeyAction, name: &str) {
+		let theme = self.theme();
+		let row = ui.build_widget(key).size_wh(FILL, fixed(38.0)).build();
+		let labels = (ui.build_widget(wk!([key])))
+			.size_hug_round()
+			.flex_col(0.0)
+			.center_left()
+			.build();
+		let name = ui.label(wk!([key]), name, &theme.tp_regular(FONT_SIZE_SM)).build();
+		ui.add_child(labels, name);
+		if let Some(name) = self.view.chat.desktop_key_name(action) {
+			let tp = theme.tp_regular(FONT_SIZE_XS).color(theme.text_tertiary);
+			let name = ui.label(wk!([key]), &t!("keys.elsewhere", key => name), &tp).build();
+			ui.add_child(labels, name);
+		}
+		ui.add_child(row, labels);
+
+		let chosen = self.settings().key(action);
+		let is_choosing = self.page.choosing_key == Some(action);
+		let label = match (chosen, is_choosing) {
+			(_, true) => t!("keys.press"),
+			(Some(name), false) => keys::describe(name).into(),
+			(None, false) => t!("settings.choose_key"),
+		};
+		let buttons = (ui.build_widget(wk!([key])))
+			.size_hug_round()
+			.flex_row(SPACING_2)
+			.anchorigin(Anchor::CENTER_RIGHT)
+			.build();
+		if chosen.is_some() && !is_choosing {
+			let remove = (ButtonBuilder::new())
+				.style(ButtonStyle::GhostMuted)
+				.size(ButtonSize::Small)
+				.icon_start(Some(PhosphorIcon::X))
+				.build(ui, theme, wk!([key]));
+			if remove.l_clicked() {
+				self.view.act(Action::RemoveKey(action));
+			}
+			ui.add_child(buttons, remove);
+		}
+		let choose = (ButtonBuilder::new())
+			.style(match is_choosing {
+				true => ButtonStyle::Primary,
+				false => ButtonStyle::Secondary,
+			})
+			.size(ButtonSize::Small)
+			.width(fixed(200.0))
+			.label(Some(&label))
+			.build(ui, theme, wk!([key]));
+		if choose.l_clicked() {
+			let action = (!is_choosing).then_some(action);
+			self.view.act(Action::ChooseKey(action));
+		}
+		ui.add_child(buttons, choose);
+		ui.add_child(row, buttons);
+		ui.add_child(self.column, row);
 	}
 
 	fn noise(&self, ui: &mut UiContext, sound: &SoundSettings) {
@@ -1039,6 +1129,11 @@ impl Content<'_> {
 		let bitrate = self.number(ui, wk!(), &t!("settings.bitrate"), screen.bitrate, range, 500, show);
 		self.change(|settings| settings.screen.bitrate = bitrate);
 		self.note(ui, wk!(), &t!("settings.bitrate_about"), color);
+
+		self.divider(ui, wk!());
+		let (name, about) = (t!("settings.screen_sound"), t!("settings.screen_sound_about"));
+		let is_on = self.switch(ui, wk!(), &name, &about, self.settings().screen_sound);
+		self.change(|settings| settings.screen_sound = is_on);
 	}
 
 	fn notifications(&self, ui: &mut UiContext) {

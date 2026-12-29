@@ -8,7 +8,7 @@
 # Dependencies: echo printf sed wget jq fonttools
 
 # The icons to keep in the font
-ICONS_FILL="arrow-bend-up-left bell browser caret-down chat-circle copy ear ear-slash eye eye-slash file gear-six hash key megaphone microphone microphone-slash monitor palette paper-plane-right pencil-simple phone phone-disconnect play plus robot sign-out speaker-high stop trash user users video-camera video-camera-slash x"
+ICONS_FILL="arrow-bend-up-left bell browser caret-down chat-circle copy ear ear-slash eye eye-slash file gear-six hash key keyboard megaphone microphone microphone-slash monitor palette paper-plane-right pencil-simple phone phone-disconnect play plus robot sign-out speaker-high stop trash user users video-camera video-camera-slash x"
 ICONS_BOLD="check control magnifying-glass paperclip"
 
 FONT_FOLDER=assets/fonts      # Final folder location

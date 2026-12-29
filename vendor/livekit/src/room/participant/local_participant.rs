@@ -266,11 +266,16 @@ impl LocalParticipant {
             disable_red,
             encryption: proto::encryption::Type::from(self.local.encryption_type) as i32,
             stream: options.stream.clone(),
+            stereo: options.stereo,
             ..Default::default()
         };
 
         if options.preconnect_buffer {
             req.audio_features.push(proto::AudioTrackFeature::TfPreconnectBuffer as i32);
+        }
+
+        if options.stereo {
+            req.audio_features.push(proto::AudioTrackFeature::TfStereo as i32);
         }
 
         let mut encodings = Vec::default();

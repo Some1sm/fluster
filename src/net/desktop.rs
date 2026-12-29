@@ -16,14 +16,16 @@
  * You should have received a copy of the GNU Affero General Public License
  * along with Fluster. If not, see <https://www.gnu.org/licenses/>.
  */
-//! What Fluster asks from the desktop: notifications, the dialog that picks files, and a key that works everywhere.
+//! What Fluster asks from the desktop: notifications, the dialog that picks files, and keys that work everywhere.
 //!
 //! Only Linux desktops are supported so far. On others there is none of it.
+
+use std::collections::HashMap;
 
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use super::{Events, types::Id};
-use crate::voice::TalkKey;
+use crate::{settings::KeyAction, voice::TalkKey};
 
 /// What someone did with a notification.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -43,31 +45,30 @@ pub struct Notification {
 	pub has_sound: bool,
 }
 
-/// The key for push to talk, as far as the desktop is concerned.
+/// The keys for calls, as far as the desktop is concerned.
 #[derive(Debug, Clone, PartialEq)]
-pub enum TalkShortcut {
+pub enum DesktopKeys {
 	/// The desktop may be asking the person.
 	Waiting,
-	/// It works, and this is what the desktop calls the key. There may be none.
-	Ready(String),
+	/// It works, and this is what the desktop calls the keys. Not everything has to have one.
+	Ready(HashMap<KeyAction, String>),
 	Failed(String),
 }
 
-/// What it takes to listen for that key.
+/// What it takes to listen for them.
 #[derive(Debug)]
-pub struct ListenForKey {
-	pub key: TalkKey,
-	/// The key that we would like, in the words of the XDG shortcuts specification.
-	pub wish: Option<String>,
+pub struct ListenForKeys {
+	pub talk_key: TalkKey,
+	/// The keys that we would like, in the words of the XDG shortcuts specification.
+	pub wishes: HashMap<KeyAction, String>,
 }
 
 #[cfg(target_os = "linux")]
-pub use linux::{Desktop, listen_for_key, pick_files};
+pub use linux::{Desktop, listen_for_keys, pick_files};
 
 #[cfg(target_os = "linux")]
 mod linux {
 	use std::{
-		collections::HashMap,
 		path::PathBuf,
 		sync::{
 			Arc, Mutex,
@@ -369,28 +370,39 @@ mod linux {
 		}
 	}
 
-	/// Watch a key even while another window has the keyboard. It goes on until it's dropped. Whenever there is something
-	/// in `change`, the desktop lets the person choose another key.
-	pub async fn listen_for_key(wanted: ListenForKey, mut change: UnboundedReceiver<()>, events: Events) {
-		let release = Release(wanted.key.clone());
-		let result = try_listen_for_key(wanted, &mut change, &events).await;
+	/// What a key does, for the settings of the desktop.
+	fn describe(action: KeyAction) -> String {
+		match action {
+			KeyAction::Talk => rust_i18n::t!("settings.push_to_talk"),
+			KeyAction::Mute => rust_i18n::t!("keys.mute"),
+			KeyAction::Deafen => rust_i18n::t!("keys.deafen"),
+			KeyAction::Camera => rust_i18n::t!("keys.camera"),
+			KeyAction::Screen => rust_i18n::t!("keys.screen"),
+			KeyAction::Leave => rust_i18n::t!("keys.leave"),
+		}
+		.into_owned()
+	}
+
+	/// Watch keys even while another window has the keyboard. It goes on until it's dropped. Whenever there is something
+	/// in `change`, the desktop lets the person choose other keys.
+	pub async fn listen_for_keys(wanted: ListenForKeys, mut change: UnboundedReceiver<()>, events: Events) {
+		let release = Release(wanted.talk_key.clone());
+		let result = try_listen_for_keys(wanted, &mut change, &events).await;
 		drop(release);
 		let problem = match result {
 			Ok(problem) => problem,
 			Err(e) => e.to_string(),
 		};
-		tracing::warn!("There is no key for push to talk: {problem}");
-		events.send(Event::TalkShortcut(TalkShortcut::Failed(problem)));
+		tracing::warn!("There are no keys for other windows: {problem}");
+		events.send(Event::DesktopKeys(DesktopKeys::Failed(problem)));
 	}
 
 	/// Returns why it's over.
-	async fn try_listen_for_key(
-		wanted: ListenForKey,
+	async fn try_listen_for_keys(
+		wanted: ListenForKeys,
 		change: &mut UnboundedReceiver<()>,
 		events: &Events,
 	) -> zbus::Result<String> {
-		const NAME: &str = "push-to-talk";
-
 		let connection = zbus::Connection::session().await?;
 		let registry = RegistryProxy::new(&connection).await?;
 		if let Err(e) = registry.register("fluster", HashMap::new()).await {
@@ -419,26 +431,30 @@ mod linux {
 		let proxy = SessionProxy::builder(&connection).path(&session)?.build().await?;
 		let mut closed = proxy.receive_closed().await?;
 
-		let description = rust_i18n::t!("settings.push_to_talk");
-		let mut about = HashMap::from([("description", Value::from(&*description))]);
-		if let Some(wish) = &wanted.wish {
-			about.insert("preferred_trigger", Value::from(wish.as_str()));
-		}
+		// All of them, so that each one can get a key later, in the settings of the desktop.
+		let about = KeyAction::ALL.map(|action| {
+			let mut about = HashMap::from([("description", Value::from(describe(action)))]);
+			if let Some(wish) = wanted.wishes.get(&action) {
+				about.insert("preferred_trigger", Value::from(wish.as_str()));
+			}
+			(action.id(), about)
+		});
 		let answer = Answer::expect(&connection).await?;
 		let options = HashMap::from([("handle_token", Value::from(answer.token.as_str()))]);
-		shortcuts
-			.bind_shortcuts(&session, &[(NAME, about)], "", options)
-			.await?;
+		shortcuts.bind_shortcuts(&session, &about, "", options).await?;
 		let Some(mut results) = answer.get().await? else {
 			return Ok(rust_i18n::t!("settings.shortcut_refused").into_owned());
 		};
-		let name_of = |shortcuts: Vec<Shortcut>| {
-			let ours = shortcuts.into_iter().find(|(name, _)| name == NAME);
-			let name = ours.and_then(|(_, mut about)| about.remove("trigger_description"));
-			TalkShortcut::Ready(name.and_then(|name| String::try_from(name).ok()).unwrap_or_default())
+		let action_of = |id: &str| KeyAction::ALL.into_iter().find(|action| action.id() == id);
+		let names_of = |shortcuts: Vec<Shortcut>| {
+			let names = shortcuts.into_iter().filter_map(|(id, mut about)| {
+				let name = String::try_from(about.remove("trigger_description")?).ok()?;
+				Some((action_of(&id)?, name)).filter(|(_, name)| !name.is_empty())
+			});
+			Event::DesktopKeys(DesktopKeys::Ready(names.collect()))
 		};
 		let bound = results.remove("shortcuts").map(Vec::<Shortcut>::try_from);
-		events.send(Event::TalkShortcut(name_of(bound.transpose()?.unwrap_or_default())));
+		events.send(names_of(bound.transpose()?.unwrap_or_default()));
 
 		loop {
 			tokio::select! {
@@ -448,16 +464,22 @@ mod linux {
 					match member.as_str() {
 						"Activated" | "Deactivated" => {
 							type Args = (OwnedObjectPath, String, u64, HashMap<String, OwnedValue>);
-							let (from, name, ..) = signal.body().deserialize::<Args>()?;
-							if from.as_str() == session.as_str() && name == NAME {
-								wanted.key.press(KeySource::Desktop, member == "Activated");
-								events.wake();
+							let (from, id, ..) = signal.body().deserialize::<Args>()?;
+							let action = action_of(&id).filter(|_| from.as_str() == session.as_str());
+							let is_pressed = member == "Activated";
+							match action {
+								Some(KeyAction::Talk) => {
+									wanted.talk_key.press(KeySource::Desktop, is_pressed);
+									events.wake();
+								}
+								Some(action) if is_pressed => events.press(action),
+								_ => {}
 							}
 						}
 						"ShortcutsChanged" => {
 							let (from, shortcuts) = signal.body().deserialize::<(OwnedObjectPath, Vec<Shortcut>)>()?;
 							if from.as_str() == session.as_str() {
-								events.send(Event::TalkShortcut(name_of(shortcuts)));
+								events.send(names_of(shortcuts));
 							}
 						}
 						_ => {}
@@ -465,7 +487,7 @@ mod linux {
 				}
 				Some(()) = change.recv() => {
 					if let Err(e) = shortcuts.configure_shortcuts(&session, "", HashMap::new()).await {
-						tracing::warn!("Cannot change the key: {e}");
+						tracing::warn!("Cannot change the keys: {e}");
 						events.send(Event::Error(rust_i18n::t!("settings.shortcut_elsewhere").into_owned()));
 					}
 				}
@@ -485,7 +507,7 @@ mod linux {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub use other::{Desktop, listen_for_key, pick_files};
+pub use other::{Desktop, listen_for_keys, pick_files};
 
 #[cfg(not(target_os = "linux"))]
 mod other {
@@ -510,8 +532,8 @@ mod other {
 		Err("not on this system yet, drop the files on the window instead")
 	}
 
-	pub async fn listen_for_key(_wanted: ListenForKey, _change: UnboundedReceiver<()>, events: Events) {
+	pub async fn listen_for_keys(_wanted: ListenForKeys, _change: UnboundedReceiver<()>, events: Events) {
 		let problem = "not on this system yet".to_owned();
-		events.send(super::super::Event::TalkShortcut(TalkShortcut::Failed(problem)));
+		events.send(super::super::Event::DesktopKeys(DesktopKeys::Failed(problem)));
 	}
 }

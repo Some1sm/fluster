@@ -3,7 +3,7 @@ name = "fluster"
 description = "A native desktop client for Fluxer."
 authors = ["Speykious", "Some1sm"]
 license = "AGPL-3.0"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 repository = "https://github.com/Some1sm/fluster"
 
@@ -69,8 +69,11 @@ thiserror = "2.0"
 tracing = "0.1"
 tracing-subscriber = "0.3"
 
-# Notifications, the file picker and cameras work differently on each system. Only Linux is there so far.
+# Notifications, the file picker, cameras and the sound of the screen work differently on each system. Only Linux is
+# there so far.
 [target.'cfg(target_os = "linux")'.dependencies]
+# The sound server. cpal uses it too, but only for whole devices.
+pulseaudio = "0.3.2"
 v4l = "0.14"
 zbus = { version = "5", default-features = false, features = ["tokio"] }
 

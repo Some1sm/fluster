@@ -38,11 +38,12 @@ use tokio::{
 use crate::{
 	bots::{Bot, Proof, ProofKind, Token},
 	session::{self, Session},
+	settings::KeyAction,
 	store::Page,
 	voice::{Devices, VoiceEvent},
 };
 use api::{Api, ApiError, LoginOutcome, ResetError, SearchQuery, SearchResults};
-use desktop::{Desktop, ListenForKey, Notification, NotificationAction, TalkShortcut};
+use desktop::{Desktop, DesktopKeys, ListenForKeys, Notification, NotificationAction};
 use gateway::{GatewayCommand, OwnVoiceState};
 use types::{Channel, Emoji, Id, Message, Status, Update};
 
@@ -144,10 +145,10 @@ pub enum Command {
 	},
 	Notify(Notification),
 	CloseNotification(Id),
-	/// Ask the desktop for a key that works in all windows, or give it back.
-	ListenForKey(Option<ListenForKey>),
-	/// Let the person choose another one.
-	ChangeKey,
+	/// Ask the desktop for keys that work in all windows, or give them back.
+	ListenForKeys(Option<ListenForKeys>),
+	/// Let the person choose other ones.
+	ChangeKeys,
 
 	Voice(OwnVoiceState),
 	Ring(Id),
@@ -189,7 +190,7 @@ pub enum Event {
 	/// What the settings page asked for.
 	Devices(Devices),
 	CameraTestFailed(String),
-	TalkShortcut(TalkShortcut),
+	DesktopKeys(DesktopKeys),
 	Bots(BotAnswer),
 
 	Resumed,
@@ -265,6 +266,8 @@ pub struct Image {
 #[derive(Clone)]
 pub struct Events {
 	sender: mpsc::Sender<Event>,
+	/// These don't wait for the window to be drawn, because that can take a while when nobody sees it.
+	presses: mpsc::Sender<KeyAction>,
 	wake: Arc<dyn Fn() + Send + Sync>,
 	/// The network thread has to act on some of them itself.
 	expired: UnboundedSender<()>,
@@ -274,6 +277,13 @@ impl Events {
 	/// Draw the window again, because something changed that isn't an event.
 	pub fn wake(&self) {
 		(self.wake)();
+	}
+
+	/// A key was pressed while another window had the keyboard.
+	pub fn press(&self, action: KeyAction) {
+		if self.presses.send(action).is_ok() {
+			(self.wake)();
+		}
 	}
 
 	pub fn send(&self, event: Event) {
@@ -290,6 +300,7 @@ impl Events {
 pub struct NetHandle {
 	commands: UnboundedSender<Command>,
 	events: mpsc::Receiver<Event>,
+	presses: mpsc::Receiver<KeyAction>,
 	event_sender: Events,
 }
 
@@ -302,6 +313,10 @@ impl NetHandle {
 		self.events.try_recv().ok()
 	}
 
+	pub fn next_press(&self) -> Option<KeyAction> {
+		self.presses.try_recv().ok()
+	}
+
 	/// For the other threads that have something to say to the interface.
 	pub fn event_sender(&self) -> Events {
 		self.event_sender.clone()
@@ -312,10 +327,12 @@ impl NetHandle {
 pub fn spawn(wake: impl Fn() + Send + Sync + 'static) -> NetHandle {
 	let (command_sender, commands) = unbounded_channel();
 	let (event_sender, event_receiver) = mpsc::channel();
+	let (press_sender, press_receiver) = mpsc::channel();
 	let (expired_sender, expired) = unbounded_channel();
 
 	let events = Events {
 		sender: event_sender,
+		presses: press_sender,
 		wake: Arc::new(wake),
 		expired: expired_sender,
 	};
@@ -338,6 +355,7 @@ pub fn spawn(wake: impl Fn() + Send + Sync + 'static) -> NetHandle {
 	NetHandle {
 		commands: command_sender,
 		events: event_receiver,
+		presses: press_receiver,
 		event_sender,
 	}
 }
@@ -365,7 +383,7 @@ struct Net {
 	online: Option<Online>,
 	fetching: HashSet<String>,
 	desktop: Desktop,
-	/// The task that watches the key for push to talk, and the way to change that key.
+	/// The task that watches the keys for other windows, and the way to change them.
 	key_task: Option<(JoinHandle<()>, UnboundedSender<()>)>,
 }
 
@@ -611,18 +629,18 @@ impl Net {
 				let desktop = self.desktop.clone();
 				tokio::spawn(async move { desktop.close(channel).await });
 			}
-			Command::ListenForKey(wanted) => {
+			Command::ListenForKeys(wanted) => {
 				if let Some((task, _)) = self.key_task.take() {
 					task.abort();
 				}
 				if let Some(wanted) = wanted {
 					let (sender, change) = unbounded_channel();
-					self.events.send(Event::TalkShortcut(TalkShortcut::Waiting));
-					let task = tokio::spawn(desktop::listen_for_key(wanted, change, events));
+					self.events.send(Event::DesktopKeys(DesktopKeys::Waiting));
+					let task = tokio::spawn(desktop::listen_for_keys(wanted, change, events));
 					self.key_task = Some((task, sender));
 				}
 			}
-			Command::ChangeKey => {
+			Command::ChangeKeys => {
 				if let Some((_, change)) = &self.key_task {
 					let _ = change.send(());
 				}
@@ -1021,6 +1039,7 @@ mod live_tests {
 			let (gateway, commands) = unbounded_channel();
 			let sender = Events {
 				sender,
+				presses: mpsc::channel().0,
 				wake: Arc::new(|| {}),
 				expired: expired_sender,
 			};
@@ -1135,6 +1154,7 @@ mod live_tests {
 		let (events, _answers) = mpsc::channel();
 		let events = Events {
 			sender: events,
+			presses: mpsc::channel().0,
 			wake: Arc::new(|| {}),
 			expired: unbounded_channel().0,
 		};

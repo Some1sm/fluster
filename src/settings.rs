@@ -46,6 +46,9 @@ pub struct Settings {
 	/// The name of a camera. Nothing means the first one that works.
 	pub camera: Option<String>,
 	pub screen: ScreenSettings,
+	/// Also share what the computer plays.
+	pub screen_sound: bool,
+	pub keys: KeySettings,
 	pub notifications: NotificationSettings,
 	pub music_bot: MusicBotSettings,
 }
@@ -72,7 +75,8 @@ pub struct SoundSettings {
 	pub push_to_talk: bool,
 	/// What the window system calls the key, or the mouse button.
 	pub talk_key: Option<String>,
-	/// Ask the desktop for a key that works in other windows too.
+	/// What [`KeySettings::everywhere`] was before there were other keys. Only for files from back then.
+	#[serde(skip_serializing)]
 	pub talk_everywhere: bool,
 	/// Only send something while someone speaks.
 	pub voice_activation: bool,
@@ -106,6 +110,54 @@ pub enum VoiceMode {
 	Volume,
 	/// Both.
 	Hybrid,
+}
+
+/// Something that a key can do in a call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KeyAction {
+	/// Push to talk. This is the only one where it matters how long the key is held.
+	Talk,
+	Mute,
+	Deafen,
+	Camera,
+	Screen,
+	Leave,
+}
+
+impl KeyAction {
+	pub const ALL: [Self; 6] = [
+		Self::Talk,
+		Self::Mute,
+		Self::Deafen,
+		Self::Camera,
+		Self::Screen,
+		Self::Leave,
+	];
+
+	/// The desktop remembers its keys by this name.
+	pub fn id(self) -> &'static str {
+		match self {
+			Self::Talk => "push-to-talk",
+			Self::Mute => "toggle-mute",
+			Self::Deafen => "toggle-deafen",
+			Self::Camera => "toggle-camera",
+			Self::Screen => "toggle-screen",
+			Self::Leave => "leave-call",
+		}
+	}
+}
+
+/// The keys for calls, except for the one for push to talk. They can have others in front, like "Ctrl+Shift+KeyM".
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KeySettings {
+	pub mute: Option<String>,
+	pub deafen: Option<String>,
+	pub camera: Option<String>,
+	pub screen: Option<String>,
+	pub leave: Option<String>,
+	/// Ask the desktop for keys that work in other windows too.
+	pub everywhere: bool,
 }
 
 /// How the screen is shared.
@@ -148,6 +200,8 @@ impl Default for Settings {
 			sound: SoundSettings::default(),
 			camera: None,
 			screen: ScreenSettings::default(),
+			screen_sound: true,
+			keys: KeySettings::default(),
 			notifications: NotificationSettings::default(),
 			music_bot: MusicBotSettings::default(),
 		}
@@ -176,6 +230,20 @@ impl Default for SoundSettings {
 			level_others: false,
 			ducking: 0,
 			comfort_noise: false,
+		}
+	}
+}
+
+impl Default for KeySettings {
+	fn default() -> Self {
+		// These two are the same in other programs for calls.
+		Self {
+			mute: Some("Ctrl+Shift+KeyM".into()),
+			deafen: Some("Ctrl+Shift+KeyD".into()),
+			camera: None,
+			screen: None,
+			leave: None,
+			everywhere: false,
 		}
 	}
 }
@@ -216,6 +284,39 @@ impl Settings {
 			tracing::error!("Could not save the settings to {}: {e}", path.display());
 		}
 	}
+
+	pub fn key(&self, action: KeyAction) -> Option<&str> {
+		match action {
+			KeyAction::Talk => &self.sound.talk_key,
+			KeyAction::Mute => &self.keys.mute,
+			KeyAction::Deafen => &self.keys.deafen,
+			KeyAction::Camera => &self.keys.camera,
+			KeyAction::Screen => &self.keys.screen,
+			KeyAction::Leave => &self.keys.leave,
+		}
+		.as_deref()
+	}
+
+	/// One key only does one thing, so whatever used it before loses it.
+	pub fn set_key(&mut self, action: KeyAction, key: Option<String>) {
+		for other in KeyAction::ALL {
+			if key.is_some() && self.key(other) == key.as_deref() {
+				*self.key_mut(other) = None;
+			}
+		}
+		*self.key_mut(action) = key;
+	}
+
+	fn key_mut(&mut self, action: KeyAction) -> &mut Option<String> {
+		match action {
+			KeyAction::Talk => &mut self.sound.talk_key,
+			KeyAction::Mute => &mut self.keys.mute,
+			KeyAction::Deafen => &mut self.keys.deafen,
+			KeyAction::Camera => &mut self.keys.camera,
+			KeyAction::Screen => &mut self.keys.screen,
+			KeyAction::Leave => &mut self.keys.leave,
+		}
+	}
 }
 
 fn path() -> Option<PathBuf> {
@@ -234,6 +335,9 @@ fn load_from(path: &Path) -> Option<Settings> {
 	sound.noise_strength = sound.noise_strength.clamp(1, MAX_NOISE_STRENGTH);
 	sound.threshold = sound.threshold.min(100);
 	sound.ducking = sound.ducking.min(100);
+	if std::mem::take(&mut sound.talk_everywhere) && sound.push_to_talk {
+		settings.keys.everywhere = true;
+	}
 	let screen = &mut settings.screen;
 	screen.max_height = screen.max_height.map(|height| height.max(240));
 	screen.frames_per_second = screen.frames_per_second.clamp(1, MAX_FRAMES_PER_SECOND);
@@ -291,8 +395,30 @@ mod tests {
 		assert_eq!(screen.max_height, Some(1080));
 		assert!(settings.sound.noise_suppression && settings.notifications.messages);
 
+		assert!(settings.screen_sound && !settings.keys.everywhere);
+
+		// The key for other windows was only for push to talk once.
+		fs::write(&path, r#"{"sound": {"push_to_talk": true, "talk_everywhere": true}}"#).unwrap();
+		let mut settings = load_from(&path).unwrap();
+		assert!(settings.keys.everywhere);
+		settings.keys.everywhere = false;
+		save_to(&path, &settings).unwrap();
+		assert_eq!(load_from(&path), Some(settings));
+
 		fs::write(&path, "nonsense").unwrap();
 		assert_eq!(load_from(&path), None);
 		fs::remove_dir_all(folder).unwrap();
+	}
+
+	#[test]
+	fn keys() {
+		let mut settings = Settings::default();
+		assert_eq!(settings.key(KeyAction::Mute), Some("Ctrl+Shift+KeyM"));
+		settings.set_key(KeyAction::Leave, Some("Ctrl+Shift+KeyM".into()));
+		assert_eq!(settings.key(KeyAction::Leave), Some("Ctrl+Shift+KeyM"));
+		assert_eq!(settings.key(KeyAction::Mute), None, "it can't do both");
+		settings.set_key(KeyAction::Leave, None);
+		assert_eq!(settings.key(KeyAction::Leave), None);
+		assert_eq!(settings.key(KeyAction::Deafen), Some("Ctrl+Shift+KeyD"));
 	}
 }

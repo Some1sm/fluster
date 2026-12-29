@@ -208,7 +208,7 @@ pub struct Voice {
 }
 
 impl Voice {
-	fn new(mixer: Arc<Mutex<Mixer>>, is_person: bool) -> Self {
+	pub fn new(mixer: Arc<Mutex<Mixer>>, is_person: bool) -> Self {
 		static COUNTER: AtomicU64 = AtomicU64::new(0);
 		let id = COUNTER.fetch_add(1, Ordering::Relaxed);
 		let queue = Queue {
@@ -239,7 +239,7 @@ impl Drop for Voice {
 }
 
 #[derive(Default)]
-struct Mixer {
+pub struct Mixer {
 	voices: HashMap<u64, Queue>,
 }
 
@@ -252,7 +252,7 @@ struct Queue {
 }
 
 impl Mixer {
-	fn mix(&mut self, block: &mut [Frame], is_level: bool) {
+	pub fn mix(&mut self, block: &mut [Frame], is_level: bool) {
 		block.fill([0.0; 2]);
 		for queue in self.voices.values_mut() {
 			if !queue.is_playing && queue.frames.len() < START_AT {
@@ -765,7 +765,7 @@ fn choose_config<E: Display>(
 	}
 }
 
-fn to_i16(sample: f32) -> i16 {
+pub fn to_i16(sample: f32) -> i16 {
 	(sample.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16
 }
 

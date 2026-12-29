@@ -1298,7 +1298,7 @@ dependencies = [
 
 [[package]]
 name = "fluster"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "arboard",
  "base64 0.22.1",
@@ -1318,6 +1318,7 @@ dependencies = [
  "mime_guess",
  "nnnoiseless",
  "open",
+ "pulseaudio",
  "reqwest",
  "ring",
  "rust-i18n",

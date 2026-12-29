@@ -24,10 +24,11 @@ use uing::{
 	TextInputAction, UiContext, WidgetKey, WidgetKeyHash, WidgetReaction,
 	frienderer::{Renderer, TextureHandle},
 	glam::Vec2,
-	windowing::{MouseButton, UingApp, winit::WinitPlatformInteractions},
+	windowing::{Modifiers, MouseButton, UingApp, winit::WinitPlatformInteractions},
 };
 use winit::{
 	event::{ElementState, KeyEvent},
+	event_loop::EventLoopProxy,
 	keyboard::{Key, NamedKey},
 	window::{UserAttentionType, Window},
 };
@@ -44,7 +45,7 @@ use crate::{
 	},
 	net::{self, Event, NetHandle},
 	session,
-	settings::Settings,
+	settings::{KeyAction, Settings},
 	store::{Page, Store},
 	voice::KeySource,
 };
@@ -92,6 +93,8 @@ struct SceneState {
 	window: Arc<Window>,
 	/// Frames left to draw even if nothing else happens.
 	settle_frames: u8,
+	/// A key like Shift that is held, as long as nothing else was pressed at the same time.
+	lone_modifier: Option<String>,
 	viewport: Vec2,
 	theme: Theme,
 
@@ -112,14 +115,17 @@ pub struct MainScene {
 }
 
 impl MainScene {
-	pub fn new(window: Arc<Window>, scale_factor: f32, viewport: Vec2) -> Self {
+	pub fn new(window: Arc<Window>, wake: EventLoopProxy<()>, scale_factor: f32, viewport: Vec2) -> Self {
 		rust_i18n::set_locale("en");
 
 		let theme = theme_dark();
 
 		let net = net::spawn({
 			let window = Arc::clone(&window);
-			move || window.request_redraw()
+			move || {
+				window.request_redraw();
+				let _ = wake.send_event(());
+			}
 		});
 
 		let mut ui = UiContext::new(
@@ -152,6 +158,7 @@ impl MainScene {
 			state: SceneState {
 				window,
 				settle_frames: SETTLE_FRAMES,
+				lone_modifier: None,
 				viewport,
 				theme,
 				logo_128: None,
@@ -204,6 +211,13 @@ impl Scene for MainScene {
 		if !is_focused {
 			// Nobody will tell us when it's released.
 			self.state.chat.talk_key.press(KeySource::Window, false);
+			self.state.lone_modifier = None;
+		}
+	}
+
+	fn on_wake(&mut self) {
+		while let Some(action) = self.state.net.next_press() {
+			self.state.use_key(action, KeySource::Desktop, &mut self.ui);
 		}
 	}
 
@@ -219,15 +233,16 @@ impl UingApp<KeyEvent> for MainScene {
 
 	fn on_mouse_button(&mut self, pressed: bool, button: MouseButton) {
 		if let Some(name) = keys::name_of_button(button)
-			&& self.state.on_button(&name, pressed, false)
+			&& self.state.on_button(&mut self.ui, &name, (pressed, false), false)
 		{
 			return;
 		}
+		self.state.lone_modifier = None;
 		self.ui.on_mouse_button(pressed, button);
 	}
 
 	fn on_key_input(&mut self, key_event: &winit::event::KeyEvent) -> bool {
-		if self.state.on_key(&self.ui, key_event) {
+		if self.state.on_key(&mut self.ui, key_event) {
 			return true;
 		}
 		if self.state.on_shortcut(&self.ui, key_event) {
@@ -355,33 +370,78 @@ fn set_text_input(ui: &mut UiContext, key: WidgetKey, text: &str) {
 }
 
 impl SceneState {
-	/// Keys that open the microphone, or that are going to.
-	fn on_key(&mut self, ui: &UiContext, key_event: &KeyEvent) -> bool {
+	/// Keys that do something in calls, or that are going to.
+	fn on_key(&mut self, ui: &mut UiContext, key_event: &KeyEvent) -> bool {
 		let is_pressed = key_event.state == ElementState::Pressed;
 		let is_escape = key_event.logical_key == Key::Named(NamedKey::Escape);
-		if is_escape && is_pressed && self.chat.is_choosing_key() {
+		if is_escape && is_pressed && self.chat.choosing_key().is_some() {
 			self.chat.choose_key(None);
 			self.settle_frames = SETTLE_FRAMES;
 			return true;
 		}
 		let is_text = (key_event.text.as_ref()).is_some_and(|text| !text.chars().any(char::is_control));
-		self.on_button(
-			&keys::name_of_key(key_event.physical_key),
-			is_pressed,
-			is_text && ui.is_focus_text() && !ui.modifier_ctrl(),
-		)
+		let is_plain = !ui.modifier_ctrl() && !ui.modifier_alt() && !ui.modifier_super();
+		let is_writing = is_text && is_plain && ui.is_focus_text();
+		let name = keys::name_of_key(key_event.physical_key);
+		self.on_button(ui, &name, (is_pressed, key_event.repeat), is_writing)
 	}
 
 	/// Returns whether this was all it means.
-	fn on_button(&mut self, name: &str, is_pressed: bool, is_writing: bool) -> bool {
+	fn on_button(
+		&mut self,
+		ui: &mut UiContext,
+		name: &str,
+		(is_pressed, is_repeat): (bool, bool),
+		is_writing: bool,
+	) -> bool {
 		if self.page_id != PageId::Chat {
 			return false;
 		}
-		if is_pressed && self.chat.is_choosing_key() {
-			self.chat.choose_key(Some(name.to_owned()));
-			self.settle_frames = SETTLE_FRAMES;
+		let held = Modifiers {
+			shift: ui.modifier_shift(),
+			ctrl: ui.modifier_ctrl(),
+			alt: ui.modifier_alt(),
+			meta: ui.modifier_super(),
+		};
+		let full_name = keys::with_modifiers(name, held);
+
+		// On its own, something like Shift only counts when it's released. Before that, it could still become a capital
+		// letter or another shortcut.
+		let is_modifier = keys::is_modifier(name);
+		let was_alone = is_modifier && !is_pressed && self.lone_modifier.as_deref() == Some(name);
+		if !is_repeat {
+			let is_alone = is_modifier && is_pressed && self.lone_modifier.is_none();
+			self.lone_modifier = is_alone.then(|| name.to_owned());
+		}
+		let is_used = match is_modifier {
+			true => was_alone,
+			false => is_pressed && !is_repeat,
+		};
+
+		if let Some(action) = self.chat.choosing_key() {
+			let chosen = match action {
+				KeyAction::Talk => (is_pressed && !is_repeat).then_some(name),
+				_ => is_used.then_some(&*full_name),
+			};
+			if let Some(name) = chosen {
+				self.chat.choose_key(Some(name.to_owned()));
+				self.settle_frames = SETTLE_FRAMES;
+			}
+			return is_pressed;
+		}
+
+		let toggles = KeyAction::ALL.into_iter().filter(|action| *action != KeyAction::Talk);
+		let mut toggles = toggles.filter(|action| self.chat.settings.key(*action) == Some(&full_name));
+		if let Some(action) = toggles.next()
+			&& self.chat.calls.current.is_some()
+			&& !is_writing
+		{
+			if is_used {
+				self.use_key(action, KeySource::Window, ui);
+			}
 			return true;
 		}
+
 		let sound = &self.chat.settings.sound;
 		if !sound.push_to_talk || sound.talk_key.as_deref() != Some(name) {
 			return false;
@@ -389,6 +449,15 @@ impl SceneState {
 		// Letting go always counts, in case something else got the focus in the meantime.
 		(self.chat.talk_key).press(KeySource::Window, is_pressed && !is_writing);
 		!is_writing
+	}
+
+	/// Do what a key is for. If there is no call, it's for nothing.
+	fn use_key(&mut self, action: KeyAction, source: KeySource, ui: &mut UiContext) {
+		if self.page_id == PageId::Chat {
+			(self.chat).use_key(action, source, &mut self.store, &self.net, ui);
+			self.settle_frames = SETTLE_FRAMES;
+			self.window.request_redraw();
+		}
 	}
 
 	/// Keys that mean something else here than in other text inputs.
@@ -525,7 +594,7 @@ impl SceneState {
 		self.page_id = PageId::Login;
 		self.store = Store::default();
 		self.chat.save_settings();
-		self.net.send(net::Command::ListenForKey(None));
+		self.net.send(net::Command::ListenForKeys(None));
 		self.chat = ChatState::new(std::mem::take(&mut self.chat.settings));
 		ui.focus_on(None);
 	}
@@ -560,7 +629,7 @@ impl SceneState {
 				self.chat.max_file_size = max_file_size;
 				self.chat.search_key = Some(pages::chat::search_key().hash());
 				self.chat.invite_key = Some(pages::chat::invite_key().hash());
-				self.chat.listen_for_key(&self.net);
+				self.chat.listen_for_keys(&self.net);
 			}
 			// The network thread turns this one into a SignedOut.
 			Event::SessionExpired => {}
@@ -571,7 +640,7 @@ impl SceneState {
 				}
 			}
 			Event::CameraTestFailed(error) => self.chat.on_camera_test_failed(&error),
-			Event::TalkShortcut(shortcut) => self.chat.talk_shortcut = Some(shortcut),
+			Event::DesktopKeys(keys) => self.chat.desktop_keys = Some(keys),
 			Event::Bots(answer) => self.chat.bots.on_answer(answer, ui),
 
 			Event::Resumed => {

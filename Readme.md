@@ -29,13 +29,14 @@ small changes, are in [vendor](vendor). Each one has a Readme.md that says what 
 - Communities, channels and direct messages, with unread marks and mention counts, in your own order.
 - Reading and writing messages: history, replies, edits, deleting, reactions, typing indicators.
 - **Voice and video**: voice channels, and calls in direct messages and groups with ringing. With your camera,
-  screen sharing, and watching what others share, all end-to-end encrypted if the server wants that.
+  screen sharing with sound, and watching what others share, all end-to-end encrypted if the server wants that.
 - **Sending files**: with the paperclip, by pasting files or a picture, or by dropping them on the window.
 - **Desktop notifications** for messages and calls. They follow the notification settings of your account, and
   you can answer or decline a call right there.
 - **Search**, in one channel or in a whole community, and jumping to what you found.
 - **Settings**, behind the gear at the bottom left: your status, which microphone, speakers and camera to use and
   how loud, codec, resolution, frame rate and bitrate for screen sharing, what notifications show, and the zoom.
+- **Keys for calls**: mute yourself, turn off all sound and more, also from other windows. See [below](#keys).
 - **Sound settings**: push to talk, voice activation with a live meter, noise removal, and more.
   See [below](#sound).
 - **Bots**, also in the settings: make a bot, get its token, add it to a community, and write the settings file for a
@@ -58,8 +59,11 @@ Calls:
 - There are no volume controls for single people.
 - In encrypted calls, the screen is always shared with VP8 or VP9. H.264 and AV1 don't work reliably with the
   encryption of LiveKit's library.
-- Screen sharing has no sound. On X11 it's always the first screen. On Wayland, your desktop asks which screen
-  or window you want to share.
+- On X11, screen sharing always shows the first screen. On Wayland, your desktop asks which screen or window you want
+  to share.
+- The sound that comes with it is the one of all programs, even if you only share one window. The call itself is left
+  out. It needs PipeWire or PulseAudio, and can be turned off in the settings, below *Screen sharing*.
+- What others send is played in mono.
 
 Files and notifications:
 
@@ -77,7 +81,7 @@ in `settings.json` next to it.
 All of this is in the settings, below *Voice and video*, and works in the middle of a call:
 
 - **Push to talk**, with a key or a mouse button. It works while you're in Fluster's window. For a key that works in
-  other windows and games too, turn on *A key for other windows too*. Your desktop then asks which one, if it has the
+  other windows and games too, turn on *Keys for other windows too*. Your desktop then asks which ones, if it has the
   [portal](https://flatpak.github.io/xdg-desktop-portal/) for it. KDE Plasma and GNOME do.
 - **Voice activation**: what counts is whether it sounds like a voice, whether it's louder than the knob on the meter,
   or both. Together with push to talk, you have to hold the key *and* speak.
@@ -153,6 +157,12 @@ fill it in.
 | <kbd>Ctrl</kbd>+<kbd>F</kbd> | Search |
 | <kbd>Ctrl</kbd>+<kbd>+</kbd>, <kbd>−</kbd> or <kbd>0</kbd> | Zoom in, out, or back to 100 % |
 | <kbd>Esc</kbd> | Cancel a reply or an edit, or close the search or the settings |
+| <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>M</kbd> | In a call: turn the microphone on or off |
+| <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>D</kbd> | In a call: turn all sound on or off |
+
+The last two can be changed in the settings, below *Keys*. There you can also choose keys for the camera, for sharing
+the screen and for leaving the call, and mouse buttons work too. With *Keys for other windows too*, your desktop watches
+them everywhere, for example while you're in a game.
 
 ## Searching
 

@@ -66,7 +66,7 @@ fn peak(block: &[i16]) -> f32 {
 pub struct TalkKey(Arc<AtomicU8>);
 
 /// Who says so. Both can see the key at the same time.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum KeySource {
 	Window = 1,
 	Desktop = 2,
