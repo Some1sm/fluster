@@ -33,7 +33,7 @@ use crate::{
 	gui::{
 		components::{
 			button::{ButtonBuilder, ButtonSize, ButtonStyle},
-			icon::PhosphorIcon,
+			icon::{PhosphorIcon, phosphor_icon},
 		},
 		text,
 		theme::*,
@@ -54,6 +54,9 @@ pub fn composer(view: &View, ui: &mut UiContext, channel: &Channel) -> (WidgetRe
 		.build();
 
 	compose_banner(view, ui, footer.id());
+	if view.chat.editing.is_none() {
+		chosen_files(view, ui, footer.id());
+	}
 
 	let key = wk!();
 	let text_height = (ui.get_text_input(key.hash()))
@@ -74,6 +77,17 @@ pub fn composer(view: &View, ui: &mut UiContext, channel: &Channel) -> (WidgetRe
 		.size_wh(FILL, HUG_ROUND)
 		.flex_row(SPACING_2)
 		.build();
+	if view.chat.editing.is_none() {
+		let attach = ButtonBuilder::new()
+			.style(ButtonStyle::GhostMuted)
+			.icon_start(Some(PhosphorIcon::Paperclip))
+			.anchorigin(uing::Anchor::BOTTOM_LEFT)
+			.build(ui, theme, wk!());
+		if attach.l_clicked() {
+			view.act(Action::PickFiles);
+		}
+		ui.add_child(row, attach);
+	}
 	let input = ui.text_input(
 		key,
 		|b| {
@@ -119,6 +133,62 @@ pub fn composer(view: &View, ui: &mut UiContext, channel: &Channel) -> (WidgetRe
 	ui.add_child(footer, typing);
 
 	(footer, (key, input.id()))
+}
+
+/// The files that the next message is going to have.
+fn chosen_files(view: &View, ui: &mut UiContext, footer: WidgetId) {
+	let theme = view.theme;
+	let files = view.chat.channel.and_then(|channel| view.chat.files.get(&channel));
+	let Some(files) = files.filter(|files| !files.is_empty()) else {
+		return;
+	};
+
+	let row = (ui.build_widget(wk!()))
+		.size_wh(FILL, HUG_ROUND)
+		.flex_row_wrap(SPACING_2)
+		.pad_hv(0.0, SPACING_2)
+		.build();
+	for (i, file) in files.iter().enumerate() {
+		let chip = (ui.build_widget(wk!(i)))
+			.size_hug_round()
+			.flex_row(SPACING_2)
+			.pad_trbl(SPACING_1, SPACING_1, SPACING_1, SPACING_3)
+			.color(theme.background_tertiary)
+			.border_radius(Vec4::splat(RADIUS_LG))
+			.build();
+		let icon = phosphor_icon(ui, wk!(i), PhosphorIcon::File, 16.0, theme.text_secondary)
+			.center()
+			.build();
+		ui.add_child(chip, icon);
+		let label = format!("{} ({})", shorten(&file.name), text::file_size(file.size));
+		let tp = theme.tp_regular(FONT_SIZE_SM).color(theme.text_secondary);
+		let label = ui.label(wk!(i), &label, &tp).not_selectable().center().build();
+		ui.add_child(chip, label);
+		let remove = (ButtonBuilder::new())
+			.style(ButtonStyle::GhostMuted)
+			.size(ButtonSize::Small)
+			.icon_start(Some(PhosphorIcon::X))
+			.build(ui, theme, wk!(i));
+		if remove.l_clicked() {
+			view.act(Action::RemoveFile(i));
+		}
+		ui.add_child(chip, remove);
+		ui.add_child(row, chip);
+	}
+	ui.add_child(footer, row);
+}
+
+/// Leave out the middle of long names, because the end says what kind of file it is.
+fn shorten(name: &str) -> String {
+	const START: usize = 24;
+	const END: usize = 12;
+
+	let characters: Vec<char> = name.chars().collect();
+	if characters.len() <= START + END + 1 {
+		return name.to_owned();
+	}
+	let (start, end) = (&characters[..START], &characters[characters.len() - END..]);
+	format!("{}…{}", String::from_iter(start), String::from_iter(end))
 }
 
 fn typing_text(view: &View, channel: &Channel) -> Option<String> {
@@ -174,4 +244,16 @@ fn compose_banner(view: &View, ui: &mut UiContext, footer: WidgetId) {
 		ui.add_child(banner, cancel);
 	}
 	ui.add_child(footer, banner);
+}
+
+#[cfg(test)]
+mod tests {
+	use super::shorten;
+
+	#[test]
+	fn long_names() {
+		assert_eq!(shorten("photo.jpg"), "photo.jpg");
+		let name = format!("{}.tar.gz", "ä".repeat(60));
+		assert_eq!(shorten(&name), format!("{}…{}.tar.gz", "ä".repeat(24), "ä".repeat(5)));
+	}
 }

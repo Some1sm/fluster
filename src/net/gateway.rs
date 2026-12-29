@@ -22,7 +22,7 @@
 use std::{sync::Arc, time::Duration};
 
 use futures_util::{SinkExt, StreamExt};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{
 	net::TcpStream,
@@ -46,12 +46,14 @@ mod op {
 	pub const DISPATCH: u64 = 0;
 	pub const HEARTBEAT: u64 = 1;
 	pub const IDENTIFY: u64 = 2;
+	pub const VOICE_STATE_UPDATE: u64 = 4;
 	pub const RESUME: u64 = 6;
 	pub const RECONNECT: u64 = 7;
 	pub const REQUEST_GUILD_MEMBERS: u64 = 8;
 	pub const INVALID_SESSION: u64 = 9;
 	pub const HELLO: u64 = 10;
 	pub const HEARTBEAT_ACK: u64 = 11;
+	pub const ERROR: u64 = 12;
 	pub const LAZY_REQUEST: u64 = 14;
 }
 
@@ -78,6 +80,24 @@ pub enum GatewayCommand {
 		guild: Id,
 		users: Vec<Id>,
 	},
+	Voice(OwnVoiceState),
+}
+
+/// What the others should know about our side of a call.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct OwnVoiceState {
+	pub guild_id: Option<Id>,
+	/// `None` to leave.
+	pub channel_id: Option<Id>,
+	/// The server gives us one when we join.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub connection_id: Option<String>,
+	pub self_mute: bool,
+	pub self_deaf: bool,
+	pub self_video: bool,
+	pub self_stream: bool,
+	/// The screens that we're watching.
+	pub viewer_stream_keys: Vec<String>,
 }
 
 impl GatewayCommand {
@@ -91,6 +111,7 @@ impl GatewayCommand {
 				"op": op::REQUEST_GUILD_MEMBERS,
 				"d": {"guild_id": guild, "user_ids": users},
 			}),
+			Self::Voice(state) => json!({"op": op::VOICE_STATE_UPDATE, "d": state}),
 		}
 	}
 }
@@ -257,6 +278,11 @@ async fn drive(
 					}
 					op::HEARTBEAT => heartbeat(&mut socket, resume.as_ref()).await?,
 					op::HEARTBEAT_ACK => acknowledged = true,
+					op::ERROR => {
+						tracing::warn!("The gateway refused something: {}", payload.d);
+						let code = payload.d["code"].as_str().unwrap_or_default().to_owned();
+						events.send(Event::Update(Update::VoiceRefused { code }));
+					}
 					op::RECONNECT => return Err(Disconnect::Lost("the server asked to reconnect".into())),
 					op::INVALID_SESSION => {
 						*resume = None;
@@ -299,7 +325,11 @@ async fn greet(socket: &mut Socket, api: &Api, resume: Option<&Resume>) -> Resul
 			"op": op::IDENTIFY,
 			"d": {
 				"token": api.token(),
-				"properties": {"os": std::env::consts::OS, "browser": "Fluster", "device": "Fluster"},
+				"properties": {
+					"os": std::env::consts::OS, "browser": "Fluster", "device": "Fluster",
+					// Without this, encrypted calls don't let us in.
+					"e2ee_capable": true,
+				},
 				"ignored_events": IGNORED_EVENTS,
 			},
 		}),

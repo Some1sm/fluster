@@ -2,37 +2,21 @@
 #
 # `server` is what the login page starts with, for people who run their own Fluxer server.
 {
+  pkgs,
   lib,
+  callPackage,
   rustPlatform,
   pkg-config,
   makeWrapper,
   copyDesktopItems,
   makeDesktopItem,
-  fontconfig,
-  libGL,
-  libxkbcommon,
-  wayland,
-  libx11,
-  libxcb,
-  libxcursor,
-  libxi,
-  libxrandr,
   xdg-utils,
+  zstd,
   server ? null,
 }:
 
 let
-  # winit and glutin load these while running, so nothing in the binary refers to them.
-  loadedLibraries = [
-    libGL
-    libxkbcommon
-    wayland
-    libx11
-    libxcb
-    libxcursor
-    libxi
-    libxrandr
-  ];
+  libraries = import ./libraries.nix pkgs;
 in
 rustPlatform.buildRustPackage {
   pname = "fluster";
@@ -58,12 +42,17 @@ rustPlatform.buildRustPackage {
     };
   };
 
+  # Calls use the WebRTC library from nixpkgs. Otherwise the build would download one.
+  inherit (callPackage ./webrtc.nix { }) env;
+
   nativeBuildInputs = [
     pkg-config
+    rustPlatform.bindgenHook
     makeWrapper
     copyDesktopItems
   ];
-  buildInputs = [ fontconfig ];
+  # The build script of `webrtc-sys` unpacks archives, and nixpkgs tells its zstd to look for the system's one.
+  buildInputs = libraries ++ [ zstd ];
 
   desktopItems = [
     (makeDesktopItem {
@@ -85,9 +74,9 @@ rustPlatform.buildRustPackage {
     install -Dm644 assets/fluster-logo-square.svg $out/share/icons/hicolor/scalable/apps/fluster.svg
   '';
 
-  # Links open with xdg-open.
+  # Many of the libraries are loaded while it runs, so nothing in the binary refers to them. Links open with xdg-open.
   postFixup = ''
-    patchelf --add-rpath ${lib.makeLibraryPath loadedLibraries} $out/bin/fluster
+    patchelf --add-rpath ${lib.makeLibraryPath libraries} $out/bin/fluster
     wrapProgram $out/bin/fluster \
       --suffix PATH : ${lib.makeBinPath [ xdg-utils ]} ${
         lib.optionalString (server != null) "--set-default FLUSTER_SERVER ${lib.escapeShellArg server}"

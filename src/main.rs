@@ -22,20 +22,21 @@ use std::sync::Arc;
 use dioxus_devtools::subsecond;
 use image::ImageFormat;
 use tracing_subscriber::filter::LevelFilter;
-use uing::{glam::Vec2, windowing::UingApp};
+use uing::glam::Vec2;
 use winit::{
 	dpi::LogicalSize,
-	event::KeyEvent,
 	event_loop::{ControlFlow, EventLoop},
 	window::{Icon, Theme, Window, WindowAttributes},
 };
 
-use crate::gui::{FlusterApp, MainScene};
+use crate::gui::{FlusterApp, MainScene, Scene};
 
+mod call;
 mod gui;
 mod net;
 mod session;
 mod store;
+mod voice;
 
 rust_i18n::i18n!("locales", fallback = "en");
 
@@ -93,6 +94,6 @@ fn main() {
 	event_loop.run_app(&mut app).unwrap();
 }
 
-fn make_scene(window: Arc<Window>, scale_factor: f32, viewport: Vec2) -> Box<dyn UingApp<KeyEvent>> {
+fn make_scene(window: Arc<Window>, scale_factor: f32, viewport: Vec2) -> Box<dyn Scene> {
 	Box::new(MainScene::new(window, scale_factor, viewport))
 }

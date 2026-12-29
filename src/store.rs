@@ -30,9 +30,10 @@ use std::{
 use crate::net::{
 	api::PAGE_SIZE,
 	types::{
-		Channel, Emoji, GuildReady, Id, Member, Message, RELATIONSHIP_FRIEND, Reaction, Ready, Relationship, Role,
-		Update, User, UserSettings, channel_type,
+		Call, Channel, Emoji, GuildReady, GuildSettings, Id, Member, Message, NotificationLevel, RELATIONSHIP_FRIEND,
+		Reaction, Ready, Relationship, Role, Update, User, UserSettings, VoiceState, channel_type, notify_about,
 	},
+	upload::Upload,
 };
 
 /// Servers repeat "is typing" about this often while it goes on.
@@ -53,6 +54,8 @@ pub struct Guild {
 	/// Only the members that something needed so far.
 	pub members: HashMap<Id, Member>,
 	pub unavailable: bool,
+	/// What members are told about if they didn't choose anything.
+	default_notifications: u32,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
@@ -74,12 +77,35 @@ pub struct Log {
 }
 
 /// A message of ours that the server hasn't confirmed yet.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Pending {
 	pub nonce: String,
 	pub content: String,
 	pub reply_to: Option<Id>,
+	pub files: Vec<Upload>,
+	/// Bytes of the files that the server has so far, and that there are.
+	pub progress: (u64, u64),
 	pub error: Option<String>,
+}
+
+/// A place in the history of a channel, away from its newest messages.
+#[derive(Debug)]
+pub struct Context {
+	pub channel: Id,
+	/// The message that this is about.
+	pub target: Id,
+	pub log: Log,
+	/// Whether there are newer messages than the ones in the log.
+	pub has_newer: bool,
+}
+
+/// Which messages of a channel to get.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Page {
+	Latest,
+	Before(Id),
+	After(Id),
+	Around(Id),
 }
 
 #[derive(Debug, Default)]
@@ -96,6 +122,15 @@ pub struct Store {
 	read_marks: HashMap<Id, ReadMark>,
 	logs: HashMap<Id, Log>,
 	log_clock: u64,
+	/// Only for the channel that is on the screen.
+	pub context: Option<Context>,
+	guild_settings: HashMap<Option<Id>, GuildSettings>,
+	/// "Do not disturb".
+	do_not_disturb: bool,
+	/// Everyone in a voice channel or a call, by connection.
+	voice_states: HashMap<String, VoiceState>,
+	/// The calls that are going on in private conversations, with the people whose devices ring.
+	calls: HashMap<Id, Vec<Id>>,
 	typing: HashMap<Id, Vec<(Id, Instant)>>,
 }
 
@@ -124,6 +159,14 @@ impl Store {
 		self.logs.get(&channel)
 	}
 
+	/// What to show for a channel: the place that was asked for, or its newest messages.
+	pub fn shown_log(&self, channel: Id) -> Option<&Log> {
+		match &self.context {
+			Some(context) if context.channel == channel => Some(&context.log),
+			_ => self.log(channel),
+		}
+	}
+
 	/// The log of the channel that is on the screen.
 	pub fn open_log(&mut self, channel: Id) -> &mut Log {
 		self.log_clock += 1;
@@ -143,6 +186,14 @@ impl Store {
 		let log = self.logs.entry(channel).or_default();
 		log.last_used = clock;
 		log
+	}
+
+	/// What [`Self::shown_log`] gives, to change it.
+	pub fn shown_log_mut(&mut self, channel: Id) -> &mut Log {
+		if self.context.as_ref().is_some_and(|context| context.channel == channel) {
+			return &mut self.context.as_mut().expect("it is there").log;
+		}
+		self.open_log(channel)
 	}
 
 	/// Drop the part of a channel that was only needed for scrolling back.
@@ -173,6 +224,22 @@ impl Store {
 			.filter(|nick| !nick.is_empty());
 		nick.or_else(|| Some(self.users.get(&user)?.display_name()))
 			.unwrap_or("Unknown user")
+	}
+
+	/// Everyone with exactly this name, no matter which of their names it is.
+	pub fn people_called(&self, guild: Option<Id>, name: &str) -> Vec<Id> {
+		let name = name.to_lowercase();
+		let is_called = |user: &User| {
+			let names = [Some(user.username.as_str()), user.global_name.as_deref()];
+			let nick = self.user_name(guild, user.id);
+			(names.into_iter().flatten().chain([nick])).any(|n| n.to_lowercase() == name)
+		};
+		let mut ids: Vec<Id> = (self.users.values())
+			.filter(|user| is_called(user))
+			.map(|user| user.id)
+			.collect();
+		ids.sort();
+		ids
 	}
 
 	/// The color of the highest role that has one.
@@ -207,12 +274,107 @@ impl Store {
 		self.read_marks.get(&channel).map_or(0, |mark| mark.mentions)
 	}
 
+	/// Whether there is something new. Muted channels only have something new when we're mentioned.
 	pub fn is_unread(&self, channel: &Channel) -> bool {
+		self.mentions(channel.id) > 0 || (self.has_unread(channel) && !self.is_muted(channel))
+	}
+
+	pub fn has_unread(&self, channel: &Channel) -> bool {
 		// Without a mark, nothing says that there is anything new.
-		let Some(mark) = self.read_marks.get(&channel.id) else {
+		(self.read_marks.get(&channel.id))
+			.is_some_and(|mark| mark.mentions > 0 || channel.last_message_id > mark.last_read)
+	}
+
+	/// The settings of a channel, then the ones of its category, then the ones of the community.
+	fn notification_levels(&self, channel: &Channel) -> impl Iterator<Item = &NotificationLevel> {
+		let settings = self.guild_settings.get(&channel.guild_id);
+		let overrides = settings.map(|settings| &settings.channel_overrides);
+		let places = [Some(channel.id), channel.parent_id];
+		(places.into_iter().flatten())
+			.filter_map(move |id| overrides?.get(&id))
+			.chain(settings.map(|settings| &settings.level))
+	}
+
+	pub fn is_muted(&self, channel: &Channel) -> bool {
+		self.notification_levels(channel).any(NotificationLevel::is_muted)
+	}
+
+	/// Whether to show a notification for a message that just arrived.
+	pub fn should_notify(&self, message: &Message) -> bool {
+		let Some(channel) = self.channel(message.channel_id) else {
 			return false;
 		};
-		mark.mentions > 0 || channel.last_message_id > mark.last_read
+		if message.author.id == self.me.id || self.do_not_disturb {
+			return false;
+		}
+
+		let level = (self
+			.notification_levels(channel)
+			.map(|level| level.message_notifications))
+		.find(|level| *level != notify_about::INHERIT)
+		.or_else(|| Some(self.guild(channel.guild_id?)?.default_notifications))
+		.unwrap_or(notify_about::EVERYTHING);
+		match level {
+			notify_about::NOTHING => false,
+			notify_about::EVERYTHING if !self.is_muted(channel) => true,
+			_ => self.is_named_in(message),
+		}
+	}
+
+	/// The connections in a voice channel or a call.
+	pub fn in_voice(&self, channel: Id) -> Vec<&VoiceState> {
+		let mut states: Vec<&VoiceState> = (self.voice_states.values())
+			.filter(|state| state.channel_id == Some(channel))
+			.collect();
+		states.sort_by_cached_key(|state| {
+			let name = self.user_name(state.guild_id, state.user_id).to_lowercase();
+			(name, state.connection_id.clone())
+		});
+		states
+	}
+
+	/// Whether the person doesn't want to be disturbed.
+	pub fn is_busy(&self) -> bool {
+		self.do_not_disturb
+	}
+
+	/// Whether there are people to talk with in the call of this conversation. We could still be in there ourselves for
+	/// a while after Fluster stopped unexpectedly, and calling someone should make their devices ring even then.
+	pub fn has_call(&self, channel: Id) -> bool {
+		self.calls.contains_key(&channel) && self.in_voice(channel).iter().any(|state| state.user_id != self.me.id)
+	}
+
+	/// The people that are being called.
+	pub fn ringing(&self, channel: Id) -> &[Id] {
+		self.calls.get(&channel).map_or(&[], Vec::as_slice)
+	}
+
+	/// The conversation where someone is calling us.
+	pub fn incoming_call(&self) -> Option<Id> {
+		(self.calls.iter())
+			.filter(|(_, ringing)| ringing.contains(&self.me.id))
+			.map(|(channel, _)| *channel)
+			.min()
+	}
+
+	fn set_voice_state(&mut self, state: VoiceState) {
+		if let (Some(guild), Some(member)) = (state.guild_id, &state.member) {
+			self.remember_members(guild, vec![member.clone()]);
+		}
+		match state.channel_id {
+			Some(_) => self.voice_states.insert(state.connection_id.clone(), state),
+			None => self.voice_states.remove(&state.connection_id),
+		};
+	}
+
+	fn set_call(&mut self, call: Call) {
+		self.voice_states
+			.retain(|_, state| state.channel_id != Some(call.channel_id));
+		for mut state in call.voice_states {
+			state.channel_id = Some(call.channel_id);
+			self.set_voice_state(state);
+		}
+		self.calls.insert(call.channel_id, call.ringing);
 	}
 
 	pub fn guild_unread(&self, guild: &Guild) -> (bool, u32) {
@@ -254,12 +416,27 @@ impl Store {
 		if message.author.id == self.me.id {
 			return false;
 		}
-		message.guild_id.is_none()
-			|| message.mention_everyone
-			|| message.mentions.iter().any(|user| user.id == self.me.id)
-			|| (message.guild_id)
-				.and_then(|id| self.guild(id)?.members.get(&self.me.id))
-				.is_some_and(|me| me.roles.iter().any(|role| message.mention_roles.contains(role)))
+		match message.guild_id {
+			Some(_) => self.is_named_in(message),
+			None => {
+				(self.channel(message.channel_id)).is_none_or(|channel| !self.is_muted(channel))
+					|| self.is_named_in(message)
+			}
+		}
+	}
+
+	/// Whether a message is addressed at us, as far as we want that.
+	fn is_named_in(&self, message: &Message) -> bool {
+		let settings = self.guild_settings.get(&message.guild_id);
+		let minds_everyone = !settings.is_some_and(|settings| settings.suppress_everyone);
+		let minds_roles = !settings.is_some_and(|settings| settings.suppress_roles);
+
+		message.mentions.iter().any(|user| user.id == self.me.id)
+			|| (message.mention_everyone && minds_everyone)
+			|| (minds_roles
+				&& (message.guild_id)
+					.and_then(|id| self.guild(id)?.members.get(&self.me.id))
+					.is_some_and(|me| me.roles.iter().any(|role| message.mention_roles.contains(role))))
 	}
 
 	fn remember_user(&mut self, user: &User) {
@@ -318,8 +495,80 @@ impl Store {
 			.map(|c| c.id)
 	}
 
+	/// Go to a message that may be anywhere in the history. Its surroundings come with [`Page::Around`].
+	pub fn open_context(&mut self, channel: Id, target: Id) {
+		self.context = Some(Context {
+			channel,
+			target,
+			log: Log {
+				loading: true,
+				..Log::default()
+			},
+			has_newer: false,
+		});
+	}
+
+	/// Take in a page if it's for the place that is being shown. Gives it back if it isn't.
+	fn add_to_context(
+		&mut self,
+		channel: Id,
+		which: Page,
+		page: Result<Vec<Message>, String>,
+	) -> Option<Result<Vec<Message>, String>> {
+		/// How much of what came after the message is shown at first. The list starts at its end, so with
+		/// more than this the message itself would be out of sight.
+		const SHOWN_AFTER: usize = 4;
+
+		let context = self.context.as_mut().filter(|context| context.channel == channel);
+		let is_for_it = |context: &&mut Context| match which {
+			Page::Latest => false,
+			Page::Around(id) => context.target == id && !context.log.loaded,
+			Page::Before(id) => context.log.messages.first().is_some_and(|m| m.id == id),
+			Page::After(id) => context.log.messages.last().is_some_and(|m| m.id == id),
+		};
+		let Some(context) = context.filter(is_for_it) else {
+			return match which {
+				// Nobody is waiting for these anymore.
+				Page::Around(_) | Page::After(_) => None,
+				_ => Some(page),
+			};
+		};
+
+		let log = &mut context.log;
+		log.loading = false;
+		let mut page = match page {
+			Ok(page) => page,
+			Err(e) => {
+				log.error = Some(e);
+				return None;
+			}
+		};
+		log.loaded = true;
+		page.sort_by_key(|message| message.id);
+		match which {
+			Page::Around(target) => {
+				let end = page.partition_point(|m| m.id <= target) + SHOWN_AFTER;
+				context.has_newer = end < page.len();
+				log.has_older = true;
+				page.truncate(end);
+			}
+			Page::After(_) => context.has_newer = page.len() >= PAGE_SIZE,
+			_ => log.has_older = page.len() >= PAGE_SIZE,
+		}
+		for message in page {
+			log.insert(message);
+		}
+		None
+	}
+
 	/// A page of messages from the server, which has the newest one first.
-	pub fn add_page(&mut self, channel: Id, before: Option<Id>, page: Result<Vec<Message>, String>) {
+	pub fn add_page(&mut self, channel: Id, which: Page, page: Result<Vec<Message>, String>) {
+		for message in page.iter().flatten() {
+			self.remember_people_of(message);
+		}
+		let Some(page) = self.add_to_context(channel, which, page) else {
+			return;
+		};
 		let page = match page {
 			Ok(page) => page,
 			Err(e) => {
@@ -330,10 +579,6 @@ impl Store {
 				return;
 			}
 		};
-
-		for message in &page {
-			self.remember_people_of(message);
-		}
 
 		let newest = page.first().map(|m| m.id);
 		let Some(log) = self.logs.get_mut(&channel) else {
@@ -346,17 +591,24 @@ impl Store {
 		// Only the page at the old end says whether there is more behind it.
 		let is_oldest =
 			(page.last().map(|m| m.id)).is_none_or(|oldest| log.messages.first().is_none_or(|first| oldest < first.id));
-		if before.is_some() || is_oldest {
+		if which != Page::Latest || is_oldest {
 			log.has_older = page.len() >= PAGE_SIZE;
 		}
 		for message in page {
 			log.insert(message);
 		}
 
-		if before.is_none()
+		if which == Page::Latest
 			&& let Some(channel) = self.channel_mut(channel)
 		{
 			channel.last_message_id = channel.last_message_id.max(newest);
+		}
+	}
+
+	pub fn set_progress(&mut self, channel: Id, nonce: &str, progress: (u64, u64)) {
+		let log = self.logs.get_mut(&channel);
+		if let Some(pending) = log.and_then(|log| log.pending.iter_mut().find(|p| p.nonce == nonce)) {
+			pending.progress = progress;
 		}
 	}
 
@@ -458,6 +710,7 @@ impl Store {
 			roles,
 			mut channels,
 			members,
+			voice_states,
 		} = ready;
 
 		let index = match self.guilds.iter().position(|g| g.id == id) {
@@ -474,6 +727,7 @@ impl Store {
 		if let Some(properties) = properties {
 			guild.name = properties.name;
 			guild.icon = properties.icon;
+			guild.default_notifications = properties.default_message_notifications;
 		}
 		if !unavailable {
 			for channel in &mut channels {
@@ -486,6 +740,12 @@ impl Store {
 			guild.channels = channels;
 		}
 		self.remember_members(id, members);
+
+		self.voice_states.retain(|_, state| state.guild_id != Some(id));
+		for mut state in voice_states {
+			state.guild_id = Some(id);
+			self.set_voice_state(state);
+		}
 	}
 
 	/// The ones that the person didn't sort yet come first, newest first, like on the website.
@@ -498,6 +758,7 @@ impl Store {
 	}
 
 	fn set_settings(&mut self, settings: UserSettings) {
+		self.do_not_disturb = settings.status.as_deref() == Some("dnd");
 		self.guild_order = (settings.guild_folders.into_iter())
 			.flat_map(|folder| folder.guild_ids)
 			.collect();
@@ -521,6 +782,8 @@ impl Store {
 		self.friends.clear();
 		self.read_marks.clear();
 		self.typing.clear();
+		self.voice_states.clear();
+		self.calls.clear();
 		self.forget_logs();
 		self.is_ready = true;
 
@@ -541,6 +804,9 @@ impl Store {
 			.collect();
 
 		self.set_settings(ready.user_settings.unwrap_or_default());
+		self.guild_settings = (ready.user_guild_settings.into_iter())
+			.map(|settings| (settings.guild_id, settings))
+			.collect();
 		for guild in ready.guilds {
 			self.set_guild(guild);
 		}
@@ -571,6 +837,7 @@ impl Store {
 				if let Some(guild) = self.guild_mut(update.id) {
 					guild.name = update.properties.name;
 					guild.icon = update.properties.icon;
+					guild.default_notifications = update.properties.default_message_notifications;
 				}
 			}
 			Update::GuildDelete { id, unavailable: true } => {
@@ -578,7 +845,13 @@ impl Store {
 					guild.unavailable = true;
 				}
 			}
-			Update::GuildDelete { id, .. } => self.guilds.retain(|g| g.id != id),
+			Update::GuildDelete { id, .. } => {
+				self.guilds.retain(|g| g.id != id);
+				self.voice_states.retain(|_, state| state.guild_id != Some(id));
+			}
+			Update::GuildSettingsSet(settings) => {
+				self.guild_settings.insert(settings.guild_id, settings);
+			}
 			Update::RolesSet { guild_id, roles } => {
 				if let Some(guild) = self.guild_mut(guild_id) {
 					for role in roles {
@@ -602,6 +875,9 @@ impl Store {
 				}
 				self.logs.remove(&channel.id);
 				self.read_marks.remove(&channel.id);
+				self.calls.remove(&channel.id);
+				self.voice_states
+					.retain(|_, state| state.channel_id != Some(channel.id));
 			}
 			Update::RecipientAdd { channel_id, user } => {
 				self.remember_user(&user);
@@ -620,8 +896,8 @@ impl Store {
 			Update::MessageCreate(message) => self.add_message(*message),
 			Update::MessageSet(message) => {
 				self.remember_people_of(&message);
-				if let Some(existing) = self.message_mut(message.channel_id, message.id) {
-					let mut message = *message;
+				for existing in self.copies_mut(message.channel_id, message.id) {
+					let mut message = (*message).clone();
 					// The server counts reactions for everyone here, and can't say which ones are ours.
 					for reaction in &mut message.reactions {
 						reaction.me = (existing.reactions.iter()).any(|r| r.me && r.emoji.is_same(&reaction.emoji));
@@ -630,7 +906,7 @@ impl Store {
 				}
 			}
 			Update::MessagesDelete { channel_id, ids } => {
-				if let Some(log) = self.logs.get_mut(&channel_id) {
+				for log in self.logs_mut(channel_id) {
 					log.messages.retain(|m| !ids.contains(&m.id));
 				}
 			}
@@ -649,21 +925,20 @@ impl Store {
 				emoji,
 			} => {
 				let is_me = user_id == self.me.id;
-				let Some(message) = self.message_mut(channel_id, message_id) else {
-					return;
-				};
-				match message.reactions.iter_mut().find(|r| r.emoji.is_same(&emoji)) {
-					// The interface already counted ours when it was clicked.
-					Some(reaction) if is_me && reaction.me => {}
-					Some(reaction) => {
-						reaction.count += 1;
-						reaction.me |= is_me;
+				for message in self.copies_mut(channel_id, message_id) {
+					match message.reactions.iter_mut().find(|r| r.emoji.is_same(&emoji)) {
+						// The interface already counted ours when it was clicked.
+						Some(reaction) if is_me && reaction.me => {}
+						Some(reaction) => {
+							reaction.count += 1;
+							reaction.me |= is_me;
+						}
+						None => message.reactions.push(Reaction {
+							emoji: emoji.clone(),
+							count: 1,
+							me: is_me,
+						}),
 					}
-					None => message.reactions.push(Reaction {
-						emoji,
-						count: 1,
-						me: is_me,
-					}),
 				}
 			}
 			Update::ReactionRemove {
@@ -673,25 +948,24 @@ impl Store {
 				emoji,
 			} => {
 				let is_me = user_id == self.me.id;
-				let Some(message) = self.message_mut(channel_id, message_id) else {
-					return;
-				};
-				if let Some(reaction) = message.reactions.iter_mut().find(|r| r.emoji.is_same(&emoji))
-					&& (!is_me || reaction.me)
-				{
-					reaction.count = reaction.count.saturating_sub(1);
-					reaction.me &= !is_me;
+				for message in self.copies_mut(channel_id, message_id) {
+					if let Some(reaction) = message.reactions.iter_mut().find(|r| r.emoji.is_same(&emoji))
+						&& (!is_me || reaction.me)
+					{
+						reaction.count = reaction.count.saturating_sub(1);
+						reaction.me &= !is_me;
+					}
+					message.reactions.retain(|r| r.count > 0);
 				}
-				message.reactions.retain(|r| r.count > 0);
 			}
 			Update::ReactionsClear {
 				channel_id,
 				message_id,
 				emoji,
 			} => {
-				if let Some(message) = self.message_mut(channel_id, message_id) {
-					match emoji {
-						Some(emoji) => message.reactions.retain(|r| !r.emoji.is_same(&emoji)),
+				for message in self.copies_mut(channel_id, message_id) {
+					match &emoji {
+						Some(emoji) => message.reactions.retain(|r| !r.emoji.is_same(emoji)),
 						None => message.reactions.clear(),
 					}
 				}
@@ -704,19 +978,38 @@ impl Store {
 					typing.push((user_id, Instant::now() + TYPING_TIMEOUT));
 				}
 			}
+
+			Update::VoiceStatesSet(states) => states.into_iter().for_each(|state| self.set_voice_state(state)),
+			Update::CallSet(call) => self.set_call(call),
+			Update::CallEnd(channel) => {
+				self.calls.remove(&channel);
+				self.voice_states.retain(|_, state| state.channel_id != Some(channel));
+			}
+			// These are about our own connection, which isn't kept here.
+			Update::VoiceServer(_) | Update::VoiceRefused { .. } => {}
 		}
 	}
 
 	pub fn message(&self, channel: Id, message: Id) -> Option<&Message> {
-		let messages = &self.logs.get(&channel)?.messages;
-		let index = messages.binary_search_by_key(&message, |m| m.id).ok()?;
-		Some(&messages[index])
+		let context = self.context.as_ref().filter(|context| context.channel == channel);
+		let logs = [self.logs.get(&channel), context.map(|context| &context.log)];
+		logs.into_iter().flatten().find_map(|log| {
+			let index = log.messages.binary_search_by_key(&message, |m| m.id).ok()?;
+			Some(&log.messages[index])
+		})
 	}
 
-	fn message_mut(&mut self, channel: Id, message: Id) -> Option<&mut Message> {
-		let messages = &mut self.logs.get_mut(&channel)?.messages;
-		let index = messages.binary_search_by_key(&message, |m| m.id).ok()?;
-		Some(&mut messages[index])
+	fn logs_mut(&mut self, channel: Id) -> impl Iterator<Item = &mut Log> {
+		let context = self.context.as_mut().filter(|context| context.channel == channel);
+		(self.logs.get_mut(&channel).into_iter()).chain(context.map(|context| &mut context.log))
+	}
+
+	/// The same message can be in the newest ones and in the place that is being shown.
+	fn copies_mut(&mut self, channel: Id, message: Id) -> impl Iterator<Item = &mut Message> {
+		self.logs_mut(channel).filter_map(move |log| {
+			let index = log.messages.binary_search_by_key(&message, |m| m.id).ok()?;
+			Some(&mut log.messages[index])
+		})
 	}
 
 	/// Add or take back our reaction before the server confirms it. Returns whether it was added.
@@ -922,11 +1215,11 @@ mod tests {
 
 		store.open_log(Id(20)).loading = true;
 		apply(&mut store, "MESSAGE_CREATE", message(202, BOB));
-		store.add_page(Id(20), None, page((152..202).rev()));
+		store.add_page(Id(20), Page::Latest, page((152..202).rev()));
 		assert_eq!(ids(&store), (152..=202).collect::<Vec<_>>());
 		assert!(store.log(Id(20)).unwrap().has_older);
 
-		store.add_page(Id(20), Some(Id(152)), page((149..152).rev()));
+		store.add_page(Id(20), Page::Before(Id(152)), page((149..152).rev()));
 		assert_eq!(ids(&store), (149..=202).collect::<Vec<_>>());
 		assert!(!store.log(Id(20)).unwrap().has_older);
 
@@ -947,7 +1240,7 @@ mod tests {
 	fn an_empty_channel_has_nothing_older() {
 		let mut store = store();
 		store.open_log(Id(20)).loading = true;
-		store.add_page(Id(20), None, Ok(Vec::new()));
+		store.add_page(Id(20), Page::Latest, Ok(Vec::new()));
 		let log = store.log(Id(20)).unwrap();
 		assert!(log.loaded && !log.loading && !log.has_older);
 	}
@@ -958,8 +1251,7 @@ mod tests {
 		let pending = |nonce: &str| Pending {
 			nonce: nonce.into(),
 			content: "hi".into(),
-			reply_to: None,
-			error: None,
+			..Pending::default()
 		};
 		store.open_log(Id(20)).pending = vec![pending("a"), pending("b")];
 
@@ -983,7 +1275,7 @@ mod tests {
 	fn reactions() {
 		let mut store = store();
 		store.open_log(Id(20));
-		store.add_page(Id(20), None, page([200]));
+		store.add_page(Id(20), Page::Latest, page([200]));
 		let thumb = Emoji {
 			id: None,
 			name: "👍".into(),
@@ -1015,6 +1307,149 @@ mod tests {
 	}
 
 	#[test]
+	fn a_place_in_the_history() {
+		let mut store = store();
+		let shown = |store: &Store| -> Vec<u64> {
+			store
+				.shown_log(Id(20))
+				.unwrap()
+				.messages
+				.iter()
+				.map(|m| m.id.0)
+				.collect()
+		};
+		store.open_log(Id(20));
+		store.add_page(Id(20), Page::Latest, page((900..950).rev()));
+
+		store.open_context(Id(20), Id(100));
+		assert!(shown(&store).is_empty());
+		// Something else that was still on its way.
+		store.add_page(Id(20), Page::Around(Id(700)), page((680..720).rev()));
+		assert!(shown(&store).is_empty());
+
+		store.add_page(Id(20), Page::Around(Id(100)), page((75..125).rev()));
+		assert_eq!(shown(&store), (75..=104).collect::<Vec<_>>());
+		assert!(store.context.as_ref().unwrap().has_newer);
+
+		store.add_page(Id(20), Page::Before(Id(75)), page((70..75).rev()));
+		store.add_page(Id(20), Page::After(Id(104)), page((105..110).rev()));
+		assert_eq!(shown(&store), (70..110).collect::<Vec<_>>());
+		assert!(!store.context.as_ref().unwrap().has_newer);
+		assert!(!store.context.as_ref().unwrap().log.has_older);
+
+		// Changes reach both.
+		assert!(store.message(Id(20), Id(100)).is_some() && store.message(Id(20), Id(900)).is_some());
+		let gone = json!({"ids": ["100", "900"], "channel_id": "20"});
+		apply(&mut store, "MESSAGE_DELETE_BULK", gone);
+		assert!(store.message(Id(20), Id(100)).is_none() && store.message(Id(20), Id(900)).is_none());
+
+		store.context = None;
+		assert_eq!(shown(&store).len(), 49);
+	}
+
+	#[test]
+	fn notifications() {
+		let mut store = store();
+		let parse = |value: Value| -> Message { serde_json::from_value(value).unwrap() };
+		let plain = parse(message(300, BOB));
+		let mut mention = message(301, BOB);
+		mention["mentions"] = json!([{"id": "1", "username": "me"}]);
+		let mention = parse(mention);
+		let mut everyone = message(302, BOB);
+		everyone["mention_everyone"] = json!(true);
+		let everyone = parse(everyone);
+
+		let decide = |store: &Store| [&plain, &mention, &everyone].map(|m| store.should_notify(m));
+		assert_eq!(decide(&store), [true, true, true]);
+		assert!(!store.should_notify(&parse(message(303, ME))));
+
+		let update = json!({"id": "10", "name": "Guild", "default_message_notifications": 1});
+		apply(&mut store, "GUILD_UPDATE", update);
+		assert_eq!(decide(&store), [false, true, true]);
+
+		let set = |store: &mut Store, settings: Value| {
+			let mut all =
+				json!({"guild_id": "10", "message_notifications": 3, "muted": false, "channel_overrides": null});
+			for (key, value) in settings.as_object().unwrap() {
+				all[key] = value.clone();
+			}
+			apply(store, "USER_GUILD_SETTINGS_UPDATE", all);
+		};
+		set(&mut store, json!({"suppress_everyone": true}));
+		assert_eq!(decide(&store), [false, true, false]);
+		set(&mut store, json!({"message_notifications": 2}));
+		assert_eq!(decide(&store), [false, false, false]);
+		set(
+			&mut store,
+			json!({"message_notifications": 2, "channel_overrides": {"20": {"message_notifications": 0}}}),
+		);
+		assert_eq!(decide(&store), [true, true, true]);
+
+		// A muted channel isn't unread, unless there is a mention.
+		set(
+			&mut store,
+			json!({"channel_overrides": {"20": {"message_notifications": 3, "muted": true}}}),
+		);
+		assert_eq!(decide(&store), [false, true, true]);
+		apply(&mut store, "MESSAGE_CREATE", message(300, BOB));
+		assert!(!store.is_unread(store.channel(Id(20)).unwrap()));
+		assert_eq!(store.guild_unread(&store.guilds[0]), (false, 0));
+		assert_eq!(store.mark_read(Id(20)), Some(Id(300)));
+		store.add_message(mention.clone());
+		assert_eq!(store.guild_unread(&store.guilds[0]), (true, 1));
+
+		// Muting can end by itself.
+		let muted_until =
+			|time: &str| json!({"muted": true, "mute_config": {"end_time": time}, "message_notifications": 0});
+		set(&mut store, muted_until("2020-01-01T00:00:00Z"));
+		assert_eq!(decide(&store), [true, true, true]);
+		set(&mut store, muted_until("2920-01-01T00:00:00Z"));
+		assert_eq!(decide(&store), [false, true, true]);
+
+		apply(&mut store, "USER_SETTINGS_UPDATE", json!({"status": "dnd"}));
+		assert_eq!(decide(&store), [false, false, false]);
+	}
+
+	#[test]
+	fn voice_channels_and_calls() {
+		let mut store = store();
+		let people = |store: &Store, channel: u64| -> Vec<u64> {
+			store
+				.in_voice(Id(channel))
+				.iter()
+				.map(|state| state.user_id.0)
+				.collect()
+		};
+		let state = |user: u64, channel: Value| json!({"guild_id": "10", "user_id": user.to_string(), "connection_id": format!("c{user}"), "channel_id": channel});
+
+		apply(&mut store, "VOICE_STATE_UPDATE", state(1, json!("21")));
+		apply(&mut store, "VOICE_STATE_UPDATE", state(2, json!("21")));
+		assert_eq!(people(&store, 21), [2, 1]); // Bob, me
+		apply(&mut store, "VOICE_STATE_UPDATE", state(2, json!("22")));
+		assert_eq!((people(&store, 21), people(&store, 22)), (vec![1], vec![2]));
+		apply(&mut store, "VOICE_STATE_UPDATE", state(2, Value::Null));
+		assert!(people(&store, 22).is_empty());
+
+		let call =
+			json!({"channel_id": "30", "ringing": ["1"], "voice_states": [{"user_id": "2", "connection_id": "c9"}]});
+		apply(&mut store, "CALL_CREATE", call);
+		assert_eq!(store.incoming_call(), Some(Id(30)));
+		assert_eq!(people(&store, 30), [2]);
+		assert!(store.has_call(Id(30)));
+		apply(
+			&mut store,
+			"CALL_UPDATE",
+			json!({"channel_id": "30", "ringing": [], "voice_states": [{"user_id": "1", "connection_id": "c8"}]}),
+		);
+		assert_eq!(store.incoming_call(), None);
+		// We are only in there ourselves.
+		assert_eq!(people(&store, 30), [1]);
+		assert!(!store.has_call(Id(30)));
+		apply(&mut store, "CALL_DELETE", json!({"channel_id": "30"}));
+		assert!(!store.calls.contains_key(&Id(30)));
+	}
+
+	#[test]
 	fn typing_stops_with_a_message() {
 		let mut store = store();
 		for user in ["1", "2"] {
@@ -1031,8 +1466,7 @@ mod tests {
 		store.open_log(Id(1000)).pending.push(Pending {
 			nonce: "n".into(),
 			content: "unsent".into(),
-			reply_to: None,
-			error: None,
+			..Pending::default()
 		});
 		for id in 0..50 {
 			store.open_log(Id(id));

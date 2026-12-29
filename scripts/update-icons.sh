@@ -8,8 +8,8 @@
 # Dependencies: echo printf sed wget jq fonttools
 
 # The icons to keep in the font
-ICONS_FILL="arrow-bend-up-left browser chat-circle caret-down eye eye-slash hash key megaphone paper-plane-right pencil-simple plus sign-out speaker-high trash users x"
-ICONS_BOLD="control check"
+ICONS_FILL="arrow-bend-up-left browser caret-down chat-circle ear ear-slash eye eye-slash file hash key megaphone microphone microphone-slash monitor paper-plane-right pencil-simple phone phone-disconnect plus sign-out speaker-high trash users video-camera video-camera-slash x"
+ICONS_BOLD="check control magnifying-glass paperclip"
 
 FONT_FOLDER=assets/fonts      # Final folder location
 FONT_FOLDER_TEMP=assets/.temp # Temp. folder location, used for files that should be ignored by git

@@ -30,14 +30,14 @@ use uing::{
 };
 use winit::window::CursorIcon;
 
-use super::{Action, Connection, View};
+use super::{Action, Connection, View, voice};
 use crate::gui::components::label::Label;
 use crate::{
 	gui::{
 		components::{
 			avatar::avatar,
 			button::{ButtonBuilder, ButtonSize, ButtonStyle},
-			icon::{PhosphorIcon, phosphor_icon_fill},
+			icon::{PhosphorIcon, phosphor_icon},
 		},
 		images::{avatar_url, guild_icon_url},
 		theme::*,
@@ -68,7 +68,7 @@ pub fn guild_list(view: &View, ui: &mut UiContext) -> WidgetReaction {
 					theme.background_tertiary
 				})
 				.build();
-			let glyph = phosphor_icon_fill(ui, wk!([key]), PhosphorIcon::ChatCircle, 22.0, WHITE)
+			let glyph = phosphor_icon(ui, wk!([key]), PhosphorIcon::ChatCircle, 22.0, WHITE)
 				.center()
 				.build();
 			ui.add_child(icon, glyph);
@@ -231,6 +231,13 @@ pub fn channel_list(view: &View, ui: &mut UiContext) -> WidgetReaction {
 				for channel in ordered_channels(guild) {
 					let row = channel_row(view, ui, channel);
 					ui.add_child(list, row);
+					if channel.is_voice() {
+						for state in view.store.in_voice(channel.id) {
+							let key = wk!([wk!()], [&state.connection_id]);
+							let row = voice::participant_row(view, ui, key, state);
+							ui.add_child(list, row);
+						}
+					}
 				}
 			}
 			None => {
@@ -249,6 +256,9 @@ pub fn channel_list(view: &View, ui: &mut UiContext) -> WidgetReaction {
 		}
 		ui.add_child(sidebar, list);
 
+		if let Some(panel) = voice::panel(view, ui) {
+			ui.add_child(sidebar, panel);
+		}
 		let user_area = user_area(view, ui);
 		ui.add_child(sidebar, user_area);
 	}
@@ -344,7 +354,7 @@ fn channel_row(view: &View, ui: &mut UiContext, channel: &Channel) -> WidgetReac
 			.center_left()
 			.build();
 		{
-			let icon = phosphor_icon_fill(ui, wk!([key]), icon, 18.0, color).center().build();
+			let icon = phosphor_icon(ui, wk!([key]), icon, 18.0, color).center().build();
 			ui.add_child(label, icon);
 
 			let weight = if is_unread {
@@ -368,7 +378,8 @@ fn channel_row(view: &View, ui: &mut UiContext, channel: &Channel) -> WidgetReac
 	if row.l_clicked() {
 		view.act(match channel.kind {
 			_ if channel.is_text() => Action::OpenChannel(channel.id),
-			_ if channel.is_voice() => Action::Toast(t!("chat.voice_unsupported").into_owned()),
+			// The first click joins, unless we're in another call. Then it only shows who is there.
+			channel_type::GUILD_VOICE => Action::OpenVoice(channel.id),
 			channel_type::GUILD_LINK if channel.url.is_some() => {
 				Action::OpenUrl(channel.url.clone().unwrap_or_default())
 			}
@@ -535,10 +546,8 @@ mod tests {
 			{"id": "7", "type": 0, "name": "in first, a", "position": 0, "parent_id": "4"},
 			{"id": "8", "type": 0, "name": "in a hidden category", "position": 9, "parent_id": "99"},
 		]);
-		let guild = Guild {
-			channels: serde_json::from_value(channels).unwrap(),
-			..Guild::default()
-		};
+		let mut guild = Guild::default();
+		guild.channels = serde_json::from_value(channels).unwrap();
 		let ids: Vec<u64> = ordered_channels(&guild).iter().map(|c| c.id.0).collect();
 		assert_eq!(ids, [2, 8, 1, 4, 7, 6, 3, 5]);
 	}

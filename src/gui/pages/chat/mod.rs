@@ -38,25 +38,35 @@ use uing::{
 
 use crate::gui::components::label::Label;
 use crate::{
+	call::{Calls, Effect},
 	gui::{
 		SceneState,
 		images::Images,
 		set_text_input,
-		text::StoreNames,
+		text::{self, StoreNames},
 		theme::{FONT_SIZE_SM, SPACING_1_5, SPACING_4, Theme},
+		videos::Videos,
 	},
 	net::{
-		Command, NetHandle, new_nonce, open_in_browser,
-		types::{Emoji, Id, Message, Update, channel_type},
+		Command, NetHandle,
+		api::SearchResults,
+		desktop::{Notification, NotificationAction},
+		new_nonce, open_in_browser,
+		types::{Emoji, Id, Message, Update, channel_type, message_type},
+		upload::{MAX_FILES, Upload},
 	},
-	store::{Pending, Store},
+	store::{Page, Pending, Store},
+	voice::{Engine, Ringtone, StreamId, VoiceEvent},
 };
 
 mod composer;
 mod home;
 pub use home::invite_key;
 mod messages;
+mod search;
+pub use search::search_key;
 mod sidebar;
+mod voice;
 
 /// The server shows "is typing" for 10 seconds.
 const TYPING_INTERVAL: Duration = Duration::from_secs(8);
@@ -83,7 +93,35 @@ pub enum Action {
 	AskToSignOut,
 	SignOut,
 
+	OpenSearch,
+	CloseSearch,
+	SubmitSearch,
+	SearchOnlyHere(bool),
+	SearchPage(u32),
+	/// Go to a message that can be anywhere.
+	OpenMessage(Id, Id),
+
+	/// Show a voice channel, and join it if we aren't in a call yet.
+	OpenVoice(Id),
+	JoinVoice(Id),
+	/// Call everyone in this conversation.
+	StartCall(Id),
+	/// Join the call in this conversation, whether it's ringing or not.
+	Answer(Id),
+	Decline(Id),
+	LeaveCall,
+	ToggleMute,
+	ToggleDeaf,
+	ToggleCamera,
+	ToggleScreen,
+	/// Start or stop to look at someone's screen.
+	Watch(StreamId),
+	/// Show only this picture, or all of them again.
+	FocusTile(StreamId),
+
 	LoadOlder,
+	/// Only when looking at a place in the history.
+	ShowNewer,
 	Reload,
 	JumpToLatest,
 	MarkRead,
@@ -95,6 +133,8 @@ pub enum Action {
 	RevealSpoilers(Id),
 
 	Submit,
+	PickFiles,
+	RemoveFile(usize),
 	CancelCompose,
 	Typed,
 	RetrySending(String),
@@ -114,6 +154,8 @@ pub struct ChatState {
 	last_channels: HashMap<Option<Id>, Id>,
 	/// What was typed but not sent.
 	drafts: HashMap<Id, String>,
+	files: HashMap<Id, Vec<Upload>>,
+	pub max_file_size: Option<u64>,
 
 	reply_to: Option<Id>,
 	editing: Option<Id>,
@@ -124,9 +166,26 @@ pub struct ChatState {
 	last_typing: Option<Instant>,
 	/// Members that the gateway was already asked about.
 	requested_members: HashSet<(Id, Id)>,
+	/// Channels that the desktop shows a notification for.
+	notified: HashSet<Id>,
+
+	search: Option<search::Search>,
+	/// Counts the searches.
+	last_search: u64,
+	focus_search: bool,
+
+	pub calls: Calls,
+	engine: Option<Engine>,
+	focused_tile: Option<StreamId>,
+	ringtone: Option<Ringtone>,
+	/// The conversation whose call we were told about.
+	ringing: Option<Id>,
 
 	pub composer_key: Option<WidgetKeyHash>,
 	pub invite_key: Option<WidgetKeyHash>,
+	pub search_key: Option<WidgetKeyHash>,
+	pub submit_search: bool,
+	pub cancel_search: bool,
 	pub submit: bool,
 	pub submit_invite: bool,
 	pub cancel: bool,
@@ -146,6 +205,7 @@ pub struct View<'a> {
 	pub store: &'a Store,
 	pub chat: &'a ChatState,
 	pub images: &'a Images,
+	pub videos: &'a Videos,
 	pub is_window_focused: bool,
 	actions: RefCell<Vec<Action>>,
 }
@@ -171,11 +231,13 @@ pub fn chat(state: &mut SceneState, ui: &mut UiContext) -> WidgetReaction {
 		store: &state.store,
 		chat: &state.chat,
 		images: &state.images,
+		videos: &state.videos,
 		is_window_focused: state.window.has_focus(),
 		actions: RefCell::new(Vec::new()),
 	};
 
 	let mut composer = None;
+	let mut search_input = None;
 	let window_frame = (ui.build_widget(wk!()))
 		.color(view.theme.background_secondary)
 		.size_fill()
@@ -196,10 +258,22 @@ pub fn chat(state: &mut SceneState, ui: &mut UiContext) -> WidgetReaction {
 			.build();
 		{
 			banners(&view, ui, main.id());
+			if let Some(incoming) = voice::incoming(&view, ui) {
+				ui.add_child(main, incoming);
+			}
 			match view.chat.channel.and_then(|id| view.store.channel(id)) {
+				Some(channel) if channel.is_voice() => {
+					let header = messages::header(&view, ui, channel);
+					ui.add_child(main, header);
+					let stage = voice::stage(&view, ui, channel, FILL);
+					ui.add_child(main, stage);
+				}
 				Some(channel) => {
 					let header = messages::header(&view, ui, channel);
 					ui.add_child(main, header);
+					if let Some(strip) = voice::strip(&view, ui, channel) {
+						ui.add_child(main, strip);
+					}
 					let list = messages::message_list(&view, ui, channel);
 					ui.add_child(main, list);
 					let (footer, input) = composer::composer(&view, ui, channel);
@@ -213,6 +287,12 @@ pub fn chat(state: &mut SceneState, ui: &mut UiContext) -> WidgetReaction {
 			}
 		}
 		ui.add_child(window_frame, main);
+
+		if let Some(search) = &view.chat.search {
+			let panel = search::panel(&view, ui, search);
+			ui.add_child(window_frame, panel);
+			search_input = ui.widgets.get_id_from_key_hash(search_key().hash());
+		}
 	}
 
 	let actions = view.actions.into_inner();
@@ -220,6 +300,8 @@ pub fn chat(state: &mut SceneState, ui: &mut UiContext) -> WidgetReaction {
 	// Keys only count once.
 	chat.submit = false;
 	chat.submit_invite = false;
+	chat.submit_search = false;
+	chat.cancel_search = false;
 	chat.cancel = false;
 	chat.edit_last = false;
 	chat.typed = false;
@@ -232,6 +314,10 @@ pub fn chat(state: &mut SceneState, ui: &mut UiContext) -> WidgetReaction {
 			ui.on_text_input_action(TextInputAction::Commit, false, text, None);
 		}
 		chat.compose = None;
+	}
+	if chat.focus_search && search_input.is_some() {
+		ui.focus_on(search_input);
+		chat.focus_search = false;
 	}
 
 	if !actions.is_empty() {
@@ -297,6 +383,207 @@ impl ChatState {
 		}
 	}
 
+	/// What the current call shows.
+	pub fn frames(&self) -> Option<&crate::voice::Frames> {
+		self.engine.as_ref().map(|engine| &engine.frames)
+	}
+
+	fn carry_out(&mut self, effects: Vec<Effect>, net: &NetHandle) {
+		for effect in effects {
+			match effect {
+				Effect::Send(command) => net.send(command),
+				Effect::Connect(session, grant) => {
+					let (is_muted, is_deaf) = (self.calls.is_muted(), self.calls.is_deaf());
+					self.engine = Some(Engine::start(session, grant, is_muted, is_deaf, net.event_sender()));
+				}
+				Effect::HangUp => {
+					self.engine = None;
+					self.focused_tile = None;
+				}
+				Effect::Engine(command) => {
+					if let Some(engine) = &self.engine {
+						engine.send(command);
+					}
+				}
+				Effect::Problem(problem) => self.show_toast(voice::explain(problem), net),
+			}
+		}
+	}
+
+	pub fn on_voice(&mut self, session: u64, event: VoiceEvent, net: &NetHandle) {
+		let effects = self.calls.on_voice(session, event);
+		self.carry_out(effects, net);
+	}
+
+	fn leave_call(&mut self, store: &Store, net: &NetHandle) {
+		let Some(call) = &self.calls.current else { return };
+		// Nobody has to answer if there's nobody left to talk to.
+		let others =
+			(store.in_voice(call.channel).iter()).any(|state| Some(&state.connection_id) != call.connection.as_ref());
+		let ringing = match others {
+			true => Vec::new(),
+			false => (store.ringing(call.channel).iter().copied())
+				.filter(|user| *user != store.me.id)
+				.collect(),
+		};
+		let effects = self.calls.leave(&ringing);
+		self.carry_out(effects, net);
+	}
+
+	/// The window is about to close.
+	pub fn quit(&mut self, store: &Store, net: &NetHandle) {
+		if self.calls.current.is_some() {
+			self.leave_call(store, net);
+			// Say goodbye before everything stops. The others would see us in there for a while otherwise.
+			std::thread::sleep(Duration::from_millis(400));
+		}
+	}
+
+	/// The store took in an update.
+	pub fn after_update(&mut self, store: &Store, net: &NetHandle) {
+		let ringing = (store.incoming_call()).filter(|channel| !self.calls.is_in(*channel));
+		if ringing == self.ringing {
+			return;
+		}
+		self.ringtone = None;
+		if let Some(channel) = self.ringing.take() {
+			net.send(Command::CloseNotification(channel));
+		}
+		if let Some(channel) = ringing.and_then(|id| store.channel(id))
+			&& !store.is_busy()
+		{
+			self.ringtone = Ringtone::start();
+			net.send(Command::Notify(Notification {
+				channel: channel.id,
+				title: store.channel_name(channel),
+				body: t!("call.calls_you").into_owned(),
+				is_call: true,
+			}));
+		}
+		self.ringing = ringing;
+	}
+
+	/// Tell the desktop about a new message, unless the person is looking at it already.
+	pub fn notify(&mut self, message: &Message, store: &Store, net: &NetHandle, is_window_focused: bool) {
+		let is_seen = is_window_focused && self.channel == Some(message.channel_id) && store.context.is_none();
+		// A call that rings has its own notification.
+		let is_ringing = message.kind == message_type::CALL && self.ringing == Some(message.channel_id);
+		if is_seen || is_ringing || !store.should_notify(message) {
+			return;
+		}
+		let Some(channel) = store.channel(message.channel_id) else {
+			return;
+		};
+
+		let author = match message.author.bot {
+			true => message.author.display_name(),
+			false => store.user_name(channel.guild_id, message.author.id),
+		};
+		let place = match channel.guild_id.and_then(|id| store.guild(id)) {
+			Some(guild) => Some(format!("#{}, {}", store.channel_name(channel), guild.name)),
+			None if channel.kind == channel_type::GROUP_DM => Some(store.channel_name(channel)),
+			None => None,
+		};
+		let names = StoreNames {
+			store,
+			guild: channel.guild_id,
+		};
+		self.notified.insert(channel.id);
+		net.send(Command::Notify(Notification {
+			channel: channel.id,
+			title: place.map_or_else(|| author.to_owned(), |place| format!("{author} ({place})")),
+			body: match messages::is_written(message) {
+				true => text::describe(message, &names),
+				false => messages::system_text(message, author),
+			},
+			is_call: false,
+		}));
+	}
+
+	pub fn on_notification(
+		&mut self,
+		channel: Id,
+		action: NotificationAction,
+		store: &mut Store,
+		net: &NetHandle,
+		ui: &mut UiContext,
+	) {
+		match action {
+			NotificationAction::Open => self.open_channel(channel, store, ui),
+			NotificationAction::AnswerCall => self.act(Action::Answer(channel), store, net, ui),
+			NotificationAction::DeclineCall => self.act(Action::Decline(channel), store, net, ui),
+		}
+	}
+
+	/// The messages after the ones in the history arrived. Someone asked for them, so they don't wait.
+	pub fn on_newer_messages(&mut self, store: &Store) {
+		if let Some(context) = &store.context {
+			self.list.borrow_mut().show_newer(&context.log);
+		}
+	}
+
+	pub fn on_search_results(&mut self, id: u64, result: Result<SearchResults, String>) {
+		if let Some(search) = self.search.as_mut().filter(|search| search.id == id) {
+			search.result = Some(result);
+		}
+	}
+
+	/// Files that the next message is going to have.
+	pub fn add_files(&mut self, channel: Id, mut files: Vec<Upload>, net: &NetHandle) {
+		if let Some(max) = self.max_file_size
+			&& let Some(file) = files.iter().find(|file| file.size > max)
+		{
+			let max = text::file_size(max);
+			self.show_toast(t!("chat.file_too_big", name => file.name, max => max).into_owned(), net);
+			files.retain(|file| file.size <= self.max_file_size.unwrap_or(u64::MAX));
+		}
+		let chosen = self.files.entry(channel).or_default();
+		chosen.append(&mut files);
+		if chosen.len() > MAX_FILES {
+			chosen.truncate(MAX_FILES);
+			self.show_toast(t!("chat.too_many_files", max => MAX_FILES).into_owned(), net);
+		}
+	}
+
+	pub fn open_search(&mut self) {
+		self.search.get_or_insert_default();
+		self.focus_search = true;
+	}
+
+	fn close_search(&mut self, net: &NetHandle) {
+		if self.search.take().is_some() {
+			net.send(Command::StopSearch);
+		}
+	}
+
+	fn submit_search(&mut self, store: &Store, net: &NetHandle, ui: &UiContext) {
+		let Some(search) = &mut self.search else { return };
+		let input = self.search_key.and_then(|key| ui.get_text_input_content(key));
+		let channel = self.channel.filter(|_| search.only_channel || self.guild.is_none());
+		search.result = None;
+		match search::make_query(input.unwrap_or_default(), store, self.guild, channel) {
+			Ok(query) => search.query = query,
+			Err(e) => {
+				search.query = None;
+				search.result = Some(Err(e));
+			}
+		}
+		self.send_search(net);
+	}
+
+	fn send_search(&mut self, net: &NetHandle) {
+		let Some(search) = &mut self.search else { return };
+		self.last_search += 1;
+		search.id = self.last_search;
+		net.send(match &search.query {
+			Some(query) => Command::Search {
+				id: search.id,
+				query: query.clone(),
+			},
+			None => Command::StopSearch,
+		});
+	}
+
 	pub fn show_toast(&mut self, text: String, net: &NetHandle) {
 		self.toast = Some((text, Instant::now() + TOAST_DURATION));
 		net.send(Command::TickIn(TOAST_DURATION));
@@ -313,7 +600,12 @@ impl ChatState {
 
 	/// The store is about to take in this update.
 	pub fn before_update(&mut self, update: &Update, net: &NetHandle) {
+		let effects = self.calls.on_update(update);
+		self.carry_out(effects, net);
+
 		match update {
+			// It was read somewhere else.
+			Update::MessageAck(ack) => self.close_notification(ack.channel_id, net),
 			Update::Ready(_) => {
 				self.connection = Connection::Online;
 				self.requested_members.clear();
@@ -333,12 +625,22 @@ impl ChatState {
 		}
 	}
 
+	fn close_notification(&mut self, channel: Id, net: &NetHandle) {
+		if self.notified.remove(&channel) {
+			net.send(Command::CloseNotification(channel));
+		}
+	}
+
 	pub fn open_channel(&mut self, channel: Id, store: &mut Store, ui: &UiContext) {
-		if self.channel == Some(channel) {
+		if self.channel == Some(channel) || store.channel(channel).is_none() {
 			return;
 		}
 		self.leave_channel(store, ui);
 		let guild = store.channel(channel).and_then(|c| c.guild_id);
+		// What was found belongs to another place.
+		if guild.is_none() || guild != self.guild {
+			self.search = None;
+		}
 		self.guild = guild;
 		self.channel = Some(channel);
 		self.last_channels.insert(guild, channel);
@@ -355,6 +657,7 @@ impl ChatState {
 			self.drafts.insert(channel, text.to_owned());
 		}
 		store.trim_log(channel);
+		store.context = None;
 		self.reply_to = None;
 		self.editing = None;
 		self.confirm_delete = None;
@@ -371,18 +674,21 @@ impl ChatState {
 	/// Load the messages of the open channel, and the members that wrote them.
 	fn load_what_is_shown(&mut self, store: &mut Store, net: &NetHandle) {
 		let Some(channel) = self.channel else { return };
-		if !store.is_ready {
+		if !store.is_ready || !store.channel(channel).is_some_and(|c| c.is_text()) {
 			return;
 		}
 
 		let log = store.open_log(channel);
 		if !log.loaded && !log.loading && log.error.is_none() {
 			log.loading = true;
-			net.send(Command::LoadMessages { channel, before: None });
+			net.send(Command::LoadMessages {
+				channel,
+				page: Page::Latest,
+			});
 		}
 
 		if let Some(guild) = self.guild
-			&& let Some(log) = store.log(channel)
+			&& let Some(log) = store.shown_log(channel)
 		{
 			let mut users = store.unknown_members(guild, &log.messages);
 			users.retain(|user| self.requested_members.insert((guild, *user)));
@@ -407,6 +713,9 @@ impl ChatState {
 				self.guild = guild;
 				if let Some(guild) = guild {
 					net.send(Command::Subscribe(guild));
+				}
+				if self.guild.is_none() {
+					self.search = None;
 				}
 				let last_channel = (self.last_channels.get(&guild).copied())
 					.filter(|channel| store.channel(*channel).is_some())
@@ -436,30 +745,142 @@ impl ChatState {
 			Action::AskToSignOut => self.confirm_sign_out = true,
 			Action::SignOut => net.send(Command::Logout),
 
+			Action::OpenSearch => self.open_search(),
+			Action::CloseSearch => self.close_search(net),
+			Action::SubmitSearch => self.submit_search(store, net, ui),
+			Action::SearchOnlyHere(only_channel) => {
+				if let Some(search) = &mut self.search {
+					search.only_channel = only_channel;
+					self.submit_search(store, net, ui);
+				}
+			}
+			Action::SearchPage(page) => {
+				if let Some(search) = &mut self.search
+					&& let Some(query) = &mut search.query
+				{
+					query.page = page;
+					search.result = None;
+					self.send_search(net);
+				}
+			}
+			Action::OpenMessage(channel, message) => {
+				let search = self.search.take();
+				self.open_channel(channel, store, ui);
+				self.search = search;
+				self.jump_to_latest(store);
+				if self.channel == Some(channel) {
+					store.open_context(channel, message);
+					net.send(Command::LoadMessages {
+						channel,
+						page: Page::Around(message),
+					});
+				}
+			}
+
+			Action::OpenVoice(channel) => {
+				self.open_channel(channel, store, ui);
+				if self.calls.current.is_none() {
+					self.act(Action::JoinVoice(channel), store, net, ui);
+				}
+			}
+			Action::JoinVoice(channel) => {
+				let guild = store.channel(channel).and_then(|c| c.guild_id);
+				self.leave_call(store, net);
+				let effects = self.calls.join(guild, channel, false);
+				self.carry_out(effects, net);
+			}
+			Action::StartCall(channel) => {
+				self.leave_call(store, net);
+				let effects = self.calls.join(None, channel, !store.has_call(channel));
+				self.carry_out(effects, net);
+			}
+			Action::Answer(channel) => {
+				self.open_channel(channel, store, ui);
+				self.leave_call(store, net);
+				let effects = self.calls.join(None, channel, false);
+				self.carry_out(effects, net);
+				self.after_update(store, net);
+			}
+			Action::Decline(channel) => {
+				self.ringtone = None;
+				net.send(Command::StopRinging {
+					channel,
+					who: Vec::new(),
+				});
+			}
+			Action::LeaveCall => self.leave_call(store, net),
+			Action::ToggleMute => {
+				let effects = self.calls.toggle_mute();
+				self.carry_out(effects, net);
+			}
+			Action::ToggleDeaf => {
+				let effects = self.calls.toggle_deaf();
+				self.carry_out(effects, net);
+			}
+			Action::ToggleCamera => {
+				let effects = self.calls.toggle_camera();
+				self.carry_out(effects, net);
+			}
+			Action::ToggleScreen => {
+				let effects = self.calls.toggle_screen();
+				self.carry_out(effects, net);
+			}
+			Action::Watch(stream) => {
+				let effects = self.calls.toggle_watching(stream.clone());
+				self.carry_out(effects, net);
+				let is_watching = (self.calls.current.as_ref()).is_some_and(|call| call.watching.contains(&stream));
+				self.focused_tile = is_watching.then_some(stream);
+			}
+			Action::FocusTile(stream) => {
+				self.focused_tile = match self.focused_tile.take() {
+					Some(focused) if focused == stream => None,
+					_ => Some(stream),
+				};
+			}
+
 			Action::LoadOlder => {
 				let Some(channel) = self.channel else { return };
-				let log = store.open_log(channel);
+				let log = store.shown_log_mut(channel);
 				if let Some(first) = log.messages.first()
 					&& !log.loading
 				{
 					// It may not be the first one of its group anymore, and then it loses its header.
 					self.forget_size(first.id);
 					log.loading = true;
-					let before = Some(first.id);
-					net.send(Command::LoadMessages { channel, before });
+					let page = Page::Before(first.id);
+					net.send(Command::LoadMessages { channel, page });
 				}
 			}
-			Action::Reload => {
-				if let Some(channel) = self.channel {
-					store.open_log(channel).error = None;
+			Action::ShowNewer => {
+				let Some(context) = &mut store.context else { return };
+				let is_end = self.list.borrow_mut().show_newer(&context.log);
+				if is_end && context.has_newer {
+					if let Some(last) = context.log.messages.last()
+						&& !context.log.loading
+					{
+						context.log.loading = true;
+						net.send(Command::LoadMessages {
+							channel: context.channel,
+							page: Page::After(last.id),
+						});
+					}
 				}
 			}
-			Action::JumpToLatest => self.jump_to_latest(),
+			Action::Reload => match (&store.context, self.channel) {
+				(Some(context), _) => {
+					let (channel, message) = (context.channel, context.target);
+					self.act(Action::OpenMessage(channel, message), store, net, ui);
+				}
+				(None, Some(channel)) => store.open_log(channel).error = None,
+				(None, None) => {}
+			},
+			Action::JumpToLatest => self.jump_to_latest(store),
 			Action::MarkRead => {
 				if let Some(channel) = self.channel
 					&& let Some(message) = store.mark_read(channel)
 				{
 					net.send(Command::Ack { channel, message });
+					self.close_notification(channel, net);
 				}
 			}
 			Action::Reply(message) => {
@@ -501,6 +922,18 @@ impl ChatState {
 			}
 
 			Action::Submit => self.submit(store, net, ui),
+			Action::PickFiles => {
+				if let Some(channel) = self.channel {
+					net.send(Command::PickFiles(channel));
+				}
+			}
+			Action::RemoveFile(index) => {
+				if let Some(files) = self.channel.and_then(|channel| self.files.get_mut(&channel))
+					&& index < files.len()
+				{
+					files.remove(index);
+				}
+			}
 			Action::CancelCompose => {
 				if self.editing.take().is_some() {
 					self.compose = Some(String::new());
@@ -523,6 +956,7 @@ impl ChatState {
 				if let Some(pending) = pending.iter_mut().find(|p| p.nonce == nonce) {
 					// The same nonce: if the message did arrive the first time, it isn't sent twice.
 					pending.error = None;
+					pending.progress = (0, 0);
 					send(pending, channel, net);
 				}
 			}
@@ -534,7 +968,8 @@ impl ChatState {
 		}
 	}
 
-	fn jump_to_latest(&mut self) {
+	fn jump_to_latest(&mut self, store: &mut Store) {
+		store.context = None;
 		self.generation += 1;
 		self.list.take();
 	}
@@ -556,7 +991,8 @@ impl ChatState {
 			}
 			return;
 		}
-		if is_empty {
+		let files = self.files.remove(&channel).unwrap_or_default();
+		if is_empty && files.is_empty() {
 			return;
 		}
 
@@ -564,13 +1000,14 @@ impl ChatState {
 			nonce: new_nonce(),
 			content,
 			reply_to: self.reply_to.take(),
-			error: None,
+			files,
+			..Pending::default()
 		};
 		send(&pending, channel, net);
 		store.open_log(channel).pending.push(pending);
 		self.compose = Some(String::new());
 		self.last_typing = None;
-		self.jump_to_latest();
+		self.jump_to_latest(store);
 	}
 }
 
@@ -580,12 +1017,13 @@ fn send(pending: &Pending, channel: Id, net: &NetHandle) {
 		content: pending.content.clone(),
 		reply_to: pending.reply_to,
 		nonce: pending.nonce.clone(),
+		files: pending.files.clone(),
 	});
 }
 
 /// Our own last message, for the shortcut that edits it.
 fn last_own_message(view: &View) -> Option<Id> {
-	let log = view.store.log(view.chat.channel?)?;
+	let log = view.store.shown_log(view.chat.channel?)?;
 	let is_own = |m: &&Message| m.author.id == view.store.me.id && messages::is_written(m);
 	log.messages.iter().rev().find(is_own).map(|m| m.id)
 }

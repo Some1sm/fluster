@@ -24,7 +24,10 @@
 
 use jiff::{Timestamp, Zoned, tz::TimeZone};
 
-use crate::{net::types::Id, store::Store};
+use crate::{
+	net::types::{Id, Message},
+	store::Store,
+};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Block {
@@ -257,7 +260,28 @@ pub fn file_size(bytes: u64) -> String {
 	}
 }
 
-/// The first line, for places that only have room for that.
+/// What a message says in one line, even if it only has files.
+pub fn describe(message: &Message, names: &impl Names) -> String {
+	let text = preview(&message.content, names);
+	if !text.is_empty() {
+		return text;
+	}
+	let snapshot = message.message_snapshots.first();
+	let forwarded = snapshot
+		.map(|snapshot| preview(&snapshot.content, names))
+		.unwrap_or_default();
+	let mut attachments = (message.attachments.iter()).chain(snapshot.iter().flat_map(|s| &s.attachments));
+	match attachments.next() {
+		_ if !forwarded.is_empty() => forwarded,
+		Some(file) => format!("\u{1f4ce} {}", file.filename),
+		None => match message.stickers.first() {
+			Some(sticker) => rust_i18n::t!("chat.sticker", name => sticker.name).into_owned(),
+			None => "…".into(),
+		},
+	}
+}
+
+/// The beginning of a text in one line, for places that only have room for that.
 pub fn preview(content: &str, names: &impl Names) -> String {
 	let (text, _) = hide_spoilers(content, false);
 	let line = replace_tags(&text, names)

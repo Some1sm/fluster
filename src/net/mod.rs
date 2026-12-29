@@ -35,15 +35,24 @@ use tokio::{
 	time::sleep,
 };
 
-use crate::session::{self, Session};
-use api::{Api, ApiError, LoginOutcome};
-use gateway::GatewayCommand;
+use crate::{
+	session::{self, Session},
+	store::Page,
+	voice::VoiceEvent,
+};
+use api::{Api, ApiError, LoginOutcome, SearchQuery, SearchResults};
+use desktop::{Desktop, Notification, NotificationAction};
+use gateway::{GatewayCommand, OwnVoiceState};
 use types::{Channel, Emoji, Id, Message, Update};
 
 pub mod altcha;
 pub mod api;
+pub mod desktop;
 pub mod gateway;
 pub mod types;
+pub mod upload;
+
+use upload::{Progress, Upload};
 
 /// Something the interface wants to be done.
 #[derive(Debug)]
@@ -72,14 +81,22 @@ pub enum Command {
 	},
 	LoadMessages {
 		channel: Id,
-		before: Option<Id>,
+		page: Page,
 	},
 	Send {
 		channel: Id,
 		content: String,
 		reply_to: Option<Id>,
 		nonce: String,
+		files: Vec<Upload>,
 	},
+	/// Only the results of the last search are sent back.
+	Search {
+		id: u64,
+		query: SearchQuery,
+	},
+	/// Forget the last search.
+	StopSearch,
 	Edit {
 		channel: Id,
 		message: Id,
@@ -102,6 +119,24 @@ pub enum Command {
 	},
 	OpenDm(Id),
 	AcceptInvite(String),
+
+	/// Show the dialog that picks files to send to this channel.
+	PickFiles(Id),
+	/// A picture that is going to be sent to this channel.
+	EncodeImage {
+		channel: Id,
+		image: Image,
+	},
+	Notify(Notification),
+	CloseNotification(Id),
+
+	Voice(OwnVoiceState),
+	Ring(Id),
+	/// Nobody in the list means ourselves.
+	StopRinging {
+		channel: Id,
+		who: Vec<Id>,
+	},
 	FetchImage(String),
 	/// Wake the interface up later, for things that go away by themselves.
 	TickIn(Duration),
@@ -127,6 +162,7 @@ pub enum Event {
 	SignedIn {
 		media: String,
 		webapp: String,
+		max_file_size: Option<u64>,
 	},
 	/// The token stopped working. Only used on the way from the gateway to [`Net`].
 	SessionExpired,
@@ -140,14 +176,35 @@ pub enum Event {
 
 	Messages {
 		channel: Id,
-		before: Option<Id>,
+		page: Page,
 		result: Result<Vec<Message>, String>,
+	},
+	SendProgress {
+		channel: Id,
+		nonce: String,
+		sent: u64,
+		total: u64,
 	},
 	Sent {
 		channel: Id,
 		nonce: String,
 		result: Result<Box<Message>, String>,
 	},
+	SearchResults {
+		id: u64,
+		result: Result<SearchResults, String>,
+	},
+	/// Files that were picked to be sent.
+	Files {
+		channel: Id,
+		files: Vec<Upload>,
+	},
+	NotificationUsed {
+		channel: Id,
+		action: NotificationAction,
+	},
+	/// Something about a call. The number says which connection it comes from.
+	Voice(u64, VoiceEvent),
 	DmOpened(Channel),
 	InviteAccepted,
 	Image {
@@ -176,6 +233,11 @@ pub struct Events {
 }
 
 impl Events {
+	/// Draw the window again, because something changed that isn't an event.
+	pub fn wake(&self) {
+		(self.wake)();
+	}
+
 	pub fn send(&self, event: Event) {
 		if matches!(event, Event::SessionExpired) {
 			let _ = self.expired.send(());
@@ -190,6 +252,7 @@ impl Events {
 pub struct NetHandle {
 	commands: UnboundedSender<Command>,
 	events: mpsc::Receiver<Event>,
+	event_sender: Events,
 }
 
 impl NetHandle {
@@ -199,6 +262,11 @@ impl NetHandle {
 
 	pub fn next_event(&self) -> Option<Event> {
 		self.events.try_recv().ok()
+	}
+
+	/// For the other threads that have something to say to the interface.
+	pub fn event_sender(&self) -> Events {
+		self.event_sender.clone()
 	}
 }
 
@@ -213,6 +281,7 @@ pub fn spawn(wake: impl Fn() + Send + Sync + 'static) -> NetHandle {
 		wake: Arc::new(wake),
 		expired: expired_sender,
 	};
+	let event_sender = events.clone();
 
 	std::thread::Builder::new()
 		.name("network".into())
@@ -231,6 +300,7 @@ pub fn spawn(wake: impl Fn() + Send + Sync + 'static) -> NetHandle {
 	NetHandle {
 		commands: command_sender,
 		events: event_receiver,
+		event_sender,
 	}
 }
 
@@ -256,6 +326,7 @@ struct Net {
 
 	online: Option<Online>,
 	fetching: HashSet<String>,
+	desktop: Desktop,
 }
 
 /// What only exists while signed in.
@@ -263,6 +334,7 @@ struct Online {
 	api: Arc<Api>,
 	/// Dropping it closes the gateway connection.
 	gateway: UnboundedSender<GatewayCommand>,
+	search: Option<JoinHandle<()>>,
 }
 
 async fn run(mut commands: UnboundedReceiver<Command>, mut expired: UnboundedReceiver<()>, events: Events) {
@@ -271,6 +343,7 @@ async fn run(mut commands: UnboundedReceiver<Command>, mut expired: UnboundedRec
 
 	let mut net = Net {
 		http: Api::new_http_client().expect("cannot start the HTTP client"),
+		desktop: Desktop::new(events.clone()),
 		events,
 		session: session::load(),
 		login_steps: login_sender,
@@ -367,11 +440,16 @@ impl Net {
 				self.events.send(Event::SignedIn {
 					media: api.discovery.endpoints.media.trim_end_matches('/').to_owned(),
 					webapp: api.discovery.endpoints.webapp.trim_end_matches('/').to_owned(),
+					max_file_size: api.discovery.max_file_size(),
 				});
 
 				let (gateway, commands) = unbounded_channel();
 				tokio::spawn(gateway::run(Arc::clone(&api), commands, self.events.clone()));
-				self.online = Some(Online { api, gateway });
+				self.online = Some(Online {
+					api,
+					gateway,
+					search: None,
+				});
 			}
 		}
 	}
@@ -484,8 +562,31 @@ impl Net {
 				}
 			}
 
+			Command::Notify(notification) => {
+				let desktop = self.desktop.clone();
+				tokio::spawn(async move { desktop.notify(notification).await });
+			}
+			Command::CloseNotification(channel) => {
+				let desktop = self.desktop.clone();
+				tokio::spawn(async move { desktop.close(channel).await });
+			}
+			Command::PickFiles(channel) => drop(tokio::spawn(async move {
+				let title = rust_i18n::t!("chat.pick_files");
+				match desktop::pick_files(&title).await {
+					Ok(paths) => add_files(channel, &paths, &events),
+					Err(e) => events.send(Event::Error(format!("Could not open the file dialog: {e}"))),
+				}
+			})),
+			Command::EncodeImage { channel, image } => drop(tokio::task::spawn_blocking(move || {
+				if let Some(png) = encode_png(&image) {
+					let now = jiff::Zoned::now().strftime("%Y-%m-%d_%H-%M-%S");
+					let files = vec![Upload::from_png(format!("image_{now}.png"), png)];
+					events.send(Event::Files { channel, files });
+				}
+			})),
+
 			command => {
-				if let Some(online) = &self.online {
+				if let Some(online) = &mut self.online {
 					online.on_command(command, events);
 				}
 			}
@@ -494,7 +595,7 @@ impl Net {
 }
 
 impl Online {
-	fn on_command(&self, command: Command, events: Events) {
+	fn on_command(&mut self, command: Command, events: Events) {
 		let api = Arc::clone(&self.api);
 
 		// Show what went wrong, and notice when it's because the token stopped working.
@@ -510,14 +611,14 @@ impl Online {
 			Command::RequestMembers { guild, users } => {
 				let _ = self.gateway.send(GatewayCommand::RequestMembers { guild, users });
 			}
-			Command::LoadMessages { channel, before } => drop(tokio::spawn(async move {
-				let result = api.messages(channel, before).await;
+			Command::LoadMessages { channel, page } => drop(tokio::spawn(async move {
+				let result = api.messages(channel, page).await;
 				if result.as_ref().is_err_and(ApiError::is_unauthorized) {
 					events.send(Event::SessionExpired);
 				}
 				events.send(Event::Messages {
 					channel,
-					before,
+					page,
 					result: result.map_err(|e| e.to_string()),
 				});
 			})),
@@ -526,8 +627,22 @@ impl Online {
 				content,
 				reply_to,
 				nonce,
+				files,
 			} => drop(tokio::spawn(async move {
-				let result = api.send_message(channel, &content, reply_to, &nonce).await;
+				let total = files.iter().map(|file| file.size).sum();
+				let progress = Progress::new(&files, {
+					let (events, nonce) = (events.clone(), nonce.clone());
+					move |sent| {
+						let nonce = nonce.clone();
+						events.send(Event::SendProgress {
+							channel,
+							nonce,
+							sent,
+							total,
+						});
+					}
+				});
+				let result = (api.send_message(channel, &content, reply_to, &nonce, &files, progress)).await;
 				if result.as_ref().is_err_and(ApiError::is_unauthorized) {
 					events.send(Event::SessionExpired);
 				}
@@ -536,6 +651,38 @@ impl Online {
 					nonce,
 					result: result.map(Box::new).map_err(|e| e.to_string()),
 				});
+			})),
+			Command::Search { id, query } => {
+				self.stop_search();
+				self.search = Some(tokio::spawn(async move {
+					loop {
+						let result = api.search(&query).await;
+						let is_indexing = result.as_ref().is_ok_and(|results| results.indexing);
+						let result = result.map_err(|e| match &e {
+							ApiError::Server { code, .. } if code == "FEATURE_TEMPORARILY_DISABLED" => {
+								rust_i18n::t!("search.unavailable").into_owned()
+							}
+							_ => e.to_string(),
+						});
+						events.send(Event::SearchResults { id, result });
+						if !is_indexing {
+							return;
+						}
+						sleep(Duration::from_secs(3)).await;
+					}
+				}));
+			}
+			Command::StopSearch => self.stop_search(),
+			Command::Voice(state) => drop(self.gateway.send(GatewayCommand::Voice(state))),
+			Command::Ring(channel) => drop(tokio::spawn(async move {
+				if let Err(e) = api.ring(channel).await {
+					report(&events, "Could not call", e);
+				}
+			})),
+			Command::StopRinging { channel, who } => drop(tokio::spawn(async move {
+				if let Err(e) = api.stop_ringing(channel, &who).await {
+					tracing::warn!("Could not stop the ringing: {e}");
+				}
 			})),
 			Command::Edit {
 				channel,
@@ -583,6 +730,37 @@ impl Online {
 			_ => {}
 		}
 	}
+
+	fn stop_search(&mut self) {
+		if let Some(task) = self.search.take() {
+			task.abort();
+		}
+	}
+}
+
+/// Hand over the files that can be read, and complain about the others.
+pub fn add_files(channel: Id, paths: &[std::path::PathBuf], events: &Events) {
+	let (files, errors): (Vec<_>, Vec<_>) = (paths.iter())
+		.map(|path| Upload::from_path(path))
+		.partition(Result::is_ok);
+	if let Some(Err(e)) = errors.into_iter().next() {
+		events.send(Event::Error(e));
+	}
+	let files: Vec<Upload> = files.into_iter().flatten().collect();
+	if !files.is_empty() {
+		events.send(Event::Files { channel, files });
+	}
+}
+
+fn encode_png(image: &Image) -> Option<Vec<u8>> {
+	use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+
+	let mut png = Vec::new();
+	PngEncoder::new(&mut png)
+		.write_image(&image.rgba, image.width, image.height, ExtendedColorType::Rgba8)
+		.inspect_err(|e| tracing::warn!("Could not turn a picture into a PNG: {e}"))
+		.ok()?;
+	Some(png)
 }
 
 async fn login_with_password(
@@ -723,6 +901,7 @@ mod live_tests {
 		gateway: UnboundedSender<GatewayCommand>,
 		events: mpsc::Receiver<Event>,
 		expired: UnboundedReceiver<()>,
+		sender: Events,
 		me: Id,
 	}
 
@@ -736,13 +915,14 @@ mod live_tests {
 				wake: Arc::new(|| {}),
 				expired: expired_sender,
 			};
-			tokio::spawn(gateway::run(Arc::clone(&api), commands, sender));
+			tokio::spawn(gateway::run(Arc::clone(&api), commands, sender.clone()));
 
 			let mut client = Self {
 				api,
 				gateway,
 				events,
 				expired,
+				sender,
 				me: Id::default(),
 			};
 			client.me = client
@@ -794,10 +974,13 @@ mod live_tests {
 
 		// Servers only allow a few new accounts an hour, so these are used again the next time.
 		let (login, password) = (format!("fluster_{name}"), "correct-horse-battery-1");
-		if let Ok((api, LoginOutcome::Token(token))) =
-			login_with_password(http.clone(), &server, &login, password).await
-		{
-			return api.with_token(token);
+		for _ in 0..30 {
+			match login_with_password(http.clone(), &server, &login, password).await {
+				Ok((api, LoginOutcome::Token(token))) => return api.with_token(token),
+				// It also doesn't like it when someone signs in too often.
+				Err(ApiError::Server { status, .. }) if status == 429 => sleep(Duration::from_secs(2)).await,
+				_ => break,
+			}
 		}
 		let body = json!({
 			"username": login, "password": password, "date_of_birth": "1990-01-01", "consent": true,
@@ -812,6 +995,195 @@ mod live_tests {
 			(api, LoginOutcome::Token(token)) => api.with_token(token),
 			_ => panic!("unexpected two-factor authentication"),
 		}
+	}
+
+	#[tokio::test]
+	#[ignore = "needs a server"]
+	async fn files_and_search() {
+		finish_setup().await;
+		let alice = sign_up("alice").await;
+		let guild = alice.create_guild("Files").await.unwrap();
+		let channel = (alice.guild_channels(guild).await.unwrap().iter())
+			.find(|c| c.is_text())
+			.unwrap()
+			.id;
+
+		// Big enough for several parts, and not the same everywhere.
+		let path = std::env::temp_dir().join(format!("fluster test {}.bin", new_nonce()));
+		let content: Vec<u8> = (0..20_000_000_u32).map(|i| (i ^ (i >> 9)) as u8).collect();
+		std::fs::write(&path, &content).unwrap();
+		let files = [
+			Upload::from_path(&path).unwrap(),
+			Upload::from_png("small.png".into(), {
+				let rgba = vec![200; 16 * 8 * 4];
+				let (width, height) = (16, 8);
+				encode_png(&Image { width, height, rgba }).unwrap()
+			}),
+		];
+		let total = files.iter().map(|file| file.size).sum::<u64>();
+
+		let (sender, progress) = mpsc::channel();
+		let progress_sender = Progress::new(&files, move |sent| {
+			let _ = sender.send(sent);
+		});
+		let sent = (alice.send_message(channel, "a wombat", None, &new_nonce(), &files, progress_sender)).await;
+		std::fs::remove_file(&path).unwrap();
+		let sent = sent.unwrap();
+		assert_eq!(progress.try_iter().max(), Some(total));
+
+		assert_eq!(sent.attachments.len(), 2);
+		assert_eq!(sent.attachments[0].size, content.len() as u64);
+		assert_eq!(
+			(sent.attachments[1].width, sent.attachments[1].height),
+			(Some(16.0), Some(8.0))
+		);
+		let url = sent.attachments[0].url.as_ref().unwrap();
+		let downloaded = alice.http.get(url).send().await.unwrap().bytes().await.unwrap();
+		assert!(downloaded == content, "the file changed on the way");
+
+		// Without text.
+		let only_file = &files[1..];
+		(alice.send_message(channel, "", None, &new_nonce(), only_file, Progress::new(&[], |_| {})))
+			.await
+			.unwrap();
+
+		let mut query = SearchQuery {
+			guild: Some(guild),
+			channel: None,
+			text: "wombat".into(),
+			authors: Vec::new(),
+			has: vec!["file".into()],
+			page: 1,
+		};
+		let deadline = Instant::now() + Duration::from_secs(40);
+		loop {
+			let results = alice.search(&query).await.unwrap();
+			if !results.indexing && results.total > 0 {
+				assert_eq!(results.messages[0].id, sent.id);
+				break;
+			}
+			assert!(Instant::now() < deadline, "it's never found: {results:?}");
+			sleep(Duration::from_secs(1)).await;
+		}
+		query.text = "platypus".into();
+		assert_eq!(alice.search(&query).await.unwrap().total, 0);
+	}
+
+	/// The sound goes to the default devices, so better don't run this next to someone who sleeps. The pictures
+	/// need `FLUSTER_CAMERA=test`.
+	#[tokio::test(flavor = "multi_thread")]
+	#[ignore = "needs a server with calls"]
+	async fn two_people_call() {
+		use crate::{
+			call::{Calls, Effect},
+			voice::{Engine, StreamId, VoiceCommand},
+		};
+
+		struct Caller {
+			client: Client,
+			calls: Calls,
+			engine: Option<Engine>,
+			sender: Events,
+		}
+
+		impl Caller {
+			fn new(client: Client) -> Self {
+				Self {
+					sender: client.sender.clone(),
+					client,
+					calls: Calls::default(),
+					engine: None,
+				}
+			}
+
+			fn carry_out(&mut self, effects: Vec<Effect>) {
+				for effect in effects {
+					match effect {
+						Effect::Send(Command::Voice(state)) => {
+							self.client.gateway.send(GatewayCommand::Voice(state)).unwrap();
+						}
+						Effect::Send(_) => {}
+						Effect::Connect(session, grant) => {
+							self.engine = Some(Engine::start(session, grant, false, false, self.sender.clone()));
+						}
+						Effect::HangUp => self.engine = None,
+						Effect::Engine(command) => self.engine.as_ref().unwrap().send(command),
+						Effect::Problem(problem) => eprintln!("{problem:?}"),
+					}
+				}
+			}
+
+			fn act(&mut self, action: impl FnOnce(&mut Calls) -> Vec<Effect>) {
+				let effects = action(&mut self.calls);
+				self.carry_out(effects);
+			}
+
+			async fn until(&mut self, what: &str, is_done: impl Fn(&Self) -> bool) {
+				let deadline = Instant::now() + Duration::from_secs(20);
+				while !is_done(self) {
+					assert!(Instant::now() < deadline, "it never happened: {what}");
+					while let Ok(event) = self.client.events.try_recv() {
+						match event {
+							Event::Update(update) => self.act(|calls| calls.on_update(&update)),
+							Event::Voice(session, event) => self.act(|calls| calls.on_voice(session, event)),
+							_ => {}
+						}
+					}
+					sleep(Duration::from_millis(20)).await;
+				}
+			}
+		}
+
+		use crate::call::Phase;
+
+		finish_setup().await;
+		let alice = sign_up("alice").await;
+		let bob = sign_up("bob").await;
+		let guild = alice.create_guild("Calls").await.unwrap();
+		let channels = alice.guild_channels(guild).await.unwrap();
+		let text = channels.iter().find(|c| c.is_text()).unwrap().id;
+		let voice = channels.iter().find(|c| c.is_voice()).unwrap().id;
+		bob.accept_invite(&alice.create_invite(text).await.unwrap())
+			.await
+			.unwrap();
+
+		let mut alice = Caller::new(Client::connect(alice).await);
+		let mut bob = Caller::new(Client::connect(bob).await);
+		let is_connected = |caller: &Caller| {
+			let call = caller.calls.current.as_ref().expect("the call ended");
+			call.phase == Phase::Connected
+		};
+		alice.act(|calls| calls.join(Some(guild), voice, false));
+		alice.until("alice joins", is_connected).await;
+		bob.act(|calls| calls.join(Some(guild), voice, false));
+		bob.until("bob joins", is_connected).await;
+
+		// Bob sees what the camera of Alice sees.
+		alice.act(Calls::toggle_camera);
+		let connection = alice.calls.current.as_ref().unwrap().connection.clone().unwrap();
+		let camera = StreamId {
+			connection,
+			is_screen: false,
+		};
+		let has_stream = |caller: &Caller| caller.calls.current.as_ref().unwrap().streams.contains(&camera);
+		alice.until("alice sees herself", has_stream).await;
+		bob.until("bob sees alice", has_stream).await;
+		let frames = bob.engine.as_ref().unwrap().frames.clone();
+		sleep(Duration::from_secs(3)).await;
+		let picture = frames.take(&camera, 320, 320).unwrap();
+		assert_eq!((picture.width, picture.height), (320, 180));
+		// The test picture is mostly the same color from top to bottom, and changes from left to right.
+		let pixel = |x: usize, y: usize| &picture.rgba[(y * 320 + x) * 4..][..3];
+		assert_ne!(pixel(10, 90), pixel(310, 90));
+
+		alice.act(Calls::toggle_camera);
+		bob.until("the picture is gone", |bob| !has_stream(bob)).await;
+
+		alice.act(|calls| calls.leave(&[]));
+		bob.engine.as_ref().unwrap().send(VoiceCommand::Mute(true));
+		assert!(bob.calls.current.is_some());
+		bob.act(|calls| calls.leave(&[]));
+		sleep(Duration::from_secs(1)).await;
 	}
 
 	#[tokio::test]
@@ -842,7 +1214,14 @@ mod live_tests {
 		// Reading, answering, editing, reacting, deleting.
 		let hello = alice
 			.api
-			.send_message(channel, "hello ½ 👋", None, &new_nonce())
+			.send_message(
+				channel,
+				"hello ½ 👋",
+				None,
+				&new_nonce(),
+				&[],
+				Progress::new(&[], |_| {}),
+			)
 			.await
 			.unwrap();
 		let seen = bob
@@ -855,7 +1234,14 @@ mod live_tests {
 		assert_eq!(seen.author.id, alice.me);
 
 		bob.api
-			.send_message(channel, "hi!", Some(hello.id), &new_nonce())
+			.send_message(
+				channel,
+				"hi!",
+				Some(hello.id),
+				&new_nonce(),
+				&[],
+				Progress::new(&[], |_| {}),
+			)
 			.await
 			.unwrap();
 		let reply = alice
@@ -880,7 +1266,7 @@ mod live_tests {
 		alice
 			.wait(|u| matches!(u, Update::ReactionAdd { user_id, .. } if user_id == me).then_some(()))
 			.await;
-		let history = alice.api.messages(channel, None).await.unwrap();
+		let history = alice.api.messages(channel, Page::Latest).await.unwrap();
 		let with_reaction = history.iter().find(|m| m.id == hello.id).unwrap();
 		assert_eq!(with_reaction.reactions[0].count, 1);
 		assert!(!with_reaction.reactions[0].me);
@@ -902,6 +1288,12 @@ mod live_tests {
 		tokio::time::timeout(Duration::from_secs(20), bob.expired.recv())
 			.await
 			.unwrap();
-		assert!(bob.api.messages(channel, None).await.unwrap_err().is_unauthorized());
+		assert!(
+			bob.api
+				.messages(channel, Page::Latest)
+				.await
+				.unwrap_err()
+				.is_unauthorized()
+		);
 	}
 }

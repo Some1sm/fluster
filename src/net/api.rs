@@ -28,7 +28,9 @@ use serde_json::{Value, json};
 use super::{
 	altcha::{self, AltchaError},
 	types::{Channel, Discovery, Id, Message, parse_list},
+	upload::{self, Progress, Upload},
 };
+use crate::store::Page;
 
 pub const USER_AGENT: &str = concat!("Fluster/", env!("CARGO_PKG_VERSION"));
 
@@ -60,12 +62,24 @@ pub enum ApiError {
 	Address(&'static str),
 	#[error("the image is too big")]
 	TooBig,
+	#[error("{0}")]
+	File(String),
 }
 
 impl ApiError {
 	/// The token is no good anymore.
 	pub fn is_unauthorized(&self) -> bool {
 		matches!(self, Self::Server { status, .. } if *status == StatusCode::UNAUTHORIZED)
+	}
+
+	pub(super) fn from_response(status: StatusCode, body: &[u8]) -> Self {
+		let body: Value = serde_json::from_slice(body).unwrap_or_default();
+		Self::Server {
+			status,
+			code: body["code"].as_str().unwrap_or_default().to_owned(),
+			message: error_message(status, &body),
+			body,
+		}
 	}
 }
 
@@ -116,7 +130,7 @@ pub fn normalize_server(input: &str) -> Result<String, ApiError> {
 }
 
 /// Passwords and tokens never go over an unencrypted connection, except to this very computer.
-fn check_scheme(url: &reqwest::Url) -> Result<(), ApiError> {
+pub(super) fn check_scheme(url: &reqwest::Url) -> Result<(), ApiError> {
 	match url.scheme() {
 		"https" | "wss" => Ok(()),
 		"http" | "ws" if matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")) => Ok(()),
@@ -124,10 +138,34 @@ fn check_scheme(url: &reqwest::Url) -> Result<(), ApiError> {
 	}
 }
 
+/// What to look for in the messages of a community or a conversation.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SearchQuery {
+	pub guild: Option<Id>,
+	pub channel: Option<Id>,
+	pub text: String,
+	pub authors: Vec<Id>,
+	/// Kinds of content, like "image" or "link".
+	pub has: Vec<String>,
+	/// Starts at 1.
+	pub page: u32,
+}
+
+#[derive(Debug, Default)]
+pub struct SearchResults {
+	pub messages: Vec<Message>,
+	pub total: u32,
+	/// The server is still getting these messages ready to be searched, so ask again later.
+	pub indexing: bool,
+}
+
+/// How many results the server gives at once.
+pub const SEARCH_PAGE_SIZE: u32 = 25;
+
 pub struct Api {
-	http: reqwest::Client,
+	pub(super) http: reqwest::Client,
 	/// With `/v1`, without a slash at the end.
-	base: String,
+	pub(super) base: String,
 	pub discovery: Discovery,
 	token: Option<String>,
 }
@@ -221,13 +259,7 @@ impl Api {
 				continue;
 			}
 
-			let body: Value = serde_json::from_slice(&bytes).unwrap_or_default();
-			return Err(ApiError::Server {
-				status,
-				code: body["code"].as_str().unwrap_or_default().to_owned(),
-				message: error_message(status, &body),
-				body,
-			});
+			return Err(ApiError::from_response(status, &bytes));
 		}
 	}
 
@@ -315,10 +347,13 @@ impl Api {
 	}
 
 	/// Newest first, like the server sends them.
-	pub async fn messages(&self, channel: Id, before: Option<Id>) -> Result<Vec<Message>, ApiError> {
+	pub async fn messages(&self, channel: Id, page: Page) -> Result<Vec<Message>, ApiError> {
 		let mut path = format!("/channels/{channel}/messages?limit={PAGE_SIZE}");
-		if let Some(before) = before {
-			path += &format!("&before={before}");
+		match page {
+			Page::Latest => {}
+			Page::Before(id) => path += &format!("&before={id}"),
+			Page::After(id) => path += &format!("&after={id}"),
+			Page::Around(id) => path += &format!("&around={id}"),
 		}
 		match self.request(Method::GET, &path, None, None).await? {
 			Value::Array(items) => Ok(parse_list(items)),
@@ -332,14 +367,67 @@ impl Api {
 		content: &str,
 		reply_to: Option<Id>,
 		nonce: &str,
+		files: &[Upload],
+		progress: Arc<Progress>,
 	) -> Result<Message, ApiError> {
 		let mut body = json!({"content": content, "nonce": nonce});
 		if let Some(message) = reply_to {
 			body["message_reference"] = json!({"message_id": message, "channel_id": channel, "type": 0});
 		}
-		let path = format!("/channels/{channel}/messages");
-		let message = self.request(Method::POST, &path, Some(&body), None).await?;
+		let message = match files {
+			[] => {
+				let path = format!("/channels/{channel}/messages");
+				self.request(Method::POST, &path, Some(&body), None).await?
+			}
+			_ => upload::send(self, channel, body, files, progress).await?,
+		};
 		Ok(serde_json::from_value(message)?)
+	}
+
+	pub async fn search(&self, query: &SearchQuery) -> Result<SearchResults, ApiError> {
+		let mut body = json!({"hits_per_page": SEARCH_PAGE_SIZE, "page": query.page.max(1)});
+		match (query.guild, query.channel) {
+			(Some(guild), _) => body["context_guild_id"] = json!(guild),
+			(None, channel) => body["context_channel_id"] = json!(channel),
+		}
+		if !query.text.is_empty() {
+			body["content"] = json!(query.text);
+		}
+		if !query.authors.is_empty() {
+			body["author_id"] = json!(query.authors);
+		}
+		if !query.has.is_empty() {
+			body["has"] = json!(query.has);
+		}
+
+		let mut response = (self.request(Method::POST, "/search/messages", Some(&body), None)).await?;
+		let messages = match response["messages"].take() {
+			Value::Array(items) => parse_list(items),
+			_ => Vec::new(),
+		};
+		Ok(SearchResults {
+			messages,
+			total: response["total"].as_u64().unwrap_or_default() as u32,
+			indexing: response["indexing"] == true,
+		})
+	}
+
+	/// Start a call, or call the ones who aren't in it yet.
+	pub async fn ring(&self, channel: Id) -> Result<(), ApiError> {
+		let path = format!("/channels/{channel}/call/ring");
+		self.request(Method::POST, &path, Some(&json!({})), None).await?;
+		Ok(())
+	}
+
+	/// Make these devices stop ringing. Without anyone in the list, it's ours that stop.
+	pub async fn stop_ringing(&self, channel: Id, who: &[Id]) -> Result<(), ApiError> {
+		let path = format!("/channels/{channel}/call/stop-ringing");
+		let body = match who {
+			[] => json!({}),
+			_ => json!({"recipients": who}),
+		};
+		self.request(Method::POST, &path, Some(&body), None).await?;
+		Ok(())
 	}
 
 	pub async fn edit_message(&self, channel: Id, message: Id, content: &str) -> Result<(), ApiError> {

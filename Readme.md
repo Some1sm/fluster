@@ -27,17 +27,36 @@ runs on. This fork adds what was missing to use it as a chat client.
 - Any Fluxer server: the official one and self-hosted ones.
 - Communities, channels and direct messages, with unread marks and mention counts, in your own order.
 - Reading and writing messages: history, replies, edits, deleting, reactions, typing indicators.
+- **Voice and video**: voice channels, and calls in direct messages and groups with ringing. With your camera,
+  screen sharing, and watching what others share, all end-to-end encrypted if the server wants that.
+- **Sending files**: with the paperclip, by pasting files or a picture, or by dropping them on the window.
+- **Desktop notifications** for messages and calls. They follow the notification settings of your account, and
+  you can answer or decline a call right there.
+- **Search**, in one channel or in a whole community, and jumping to what you found.
 - Pictures, embeds, links, mentions, code blocks and spoilers.
 - Joining a community with an invite link.
 - Reconnecting by itself.
 
 ## What doesn't work yet
 
-- Voice, video and screen sharing.
-- Sending files, desktop notifications, search, threads and forums.
+- Threads, forums and stages.
 - Bold, italics and other inline formatting is shown as it was typed. Custom emoji are shown by their name.
-- Muted channels still show up as unread.
 - Making an account and changing settings happen on the website.
+
+Calls:
+
+- They need a server that uses LiveKit. Fluxer's newer voice server and calls directly between two devices
+  aren't supported. Fluster tells you when a channel needs the official app.
+- The microphone and the speakers are the default ones of your system, and there are no volume controls for
+  single people.
+- Screen sharing has no sound. On X11 it's always the first screen. On Wayland, your desktop asks which screen
+  or window you want to share.
+
+Files and notifications:
+
+- Notifications only come while Fluster runs. There is no tray icon, so closing the window ends it.
+- Dropping files only works on X11. On Wayland, paste them.
+- The camera, the file dialog and notifications only exist on Linux. Fluster isn't tested on anything else.
 
 It is young, so expect bugs, and keep the official app around for the rest.
 
@@ -55,25 +74,51 @@ nix-build -E 'with import <nixpkgs> { }; callPackage ./nix/package.nix { }'
 People who run their own server can make it the default with
 `callPackage ./nix/package.nix { server = "https://chat.example"; }`.
 
+This takes a few minutes. The WebRTC library for calls comes from nixpkgs, so it isn't compiled.
+
 With Cargo (on NixOS, inside of `nix-shell`):
 
 ```sh
 cargo run --release
 ```
 
+Outside of Nix, the build downloads a WebRTC library from LiveKit, and needs the headers of the libraries in
+[nix/libraries.nix](nix/libraries.nix) and libclang.
+
 The login page has a field for the server. `fluster https://chat.example` and the `FLUSTER_SERVER` variable
 fill it in.
 
-Keys: <kbd>Enter</kbd> sends, <kbd>Shift</kbd>+<kbd>Enter</kbd> makes a new line, <kbd>↑</kbd> in an empty
-box edits your last message, <kbd>Esc</kbd> cancels a reply or an edit.
+If you have more than one camera, `FLUSTER_CAMERA=/dev/video2` picks one. `FLUSTER_CAMERA=test` sends a moving
+test picture, without touching a real camera.
+
+## Keys
+
+| Key | What it does |
+|---|---|
+| <kbd>Enter</kbd> | Send |
+| <kbd>Shift</kbd>+<kbd>Enter</kbd> | New line |
+| <kbd>↑</kbd> in an empty box | Edit your last message |
+| <kbd>Ctrl</kbd>+<kbd>V</kbd> | Paste text, files or a picture |
+| <kbd>Ctrl</kbd>+<kbd>F</kbd> | Search |
+| <kbd>Esc</kbd> | Cancel a reply or an edit, or close the search |
+
+## Searching
+
+Type some words and press <kbd>Enter</kbd>. These narrow it down:
+
+- `from:alice`, `from:"Alice B"` or `from:me`: who wrote it.
+- `has:image`, `has:video`, `has:sound`, `has:file`, `has:link`, `has:embed`, `has:sticker` or `has:poll`: what
+  is in it.
 
 ## Tests
 
-`cargo test` runs the ones that need nothing else. `two_people_talk` signs in and chats on a real server. It
-creates accounts and communities, so only point it at one that you can throw away:
+`cargo test` runs the ones that need nothing else. The others sign in on a real server: `two_people_talk`
+chats, `files_and_search` uploads files and finds them again, and `two_people_call` makes a call with a test
+picture. They create accounts and communities, so only point them at a server that you can throw away. The
+last one also uses your default microphone and speakers.
 
 ```sh
-FLUSTER_TEST_SERVER=http://localhost:8080 cargo test -- --include-ignored
+FLUSTER_TEST_SERVER=http://localhost:8080 FLUSTER_CAMERA=test cargo test -- --include-ignored
 ```
 
 ## License

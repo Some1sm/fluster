@@ -18,6 +18,7 @@
  */
 
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use dioxus_devtools::subsecond;
@@ -33,11 +34,19 @@ use winit::{
 	window::{Window, WindowAttributes},
 };
 
+/// The things that happen to a window that `UingApp` doesn't know about.
+pub trait Scene: UingApp<KeyEvent> {
+	/// Someone dragged a file onto the window. Several files come one after another.
+	fn on_dropped_file(&mut self, path: PathBuf);
+	/// The last chance to do something.
+	fn on_close(&mut self);
+}
+
 pub struct WinitUingAppState {
 	window: Arc<Window>,
 	scale_factor: f32,
 	renderer: Renderer,
-	uing_app: Box<dyn UingApp<KeyEvent>>,
+	uing_app: Box<dyn Scene>,
 }
 
 pub struct FlusterApp {
@@ -49,16 +58,13 @@ pub struct FlusterApp {
 	/// a click that starts and ends within one frame (tapping a touchpad does that) would get lost.
 	waiting_buttons: VecDeque<(bool, MouseButton)>,
 	had_button_this_frame: bool,
-	make_uing_app: fn(Arc<Window>, f32, Vec2) -> Box<dyn UingApp<KeyEvent>>,
+	make_uing_app: fn(Arc<Window>, f32, Vec2) -> Box<dyn Scene>,
 
 	viewport: UVec2,
 }
 
 impl FlusterApp {
-	pub fn new(
-		win_attribs: WindowAttributes,
-		make_scene: fn(Arc<Window>, f32, Vec2) -> Box<dyn UingApp<KeyEvent>>,
-	) -> Self {
+	pub fn new(win_attribs: WindowAttributes, make_scene: fn(Arc<Window>, f32, Vec2) -> Box<dyn Scene>) -> Self {
 		let graphics_context = GraphicsContext::new(&win_attribs);
 
 		Self {
@@ -190,7 +196,19 @@ impl ApplicationHandler for FlusterApp {
 				}
 			}
 
-			WindowEvent::CloseRequested => event_loop.exit(),
+			WindowEvent::CloseRequested => {
+				if let Some(state) = self.state.as_mut() {
+					state.uing_app.on_close();
+				}
+				event_loop.exit();
+			}
+
+			WindowEvent::DroppedFile(path) => {
+				if let Some(state) = self.state.as_mut() {
+					state.window.request_redraw();
+					state.uing_app.on_dropped_file(path);
+				}
+			}
 
 			WindowEvent::Ime(ime) => {
 				let ime = match ime {

@@ -24,7 +24,7 @@ use uing::{
 
 use super::label::Label;
 use crate::gui::{
-	components::icon::{PhosphorIcon, phosphor_icon_fill},
+	components::icon::{PhosphorIcon, phosphor_icon},
 	theme::{FONT_SIZE_SM, SPACING_1_5, SPACING_2, SPACING_2_5, SPACING_4, TRANSPARENT_BLACK, Theme},
 };
 
@@ -137,6 +137,9 @@ impl<'a> ButtonBuilder<'a> {
 			ButtonSize::Text => (WidgetPadding::default(), FONT_SIZE_SM),
 		};
 
+		// On their own, icons are hard to recognise at the size of the text.
+		let icon_size = if self.label.is_some() { font_size } else { 18.0 };
+
 		if self.size == ButtonSize::Text {
 			button_colors.regular = (TRANSPARENT_BLACK, TRANSPARENT_BLACK);
 			button_colors.hovered = (TRANSPARENT_BLACK, TRANSPARENT_BLACK);
@@ -167,7 +170,7 @@ impl<'a> ButtonBuilder<'a> {
 					};
 
 					if let Some(icon_start) = self.icon_start {
-						let icon = phosphor_icon_fill(ui, wk!([key]), icon_start, font_size, fg)
+						let icon = phosphor_icon(ui, wk!([key]), icon_start, icon_size, fg)
 							.center()
 							.build();
 						ui.add_child(subcontainer, icon);
@@ -188,9 +191,7 @@ impl<'a> ButtonBuilder<'a> {
 					}
 
 					if let Some(icon_end) = self.icon_end {
-						let icon = phosphor_icon_fill(ui, wk!([key]), icon_end, font_size, fg)
-							.center()
-							.build();
+						let icon = phosphor_icon(ui, wk!([key]), icon_end, icon_size, fg).center().build();
 						ui.add_child(subcontainer, icon);
 					}
 				}

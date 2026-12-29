@@ -37,19 +37,46 @@ pub enum PhosphorIcon {
 	ChatCircle = 0xe168,
 	Check = 0xe182,
 	Control = 0xeca6,
+	Ear = 0xe70c,
+	EarSlash = 0xe70e,
 	Eye = 0xe220,
 	EyeSlash = 0xe224,
+	File = 0xe230,
 	Hash = 0xe2a2,
 	Key = 0xe2d6,
+	MagnifyingGlass = 0xe30c,
 	Megaphone = 0xe324,
+	Microphone = 0xe326,
+	MicrophoneSlash = 0xe328,
+	Monitor = 0xe32e,
 	PaperPlaneRight = 0xe396,
+	Paperclip = 0xe39a,
 	PencilSimple = 0xe3b4,
+	Phone = 0xe3b8,
+	PhoneDisconnect = 0xe3bc,
 	Plus = 0xe3d4,
 	SignOut = 0xe42a,
 	SpeakerHigh = 0xe44a,
 	Trash = 0xe4a6,
 	Users = 0xe4d6,
+	VideoCamera = 0xe4da,
+	VideoCameraSlash = 0xe4dc,
 	X = 0xe4f6,
+}
+
+/// An icon in the style that is easiest to recognise.
+pub fn phosphor_icon(
+	ui: &mut UiContext,
+	key: WidgetKey,
+	icon: PhosphorIcon,
+	font_size: f32,
+	color: Color,
+) -> WidgetBuilder<'_> {
+	match icon {
+		// Filled, these are only a disc with a few lines in it.
+		PhosphorIcon::MagnifyingGlass | PhosphorIcon::Paperclip => phosphor_icon_bold(ui, key, icon, font_size, color),
+		_ => phosphor_icon_fill(ui, key, icon, font_size, color),
+	}
 }
 
 pub fn phosphor_icon_fill(

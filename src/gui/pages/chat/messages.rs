@@ -43,13 +43,13 @@ use crate::{
 	gui::{
 		components::{
 			button::{ButtonBuilder, ButtonSize, ButtonStyle},
-			icon::{PhosphorIcon, phosphor_icon_fill},
+			icon::{PhosphorIcon, phosphor_icon},
 		},
 		images::{fit, thumbnail_url},
 		text::{self, Block},
 		theme::*,
 	},
-	net::types::{Attachment, Channel, Embed, Emoji, Id, Message, message_type},
+	net::types::{Attachment, Channel, Embed, Emoji, Id, Message, channel_type, message_type},
 	store::{Log, Pending},
 };
 
@@ -87,6 +87,20 @@ impl ListState {
 		self.heights.retain(|shape, _| shape.id != id);
 		self.drawn.retain(|shape| shape.id != id);
 	}
+
+	/// Show some of the newer messages that wait, but not so many that the place gets lost. Returns whether
+	/// there are no more after that.
+	pub fn show_newer(&mut self, log: &Log) -> bool {
+		const STEP: usize = 8;
+
+		let shown = match self.frozen_at {
+			Some(id) => log.messages.partition_point(|m| m.id <= id),
+			None => log.messages.len(),
+		};
+		let shown = (shown + STEP).min(log.messages.len());
+		self.frozen_at = shown.checked_sub(1).map(|last| log.messages[last].id);
+		shown == log.messages.len()
+	}
 }
 
 fn solved_rect(ui: &UiContext, key: WidgetKey) -> Option<WidgetRect> {
@@ -113,8 +127,12 @@ pub fn header(view: &View, ui: &mut UiContext, channel: &Channel) -> WidgetReact
 			.flex_row(SPACING_2)
 			.center_left()
 			.build();
-		if has_hash(channel.kind) {
-			let icon = phosphor_icon_fill(ui, wk!(), PhosphorIcon::Hash, 20.0, theme.text_tertiary)
+		if has_hash(channel.kind) || channel.is_voice() {
+			let icon = match channel.is_voice() {
+				true => PhosphorIcon::SpeakerHigh,
+				false => PhosphorIcon::Hash,
+			};
+			let icon = phosphor_icon(ui, wk!(), icon, 20.0, theme.text_tertiary)
 				.center()
 				.build();
 			ui.add_child(row, icon);
@@ -131,6 +149,37 @@ pub fn header(view: &View, ui: &mut UiContext, channel: &Channel) -> WidgetReact
 			ui.add_child(row, topic);
 		}
 		ui.add_child(header, row);
+
+		// Long topics go behind the buttons.
+		let buttons = (ui.build_widget(wk!()))
+			.size_hug_round()
+			.flex_row(SPACING_2)
+			.color(theme.background_secondary_lighter)
+			.center_right()
+			.build();
+		let tool = |ui: &mut UiContext, key: WidgetKey, icon: PhosphorIcon, action: Action| {
+			let button = (ButtonBuilder::new())
+				.style(ButtonStyle::GhostMuted)
+				.size(ButtonSize::Small)
+				.icon_start(Some(icon))
+				.build(ui, theme, key);
+			if button.l_clicked() {
+				view.act(action);
+			}
+			ui.add_child(buttons, button);
+		};
+		let can_be_called = matches!(channel.kind, channel_type::DM | channel_type::GROUP_DM);
+		if can_be_called && !view.chat.calls.is_in(channel.id) {
+			tool(ui, wk!(), PhosphorIcon::Phone, Action::StartCall(channel.id));
+		}
+		if channel.is_text() {
+			let action = match view.chat.search {
+				Some(_) => Action::CloseSearch,
+				None => Action::OpenSearch,
+			};
+			tool(ui, wk!(), PhosphorIcon::MagnifyingGlass, action);
+		}
+		ui.add_child(header, buttons);
 	}
 	header
 }
@@ -138,7 +187,9 @@ pub fn header(view: &View, ui: &mut UiContext, channel: &Channel) -> WidgetReact
 pub fn message_list(view: &View, ui: &mut UiContext, channel: &Channel) -> WidgetReaction {
 	let theme = view.theme;
 	let area = ui.build_widget(wk!()).size_fill().build();
-	let Some(log) = view.store.log(channel.id) else {
+	// Set while looking at a place in the history.
+	let context = (view.store.context.as_ref()).filter(|context| context.channel == channel.id);
+	let Some(log) = view.store.shown_log(channel.id) else {
 		return area;
 	};
 
@@ -192,7 +243,7 @@ pub fn message_list(view: &View, ui: &mut UiContext, channel: &Channel) -> Widge
 		list_state.drawn.clear();
 	}
 
-	list_state.frozen_at = match is_at_bottom {
+	list_state.frozen_at = match is_at_bottom && context.is_none() {
 		true => None,
 		false => list_state.frozen_at.or(log.messages.last().map(|m| m.id)),
 	};
@@ -266,7 +317,28 @@ pub fn message_list(view: &View, ui: &mut UiContext, channel: &Channel) -> Widge
 		}
 		list_state.drawn = drawn;
 
-		if shown == log.messages.len() {
+		let is_target_missing = context.is_some_and(|c| log.messages.iter().all(|m| m.id != c.target));
+		if is_target_missing {
+			note(view, ui, wk!([list_key]), list.id(), &t!("search.message_gone"));
+		}
+		if context.is_some_and(|context| context.has_newer) || (context.is_some() && shown < log.messages.len()) {
+			let holder = (ui.build_widget(wk!([list_key])))
+				.size_hug_round()
+				.pad_trbl(SPACING_3, 0.0, 0.0, TEXT_INDENT)
+				.build();
+			let newer = (ButtonBuilder::new())
+				.style(ButtonStyle::Secondary)
+				.size(ButtonSize::Small)
+				.label(Some(&t!("chat.show_newer")))
+				.build(ui, theme, wk!([list_key]));
+			if newer.l_clicked() {
+				view.act(Action::ShowNewer);
+			}
+			ui.add_child(holder, newer);
+			ui.add_child(list, holder);
+		}
+
+		if shown == log.messages.len() && context.is_none() {
 			for pending in &log.pending {
 				let row = pending_row(view, ui, list_key, pending);
 				ui.add_child(list, row);
@@ -278,12 +350,15 @@ pub fn message_list(view: &View, ui: &mut UiContext, channel: &Channel) -> Widge
 	}
 	ui.add_child(area, list);
 
-	if is_at_bottom {
-		if view.is_window_focused && (view.store.is_unread(channel) || view.store.mentions(channel.id) > 0) {
+	if is_at_bottom && context.is_none() {
+		if view.is_window_focused && view.store.has_unread(channel) {
 			view.act(Action::MarkRead);
 		}
 	} else {
-		let waiting = log.messages.len() - shown + log.pending.len();
+		let waiting = match context {
+			Some(_) => 0,
+			None => log.messages.len() - shown + log.pending.len(),
+		};
 		let label = match waiting {
 			0 => t!("chat.jump_to_latest"),
 			_ => t!("chat.new_messages", count => waiting),
@@ -292,7 +367,11 @@ pub fn message_list(view: &View, ui: &mut UiContext, channel: &Channel) -> Widge
 			.build_widget(wk!())
 			.size_hug_round()
 			.pad_all(SPACING_3)
-			.bottom_center()
+			// The button for newer messages is below the last one, on the left.
+			.anchorigin(match context {
+				Some(_) => uing::Anchor::BOTTOM_RIGHT,
+				None => uing::Anchor::BOTTOM_CENTER,
+			})
 			.build();
 		let jump = ButtonBuilder::new()
 			.style(if waiting > 0 {
@@ -367,7 +446,8 @@ fn message_row(
 	let is_mention = !is_mine
 		&& message.guild_id.or(view.chat.guild).is_some()
 		&& (message.mention_everyone || message.mentions.iter().any(|user| user.id == me));
-	let is_target = view.chat.reply_to == Some(message.id) || view.chat.editing == Some(message.id);
+	let is_target = [view.chat.reply_to, view.chat.editing].contains(&Some(message.id))
+		|| (view.store.context.as_ref()).is_some_and(|context| context.target == message.id);
 	let body_key = wk!([key]);
 	let body = (ui.build_widget(body_key))
 		.size_wh(FILL, HUG_ROUND)
@@ -544,7 +624,7 @@ fn quoted_message(view: &View, ui: &mut UiContext, key: WidgetKey, message: &Mes
 		.flex_row(SPACING_2)
 		.clip_content()
 		.build();
-	let icon = phosphor_icon_fill(ui, wk!([key]), PhosphorIcon::ArrowBendUpLeft, 14.0, theme.text_tertiary)
+	let icon = phosphor_icon(ui, wk!([key]), PhosphorIcon::ArrowBendUpLeft, 14.0, theme.text_tertiary)
 		.center()
 		.build();
 	ui.add_child(quote, icon);
@@ -857,7 +937,7 @@ fn toolbar(view: &View, ui: &mut UiContext, key: WidgetKey, message: &Message, i
 			.border_radius(Vec4::splat(RADIUS_MD))
 			.build();
 		if let Some(icon) = icon {
-			let icon = phosphor_icon_fill(ui, wk!([key]), icon, 14.0, theme.text_secondary)
+			let icon = phosphor_icon(ui, wk!([key]), icon, 14.0, theme.text_secondary)
 				.center()
 				.build();
 			ui.add_child(button, icon);
@@ -920,14 +1000,27 @@ fn pending_row(view: &View, ui: &mut UiContext, list_key: WidgetKey, pending: &P
 		.build();
 
 	let tp = theme.tp_regular(FONT_SIZE_MD).color(theme.text_tertiary).multiline();
-	let text = ui
-		.label(wk!([key]), &pending.content, &tp)
-		.size_wh(FILL, HUG_ROUND)
-		.build();
-	ui.add_child(row, text);
+	if !pending.content.is_empty() {
+		let text = ui
+			.label(wk!([key]), &pending.content, &tp)
+			.size_wh(FILL, HUG_ROUND)
+			.build();
+		ui.add_child(row, text);
+	}
+	for (i, file) in pending.files.iter().enumerate() {
+		let label = format!("{} ({})", file.name, text::file_size(file.size));
+		let label = ui.label(wk!([key], i), &label, &tp).size_wh(FILL, HUG_ROUND).build();
+		ui.add_child(row, label);
+	}
 
 	let Some(error) = &pending.error else {
-		note(view, ui, wk!([key]), row.id(), &t!("chat.sending"));
+		let status = match pending.progress {
+			(sent, total) if total > 0 && sent < total => {
+				t!("chat.uploading", percent => sent * 100 / total, total => text::file_size(total))
+			}
+			_ => t!("chat.sending"),
+		};
+		note(view, ui, wk!([key]), row.id(), &status);
 		return row;
 	};
 	let tp = theme.tp_regular(FONT_SIZE_SM).color(theme.accent_danger).multiline();
@@ -960,7 +1053,8 @@ fn pending_row(view: &View, ui: &mut UiContext, list_key: WidgetKey, pending: &P
 	row
 }
 
-fn system_text(message: &Message, name: &str) -> String {
+/// What happened, for messages that nobody wrote.
+pub fn system_text(message: &Message, name: &str) -> String {
 	let what = match message.kind {
 		1 => t!("chat.system.recipient_add"),
 		2 => t!("chat.system.recipient_remove"),

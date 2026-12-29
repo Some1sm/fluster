@@ -31,7 +31,7 @@ use super::label::Label;
 use crate::gui::{
 	components::{
 		button::{ButtonBuilder, ButtonSize, ButtonStyle},
-		icon::{PhosphorIcon, phosphor_icon_fill},
+		icon::{PhosphorIcon, phosphor_icon},
 	},
 	theme::{FONT_SIZE_SM, RADIUS_LG, SPACING_1, SPACING_2_5, SPACING_3, SPACING_4, Theme},
 };
@@ -161,14 +161,14 @@ impl<'a> InputFieldBuilder<'a> {
 			);
 			{
 				if let Some(icon_start) = self.icon_start {
-					let icon = phosphor_icon_fill(ui, wk!([key]), icon_start, FONT_SIZE_SM, accent_color)
+					let icon = phosphor_icon(ui, wk!([key]), icon_start, FONT_SIZE_SM, accent_color)
 						.center()
 						.build();
 					ui.add_child_to_start(input, icon);
 				}
 
 				if let Some(icon_end) = self.icon_end {
-					let icon = phosphor_icon_fill(ui, wk!([key]), icon_end, FONT_SIZE_SM, accent_color)
+					let icon = phosphor_icon(ui, wk!([key]), icon_end, FONT_SIZE_SM, accent_color)
 						.center()
 						.build();
 					ui.add_child(input, icon);

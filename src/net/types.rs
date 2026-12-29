@@ -22,7 +22,7 @@
 //! Everything here is lenient on purpose: servers of different versions add and
 //! drop fields all the time, and one odd field must not make a channel unreadable.
 
-use std::fmt;
+use std::{collections::HashMap, fmt};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::DeserializeOwned};
 use serde_json::Value;
@@ -91,6 +91,27 @@ pub fn parse_list<T: DeserializeOwned>(items: Vec<Value>) -> Vec<T> {
 #[derive(Debug, Clone, Deserialize)]
 pub struct Discovery {
 	pub endpoints: Endpoints,
+	#[serde(default, deserialize_with = "nullable")]
+	pub features: Features,
+	#[serde(default)]
+	pub limits: Value,
+}
+
+impl Discovery {
+	/// How big a file can be, if the server says so. Communities can have higher limits than this one.
+	pub fn max_file_size(&self) -> Option<u64> {
+		let rules = self.limits["rules"].as_array()?;
+		(rules.iter())
+			.find(|rule| rule["id"] == "default")
+			.and_then(|rule| rule["overrides"]["max_attachment_file_size"].as_u64())
+	}
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Features {
+	/// Files go to the storage directly, instead of through the API.
+	#[serde(default, deserialize_with = "nullable")]
+	pub presigned_attachment_uploads: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -202,6 +223,9 @@ pub struct GuildProperties {
 	pub name: String,
 	#[serde(default)]
 	pub icon: Option<String>,
+	/// What members are notified about if they didn't choose anything. One of [`notify_about`].
+	#[serde(default, deserialize_with = "nullable")]
+	pub default_message_notifications: u32,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -217,6 +241,8 @@ pub struct GuildReady {
 	pub channels: Vec<Channel>,
 	#[serde(default, deserialize_with = "lenient")]
 	pub members: Vec<Member>,
+	#[serde(default, deserialize_with = "lenient")]
+	pub voice_states: Vec<VoiceState>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -265,6 +291,8 @@ pub struct Ready {
 	pub read_states: Vec<ReadState>,
 	#[serde(default)]
 	pub user_settings: Option<UserSettings>,
+	#[serde(default, deserialize_with = "lenient")]
+	pub user_guild_settings: Vec<GuildSettings>,
 }
 
 /// The settings of the account that are used here.
@@ -273,6 +301,8 @@ pub struct UserSettings {
 	/// These also hold the communities that aren't in any folder, all in the order that the person wants.
 	#[serde(default, deserialize_with = "lenient")]
 	pub guild_folders: Vec<GuildFolder>,
+	#[serde(default)]
+	pub status: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -281,8 +311,124 @@ pub struct GuildFolder {
 	pub guild_ids: Vec<Id>,
 }
 
+pub mod notify_about {
+	pub const EVERYTHING: u32 = 0;
+	pub const NOTHING: u32 = 2;
+	/// Whatever applies to what this is a part of.
+	pub const INHERIT: u32 = 3;
+}
+
+fn inherit() -> u32 {
+	notify_about::INHERIT
+}
+
+/// What the person wants to be told about, in one community or in all direct messages.
+#[derive(Debug, Clone, Deserialize)]
+pub struct GuildSettings {
+	/// `None` for the direct messages.
+	#[serde(default)]
+	pub guild_id: Option<Id>,
+	#[serde(default, deserialize_with = "nullable")]
+	pub suppress_everyone: bool,
+	#[serde(default, deserialize_with = "nullable")]
+	pub suppress_roles: bool,
+	#[serde(flatten)]
+	pub level: NotificationLevel,
+	#[serde(default, deserialize_with = "nullable")]
+	pub channel_overrides: HashMap<Id, NotificationLevel>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct NotificationLevel {
+	#[serde(default = "inherit")]
+	pub message_notifications: u32,
+	#[serde(default, deserialize_with = "nullable")]
+	muted: bool,
+	#[serde(default)]
+	mute_config: Option<MuteConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct MuteConfig {
+	#[serde(default)]
+	end_time: Option<jiff::Timestamp>,
+}
+
+impl NotificationLevel {
+	pub fn is_muted(&self) -> bool {
+		let end = self.mute_config.as_ref().and_then(|config| config.end_time);
+		self.muted && end.is_none_or(|end| end > jiff::Timestamp::now())
+	}
+}
+
+/// Someone in a voice channel or a call.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct VoiceState {
+	#[serde(default)]
+	pub guild_id: Option<Id>,
+	/// `None` when they left.
+	#[serde(default)]
+	pub channel_id: Option<Id>,
+	pub user_id: Id,
+	/// The same person can be in a call with two devices.
+	#[serde(default, deserialize_with = "nullable")]
+	pub connection_id: String,
+	#[serde(default)]
+	pub member: Option<Member>,
+	/// Silenced by a moderator.
+	#[serde(default, deserialize_with = "nullable")]
+	pub mute: bool,
+	#[serde(default, deserialize_with = "nullable")]
+	pub deaf: bool,
+	#[serde(default, deserialize_with = "nullable")]
+	pub self_mute: bool,
+	#[serde(default, deserialize_with = "nullable")]
+	pub self_deaf: bool,
+	#[serde(default, deserialize_with = "nullable")]
+	pub self_video: bool,
+	#[serde(default, deserialize_with = "nullable")]
+	pub self_stream: bool,
+}
+
+/// Where to connect to for the voice channel that we asked for.
+#[derive(Clone, Deserialize)]
+pub struct VoiceServer {
+	#[serde(default, deserialize_with = "nullable")]
+	pub token: String,
+	#[serde(default, deserialize_with = "nullable")]
+	pub endpoint: String,
+	pub connection_id: String,
+	pub channel_id: Id,
+	#[serde(default)]
+	pub e2ee_key: Option<String>,
+	/// The two other kinds of voice that Fluxer has. We never ask for them.
+	#[serde(default, deserialize_with = "nullable")]
+	pub p2p: bool,
+	#[serde(default, deserialize_with = "nullable")]
+	pub fluxer_voice: bool,
+}
+
+/// The token and the key stay out of the logs.
+impl fmt::Debug for VoiceServer {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		write!(f, "VoiceServer({}, {})", self.channel_id, self.endpoint)
+	}
+}
+
+/// A call in a private conversation.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Call {
+	pub channel_id: Id,
+	/// The people whose devices are ringing.
+	#[serde(default, deserialize_with = "nullable")]
+	pub ringing: Vec<Id>,
+	#[serde(default, deserialize_with = "lenient")]
+	pub voice_states: Vec<VoiceState>,
+}
+
 pub mod message_type {
 	pub const DEFAULT: u32 = 0;
+	pub const CALL: u32 = 3;
 	pub const REPLY: u32 = 19;
 }
 
@@ -504,6 +650,15 @@ pub enum Update {
 		channel_id: Id,
 		user_id: Id,
 	},
+	GuildSettingsSet(GuildSettings),
+	VoiceStatesSet(Vec<VoiceState>),
+	VoiceServer(VoiceServer),
+	/// The gateway didn't let us into a voice channel.
+	VoiceRefused {
+		code: String,
+	},
+	CallSet(Call),
+	CallEnd(Id),
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -518,9 +673,7 @@ pub struct MessageAck {
 pub const IGNORED_EVENTS: &[&str] = &[
 	"PRESENCE_UPDATE",
 	"SESSIONS_REPLACE",
-	"USER_GUILD_SETTINGS_UPDATE",
 	"USER_NOTE_UPDATE",
-	"VOICE_STATE_UPDATE",
 	"GUILD_MEMBER_LIST_UPDATE",
 	"GUILD_EMOJIS_UPDATE",
 	"GUILD_STICKERS_UPDATE",
@@ -602,6 +755,15 @@ pub fn parse_dispatch(event: &str, d: Value) -> serde_json::Result<Option<Update
 	struct Typing {
 		channel_id: Id,
 		user_id: Id,
+	}
+	#[derive(Deserialize)]
+	struct PassiveUpdates {
+		#[serde(default, deserialize_with = "lenient")]
+		voice_states: Vec<VoiceState>,
+	}
+	#[derive(Deserialize)]
+	struct OnlyChannelId {
+		channel_id: Id,
 	}
 
 	Ok(Some(match event {
@@ -707,6 +869,12 @@ pub fn parse_dispatch(event: &str, d: Value) -> serde_json::Result<Option<Update
 			let Typing { channel_id, user_id } = from_value(d)?;
 			Update::Typing { channel_id, user_id }
 		}
+		"USER_GUILD_SETTINGS_UPDATE" => Update::GuildSettingsSet(from_value(d)?),
+		"VOICE_STATE_UPDATE" => Update::VoiceStatesSet(vec![from_value(d)?]),
+		"PASSIVE_UPDATES" => Update::VoiceStatesSet(from_value::<PassiveUpdates>(d)?.voice_states),
+		"VOICE_SERVER_UPDATE" => Update::VoiceServer(from_value(d)?),
+		"CALL_CREATE" | "CALL_UPDATE" => Update::CallSet(from_value(d)?),
+		"CALL_DELETE" => Update::CallEnd(from_value::<OnlyChannelId>(d)?.channel_id),
 		_ => return Ok(None),
 	}))
 }

@@ -1,0 +1,734 @@
+/*
+ * Copyright (C) 2026 Some1sm
+ *
+ * This file is part of Fluster.
+ *
+ * Fluster is free software: you can redistribute it and/or modify it under the
+ * terms of the GNU Affero General Public License as published by the Free
+ * Software Foundation, either version 3 of the License, or (at your option) any
+ * later version.
+ *
+ * Fluster is distributed in the hope that it will be useful, but WITHOUT ANY
+ * WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR
+ * A PARTICULAR PURPOSE. See the GNU Affero General Public License for more
+ * details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with Fluster. If not, see <https://www.gnu.org/licenses/>.
+ */
+//! The media side of a call: connects to the voice server, and moves sound and pictures.
+//!
+//! Each connection has a thread of its own, which is gone when its [`Engine`] is dropped. Who is in a call, and
+//! whether they are muted, comes from the gateway and isn't known here.
+
+use std::{
+	collections::{HashMap, HashSet},
+	sync::{Arc, Mutex},
+	time::Duration,
+};
+
+use futures_util::StreamExt;
+use livekit::{
+	ConnectionState, DisconnectReason, Room, RoomEvent, RoomOptions,
+	e2ee::{
+		E2eeOptions, EncryptionType,
+		key_provider::{KeyProvider, KeyProviderOptions},
+	},
+	options::{TrackPublishOptions, VideoCodec, VideoEncoding},
+	participant::RemoteParticipant,
+	prelude::{ParticipantIdentity, TrackSid},
+	publication::RemoteTrackPublication,
+	track::{LocalAudioTrack, LocalTrack, LocalVideoTrack, RemoteTrack, TrackSource},
+	webrtc::{
+		audio_source::RtcAudioSource,
+		audio_stream::native::NativeAudioStream,
+		video_frame::{BoxVideoFrame, VideoBuffer, VideoFormatType, VideoRotation, native::VideoFrameBufferExt},
+		video_source::RtcVideoSource,
+		video_stream::native::NativeVideoStream,
+	},
+};
+use tokio::{
+	sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+	task::JoinHandle,
+	time::timeout,
+};
+
+use crate::net::{Event, Events, Image};
+use audio::Audio;
+pub use audio::Ringtone;
+use capture::{Capture, CaptureEvent};
+
+mod audio;
+mod camera;
+mod capture;
+mod screen;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+/// Screens are mostly text, which needs more than faces do.
+const SCREEN_ENCODING: VideoEncoding = VideoEncoding {
+	max_bitrate: 5_000_000,
+	max_framerate: 30.0,
+};
+
+/// A picture that someone sends.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct StreamId {
+	/// The voice connection of the person.
+	pub connection: String,
+	pub is_screen: bool,
+}
+
+/// The permission to join, from the gateway.
+pub struct Grant {
+	pub url: String,
+	pub token: String,
+	pub key: Option<String>,
+	/// Our own connection.
+	pub connection: String,
+}
+
+#[derive(Debug)]
+pub enum VoiceCommand {
+	Mute(bool),
+	Deafen(bool),
+	Camera(bool),
+	Screen(bool),
+	/// Screens are only received while someone looks at them.
+	Watch(StreamId, bool),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum VoiceEvent {
+	Connected,
+	Reconnecting,
+	/// It's over, and this is why.
+	Ended(String),
+	/// Everyone who is talking right now, by connection.
+	Speaking(Vec<String>),
+	/// Everything that has a picture to show.
+	Streams(Vec<StreamId>),
+	/// The camera or the screen isn't sent anymore, for example because the person closed the dialog.
+	CaptureStopped {
+		is_screen: bool,
+		error: Option<String>,
+	},
+	/// The call goes on, but something is missing.
+	Problem(String),
+}
+
+/// The newest picture of each stream.
+#[derive(Clone, Default)]
+pub struct Frames(Arc<Mutex<FramesInner>>);
+
+#[derive(Default)]
+struct FramesInner {
+	newest: HashMap<StreamId, Option<BoxVideoFrame>>,
+	/// The ones that are on the screen.
+	shown: HashSet<StreamId>,
+}
+
+impl Frames {
+	/// Returns whether it has to be drawn.
+	fn put(&self, id: &StreamId, frame: BoxVideoFrame) -> bool {
+		let mut inner = self.0.lock().unwrap();
+		inner.newest.insert(id.clone(), Some(frame));
+		inner.shown.contains(id)
+	}
+
+	fn remove(&self, id: &StreamId) {
+		self.0.lock().unwrap().newest.remove(id);
+	}
+
+	fn ids(&self) -> Vec<StreamId> {
+		self.0.lock().unwrap().newest.keys().cloned().collect()
+	}
+
+	/// Say which ones are on the screen. Nobody is told about new pictures of the others.
+	pub fn set_shown(&self, ids: impl Iterator<Item = StreamId>) {
+		let mut inner = self.0.lock().unwrap();
+		inner.shown.clear();
+		inner.shown.extend(ids);
+	}
+
+	/// The newest picture, if there is one that wasn't taken yet. It's never bigger than it has to be.
+	pub fn take(&self, id: &StreamId, max_width: u32, max_height: u32) -> Option<Image> {
+		let frame = self.0.lock().unwrap().newest.get_mut(id)?.take()?;
+		Some(to_image(&frame, max_width, max_height))
+	}
+}
+
+fn to_image(frame: &BoxVideoFrame, max_width: u32, max_height: u32) -> Image {
+	let is_sideways = matches!(
+		frame.rotation,
+		VideoRotation::VideoRotation90 | VideoRotation::VideoRotation270
+	);
+	let (max_width, max_height) = match is_sideways {
+		true => (max_height, max_width),
+		false => (max_width, max_height),
+	};
+
+	let mut buffer = frame.buffer.to_i420();
+	let (width, height) = fit(buffer.width(), buffer.height(), max_width, max_height);
+	if (width, height) != (buffer.width(), buffer.height()) {
+		buffer = buffer.scale(width as i32, height as i32);
+	}
+
+	let mut rgba = vec![0; (width * height * 4) as usize];
+	// The order of the letters is for the number that a pixel makes, so in memory this is RGBA.
+	let format = VideoFormatType::ABGR;
+	buffer.to_argb(format, &mut rgba, width * 4, width as i32, height as i32);
+	rotate(Image { width, height, rgba }, frame.rotation)
+}
+
+/// The biggest size with the same shape that fits, without making it bigger. The sides are even numbers, because
+/// the colors in a video only have half of its resolution.
+fn fit(width: u32, height: u32, max_width: u32, max_height: u32) -> (u32, u32) {
+	let scale = (f64::from(max_width) / f64::from(width)).min(f64::from(max_height) / f64::from(height));
+	if scale >= 1.0 {
+		return (width, height);
+	}
+	let side = |length: u32| ((f64::from(length) * scale / 2.0).round() as u32 * 2).max(2);
+	(side(width), side(height))
+}
+
+/// Phones send pictures the way their sensor sees them, and say how to turn them.
+fn rotate(image: Image, rotation: VideoRotation) -> Image {
+	let Image { width, height, rgba } = image;
+	let (new_width, new_height) = match rotation {
+		VideoRotation::VideoRotation0 => return Image { width, height, rgba },
+		VideoRotation::VideoRotation180 => (width, height),
+		VideoRotation::VideoRotation90 | VideoRotation::VideoRotation270 => (height, width),
+	};
+
+	let mut rotated = Vec::with_capacity(rgba.len());
+	for y in 0..new_height {
+		for x in 0..new_width {
+			let (from_x, from_y) = match rotation {
+				VideoRotation::VideoRotation90 => (y, height - 1 - x),
+				VideoRotation::VideoRotation180 => (width - 1 - x, height - 1 - y),
+				_ => (width - 1 - y, x),
+			};
+			let index = ((from_y * width + from_x) * 4) as usize;
+			rotated.extend_from_slice(&rgba[index..index + 4]);
+		}
+	}
+	Image {
+		width: new_width,
+		height: new_height,
+		rgba: rotated,
+	}
+}
+
+/// A connection to a voice server. Dropping it hangs up.
+pub struct Engine {
+	commands: UnboundedSender<VoiceCommand>,
+	pub frames: Frames,
+}
+
+/// Where the thread of an [`Engine`] sends what it has to say.
+#[derive(Clone)]
+struct Output {
+	session: u64,
+	events: Events,
+	frames: Frames,
+}
+
+impl Output {
+	fn send(&self, event: VoiceEvent) {
+		self.events.send(Event::Voice(self.session, event));
+	}
+
+	fn problem(&self, what: &str, error: impl std::fmt::Display) {
+		tracing::warn!("Voice: {what}: {error}");
+		self.send(VoiceEvent::Problem(format!("{what} ({error})")));
+	}
+
+	fn show(&self, id: &StreamId, frame: BoxVideoFrame) {
+		if self.frames.put(id, frame) {
+			self.events.wake();
+		}
+	}
+
+	fn announce_streams(&self) {
+		self.send(VoiceEvent::Streams(self.frames.ids()));
+	}
+}
+
+impl Engine {
+	/// The events come with the number of the session, because an old one can still say something after the next
+	/// one was started.
+	pub fn start(session: u64, grant: Grant, is_muted: bool, is_deaf: bool, events: Events) -> Self {
+		let (commands, receiver) = unbounded_channel();
+		let frames = Frames::default();
+		let output = Output {
+			session,
+			events,
+			frames: frames.clone(),
+		};
+
+		let run = move || {
+			let runtime = tokio::runtime::Builder::new_multi_thread()
+				.worker_threads(2)
+				.max_blocking_threads(2)
+				.thread_name("voice-worker")
+				.enable_all()
+				.build();
+			match runtime {
+				Ok(runtime) => runtime.block_on(run(grant, is_muted, is_deaf, receiver, output)),
+				Err(e) => output.send(VoiceEvent::Ended(e.to_string())),
+			}
+		};
+		(std::thread::Builder::new().name("voice".into()).spawn(run)).expect("cannot start the voice thread");
+
+		Self { commands, frames }
+	}
+
+	pub fn send(&self, command: VoiceCommand) {
+		let _ = self.commands.send(command);
+	}
+}
+
+async fn run(
+	grant: Grant,
+	is_muted: bool,
+	is_deaf: bool,
+	mut commands: UnboundedReceiver<VoiceCommand>,
+	output: Output,
+) {
+	let mut options = RoomOptions::default();
+	options.auto_subscribe = false;
+	options.dynacast = true;
+	options.encryption = grant.key.map(|key| E2eeOptions {
+		encryption_type: EncryptionType::Gcm,
+		key_provider: KeyProvider::with_shared_key(KeyProviderOptions::default(), key.into_bytes()),
+	});
+	let is_encrypted = options.encryption.is_some();
+
+	let connect = timeout(CONNECT_TIMEOUT, Room::connect(&grant.url, &grant.token, options));
+	tokio::pin!(connect);
+	let mut early_commands = Vec::new();
+	let connected = loop {
+		tokio::select! {
+			result = &mut connect => break result,
+			command = commands.recv() => match command {
+				Some(command) => early_commands.push(command),
+				None => return, // hung up already
+			},
+		}
+	};
+	let (room, mut events) = match connected {
+		Ok(Ok(connected)) => connected,
+		Ok(Err(e)) => return output.send(VoiceEvent::Ended(e.to_string())),
+		Err(_) => return output.send(VoiceEvent::Ended("the voice server took too long to answer".into())),
+	};
+	if is_encrypted {
+		room.e2ee_manager().set_enabled(true);
+	}
+
+	let (captured, mut capture_events) = unbounded_channel();
+	let mut call = Call {
+		room,
+		output,
+		connection: grant.connection,
+		audio: None,
+		microphone: None,
+		is_muted,
+		captures: [None, None],
+		captured,
+		watching: HashSet::new(),
+		receiving: HashMap::new(),
+	};
+	call.start_audio(is_deaf).await;
+	call.subscribe();
+	call.output.send(VoiceEvent::Connected);
+	for command in early_commands {
+		call.on_command(command).await;
+	}
+
+	loop {
+		tokio::select! {
+			command = commands.recv() => match command {
+				Some(command) => call.on_command(command).await,
+				None => break,
+			},
+			event = events.recv() => match event {
+				Some(event) => {
+					if let Some(reason) = call.on_event(event) {
+						call.output.send(VoiceEvent::Ended(reason));
+						break;
+					}
+				}
+				None => break,
+			},
+			Some(event) = capture_events.recv() => call.on_capture(event).await,
+		}
+	}
+
+	let _ = timeout(Duration::from_secs(3), call.room.close()).await;
+}
+
+struct Call {
+	room: Room,
+	output: Output,
+	connection: String,
+
+	audio: Option<Audio>,
+	microphone: Option<LocalAudioTrack>,
+	is_muted: bool,
+
+	/// The camera and the screen.
+	captures: [Option<Sending>; 2],
+	captured: UnboundedSender<CaptureEvent>,
+
+	watching: HashSet<StreamId>,
+	/// The tasks that read what comes in. Pictures also have a stream that they belong to.
+	receiving: HashMap<TrackSid, (JoinHandle<()>, Option<StreamId>)>,
+}
+
+/// A camera or a screen that is being sent.
+struct Sending {
+	capture: Capture,
+	/// Known once the first picture is there.
+	track: Option<TrackSid>,
+}
+
+impl Call {
+	async fn start_audio(&mut self, is_deaf: bool) {
+		let audio = Audio::start(self.is_muted, is_deaf);
+		for problem in &audio.problems {
+			self.output
+				.problem("Something is wrong with your sound devices", problem);
+		}
+
+		let track = LocalAudioTrack::create_audio_track("microphone", RtcAudioSource::Native(audio.microphone.clone()));
+		self.audio = Some(audio);
+		if self.is_muted {
+			track.mute();
+		}
+		let options = TrackPublishOptions {
+			source: TrackSource::Microphone,
+			..Default::default()
+		};
+		let us = self.room.local_participant();
+		match us.publish_track(LocalTrack::Audio(track.clone()), options).await {
+			Ok(_) => self.microphone = Some(track),
+			Err(e) => self.output.problem("The others can't hear you", e),
+		}
+	}
+
+	async fn on_command(&mut self, command: VoiceCommand) {
+		match command {
+			VoiceCommand::Mute(is_muted) => {
+				self.is_muted = is_muted;
+				if let Some(audio) = &self.audio {
+					audio.mute(is_muted);
+				}
+				if let Some(track) = &self.microphone {
+					match is_muted {
+						true => track.mute(),
+						false => track.unmute(),
+					}
+				}
+			}
+			VoiceCommand::Deafen(is_deaf) => {
+				if let Some(audio) = &self.audio {
+					audio.deafen(is_deaf);
+				}
+			}
+			VoiceCommand::Camera(is_on) => self.set_capture(false, is_on).await,
+			VoiceCommand::Screen(is_on) => self.set_capture(true, is_on).await,
+			VoiceCommand::Watch(stream, is_on) => {
+				match is_on {
+					true => self.watching.insert(stream),
+					false => self.watching.remove(&stream),
+				};
+				self.subscribe();
+			}
+		}
+	}
+
+	async fn set_capture(&mut self, is_screen: bool, is_on: bool) {
+		let slot = usize::from(is_screen);
+		if let Some(Sending { capture, track }) = self.captures[slot].take() {
+			drop(capture);
+			if let Some(track) = track {
+				if let Err(e) = self.room.local_participant().unpublish_track(&track).await {
+					tracing::warn!("Voice: could not take back a video: {e}");
+				}
+			}
+			self.output.frames.remove(&self.own_stream(is_screen));
+			self.output.announce_streams();
+		}
+		if !is_on {
+			return;
+		}
+
+		let preview = {
+			let (output, stream) = (self.output.clone(), self.own_stream(is_screen));
+			move |frame| output.show(&stream, frame)
+		};
+		let capture = Capture::start(is_screen, self.captured.clone(), preview);
+		self.captures[slot] = Some(Sending { capture, track: None });
+	}
+
+	fn own_stream(&self, is_screen: bool) -> StreamId {
+		StreamId {
+			connection: self.connection.clone(),
+			is_screen,
+		}
+	}
+
+	async fn on_capture(&mut self, event: CaptureEvent) {
+		// Ones that were stopped in the meantime don't matter.
+		let is_current = |sending: &Option<Sending>, id: u64| sending.as_ref().is_some_and(|s| s.capture.id == id);
+
+		match event {
+			CaptureEvent::Started { id, is_screen, source } => {
+				let slot = usize::from(is_screen);
+				if !is_current(&self.captures[slot], id) {
+					return;
+				}
+				let name = if is_screen { "screen" } else { "camera" };
+				let track = LocalVideoTrack::create_video_track(name, RtcVideoSource::Native(source));
+				let options = TrackPublishOptions {
+					source: match is_screen {
+						true => TrackSource::Screenshare,
+						false => TrackSource::Camera,
+					},
+					video_codec: VideoCodec::VP8,
+					video_encoding: is_screen.then_some(SCREEN_ENCODING),
+					simulcast: !is_screen,
+					..Default::default()
+				};
+				match (self
+					.room
+					.local_participant()
+					.publish_track(LocalTrack::Video(track), options))
+				.await
+				{
+					Ok(publication) => {
+						if let Some(sending) = &mut self.captures[slot] {
+							sending.track = Some(publication.sid());
+						}
+						self.output.announce_streams();
+					}
+					Err(e) => {
+						self.set_capture(is_screen, false).await;
+						let error = Some(e.to_string());
+						self.output.send(VoiceEvent::CaptureStopped { is_screen, error });
+					}
+				}
+			}
+			CaptureEvent::Stopped { id, is_screen, error } => {
+				if is_current(&self.captures[usize::from(is_screen)], id) {
+					self.set_capture(is_screen, false).await;
+					self.output.send(VoiceEvent::CaptureStopped { is_screen, error });
+				}
+			}
+		}
+	}
+
+	/// Whether we want to receive something.
+	fn wants(&self, participant: &RemoteParticipant, publication: &RemoteTrackPublication) -> bool {
+		match publication.source() {
+			TrackSource::Screenshare | TrackSource::ScreenshareAudio => self.watching.contains(&StreamId {
+				connection: connection_of(&participant.identity()),
+				is_screen: true,
+			}),
+			_ => true,
+		}
+	}
+
+	fn subscribe(&self) {
+		for participant in self.room.remote_participants().values() {
+			for publication in participant.track_publications().values() {
+				let is_wanted = self.wants(participant, publication);
+				if publication.is_desired() != is_wanted {
+					publication.set_subscribed(is_wanted);
+				}
+			}
+		}
+	}
+
+	/// Returns why the call is over, if it is.
+	fn on_event(&mut self, event: RoomEvent) -> Option<String> {
+		match event {
+			RoomEvent::Connected { .. } | RoomEvent::ParticipantConnected(_) => self.subscribe(),
+			RoomEvent::TrackPublished {
+				publication,
+				participant,
+			} => {
+				if self.wants(&participant, &publication) {
+					publication.set_subscribed(true);
+				}
+			}
+			RoomEvent::TrackSubscribed {
+				track,
+				publication,
+				participant,
+			} => self.receive(track, &publication, &participant),
+			RoomEvent::TrackUnsubscribed { publication, .. } => self.stop_receiving(&publication.sid()),
+			RoomEvent::TrackSubscriptionFailed { error, .. } => {
+				tracing::warn!("Voice: could not receive something: {error}");
+			}
+			RoomEvent::ActiveSpeakersChanged { speakers } => {
+				let speakers = speakers.iter().map(|p| connection_of(&p.identity())).collect();
+				self.output.send(VoiceEvent::Speaking(speakers));
+			}
+			RoomEvent::ConnectionStateChanged(ConnectionState::Reconnecting) => {
+				self.output.send(VoiceEvent::Reconnecting);
+			}
+			RoomEvent::Reconnected => {
+				self.subscribe();
+				self.output.send(VoiceEvent::Connected);
+			}
+			RoomEvent::Disconnected { reason } => return Some(explain(reason).into()),
+			_ => {}
+		}
+		None
+	}
+
+	fn receive(&mut self, track: RemoteTrack, publication: &RemoteTrackPublication, participant: &RemoteParticipant) {
+		let sid = publication.sid();
+		self.stop_receiving(&sid);
+
+		let received = match track {
+			RemoteTrack::Audio(track) => {
+				let Some(speaker) = self.audio.as_ref().map(|audio| audio.add_voice()) else {
+					return;
+				};
+				let mut frames =
+					NativeAudioStream::new(track.rtc_track(), audio::RATE as i32, i32::from(audio::VOICE_CHANNELS));
+				let task = async move {
+					while let Some(frame) = frames.next().await {
+						speaker.play(&frame.data);
+					}
+				};
+				(tokio::spawn(task), None)
+			}
+			RemoteTrack::Video(track) => {
+				let stream = StreamId {
+					connection: connection_of(&participant.identity()),
+					is_screen: publication.source() == TrackSource::Screenshare,
+				};
+				let mut frames = NativeVideoStream::new(track.rtc_track());
+				let (output, id) = (self.output.clone(), stream.clone());
+				let task = async move {
+					let mut is_first = true;
+					while let Some(frame) = frames.next().await {
+						output.show(&id, frame);
+						if is_first {
+							is_first = false;
+							output.announce_streams();
+						}
+					}
+				};
+				(tokio::spawn(task), Some(stream))
+			}
+		};
+		self.receiving.insert(sid, received);
+	}
+
+	fn stop_receiving(&mut self, sid: &TrackSid) {
+		if let Some((task, stream)) = self.receiving.remove(sid) {
+			task.abort();
+			if let Some(stream) = stream {
+				self.output.frames.remove(&stream);
+				self.output.announce_streams();
+			}
+		}
+	}
+}
+
+/// Participants are called `user_{user}_{connection}`.
+fn connection_of(identity: &ParticipantIdentity) -> String {
+	let identity = identity.as_str();
+	identity.splitn(3, '_').nth(2).unwrap_or(identity).to_owned()
+}
+
+fn explain(reason: DisconnectReason) -> &'static str {
+	match reason {
+		DisconnectReason::DuplicateIdentity => "you joined from somewhere else",
+		DisconnectReason::ParticipantRemoved => "you were disconnected",
+		DisconnectReason::ServerShutdown => "the voice server is shutting down",
+		DisconnectReason::RoomDeleted | DisconnectReason::RoomClosed => "the call has ended",
+		_ => "the connection to the voice server was lost",
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use livekit::webrtc::video_frame::I420Buffer;
+
+	use super::*;
+
+	#[test]
+	fn connections() {
+		let connection = |identity: &str| connection_of(&identity.to_owned().into());
+		assert_eq!(connection("user_123_ab_c-d"), "ab_c-d");
+		assert_eq!(connection("someone"), "someone");
+	}
+
+	#[test]
+	fn sizes() {
+		assert_eq!(fit(1280, 720, 1920, 1080), (1280, 720));
+		assert_eq!(fit(1920, 1080, 960, 1000), (960, 540));
+		assert_eq!(fit(1000, 1, 100, 100), (100, 2));
+	}
+
+	#[test]
+	fn turned_pictures() {
+		// 1 2 3
+		// 4 5 6
+		let picture = || Image {
+			width: 3,
+			height: 2,
+			rgba: (1..=6).flat_map(|i| [i; 4]).collect(),
+		};
+		let turned = |rotation| {
+			let image = rotate(picture(), rotation);
+			let pixels: Vec<u8> = image.rgba.iter().copied().step_by(4).collect();
+			(image.width, image.height, pixels)
+		};
+		assert_eq!(turned(VideoRotation::VideoRotation0), (3, 2, vec![1, 2, 3, 4, 5, 6]));
+		assert_eq!(turned(VideoRotation::VideoRotation90), (2, 3, vec![4, 1, 5, 2, 6, 3]));
+		assert_eq!(turned(VideoRotation::VideoRotation180), (3, 2, vec![6, 5, 4, 3, 2, 1]));
+		assert_eq!(turned(VideoRotation::VideoRotation270), (2, 3, vec![3, 6, 2, 5, 1, 4]));
+	}
+
+	#[test]
+	fn colors() {
+		let mut buffer = I420Buffer::new(64, 32);
+		let (y, u, v) = buffer.data_mut();
+		// Red.
+		y.fill(81);
+		u.fill(90);
+		v.fill(240);
+		let frame = BoxVideoFrame {
+			rotation: VideoRotation::VideoRotation0,
+			timestamp_us: 0,
+			buffer: Box::new(buffer),
+		};
+
+		let frames = Frames::default();
+		let id = StreamId {
+			connection: "a".into(),
+			is_screen: false,
+		};
+		assert!(frames.take(&id, 32, 32).is_none());
+		assert!(!frames.put(&id, frame), "nobody looks at it");
+		frames.set_shown([id.clone()].into_iter());
+		let image = frames.take(&id, 32, 32).unwrap();
+		assert_eq!((image.width, image.height, image.rgba.len()), (32, 16, 32 * 16 * 4));
+		let [red, green, blue, alpha] = image.rgba[..4] else {
+			unreachable!()
+		};
+		assert!(
+			red > 230 && green < 25 && blue < 25 && alpha == 255,
+			"{:?}",
+			&image.rgba[..4]
+		);
+		// It's only new once.
+		assert!(frames.take(&id, 32, 32).is_none());
+	}
+}

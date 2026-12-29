@@ -17,7 +17,7 @@
  * along with Fluster. If not, see <https://www.gnu.org/licenses/>.
  */
 
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 use dioxus_devtools::subsecond;
 use uing::{
@@ -29,7 +29,7 @@ use uing::{
 use winit::{
 	event::{ElementState, KeyEvent},
 	keyboard::{Key, NamedKey},
-	window::Window,
+	window::{UserAttentionType, Window},
 };
 
 use crate::{
@@ -40,10 +40,11 @@ use crate::{
 			login::{LoginPhase, LoginState},
 		},
 		theme::{Theme, theme_dark},
+		videos::Videos,
 	},
 	net::{self, Event, NetHandle},
 	session,
-	store::Store,
+	store::{Page, Store},
 };
 pub use context::*;
 
@@ -51,6 +52,7 @@ mod context;
 mod images;
 mod text;
 mod theme;
+mod videos;
 
 #[allow(unused)]
 #[warn(unused_imports)]
@@ -94,6 +96,7 @@ struct SceneState {
 	net: NetHandle,
 	store: Store,
 	images: Images,
+	videos: Videos,
 	login: LoginState,
 	chat: ChatState,
 }
@@ -151,6 +154,7 @@ impl MainScene {
 				net,
 				store: Store::default(),
 				images: Images::default(),
+				videos: Videos::default(),
 				login: LoginState {
 					server: Some(initial_server()),
 					..LoginState::default()
@@ -166,6 +170,7 @@ impl MainScene {
 			state.settle_frames = SETTLE_FRAMES;
 			state.on_event(event, ui, renderer);
 		}
+		(state.videos).start_frame(ui, renderer, state.chat.frames());
 		if state.settle_frames > 0 {
 			state.settle_frames -= 1;
 			ui.request_next_frame();
@@ -175,6 +180,18 @@ impl MainScene {
 			PageId::Login => pages::login::login(state, ui, renderer),
 			PageId::Chat => pages::chat::chat(state, ui),
 		}
+	}
+}
+
+impl Scene for MainScene {
+	fn on_dropped_file(&mut self, path: PathBuf) {
+		if let Some(channel) = self.state.chat.channel {
+			net::add_files(channel, &[path], &self.state.net.event_sender());
+		}
+	}
+
+	fn on_close(&mut self) {
+		self.state.chat.quit(&self.state.store, &self.state.net);
 	}
 }
 
@@ -324,8 +341,23 @@ impl SceneState {
 		}
 
 		let chat = &mut self.chat;
-		if is_focused(chat.composer_key) {
+		if ui.modifier_ctrl() && key_event.logical_key == Key::Character("f".into()) {
+			if chat.channel.is_some() {
+				chat.open_search();
+			}
+			return true;
+		}
+		if is_focused(chat.search_key) {
 			match key_event.logical_key {
+				_ if is_enter => chat.submit_search = !key_event.repeat,
+				Key::Named(NamedKey::Escape) => chat.cancel_search = true,
+				_ => return false,
+			}
+			return true;
+		}
+		if is_focused(chat.composer_key) {
+			match &key_event.logical_key {
+				Key::Character(key) if key == "v" && ui.modifier_ctrl() => return self.paste_files(),
 				// Holding the key down must not send the same thing over and over.
 				_ if is_enter => chat.submit = !key_event.repeat,
 				Key::Named(NamedKey::Escape) => chat.cancel = true,
@@ -347,7 +379,47 @@ impl SceneState {
 			chat.submit_invite = !key_event.repeat;
 			return true;
 		}
+		if !ui.is_focus_text() && key_event.logical_key == Key::Named(NamedKey::Escape) {
+			chat.cancel_search = true;
+		}
 		false
+	}
+
+	/// Take files or a picture from the clipboard. Returns whether there was something other than text.
+	fn paste_files(&self) -> bool {
+		let Some(channel) = self.chat.channel else { return false };
+		let Ok(mut clipboard) = arboard::Clipboard::new() else {
+			return false;
+		};
+		// File managers also give the names of the files as text, so this comes first.
+		if let Ok(paths) = clipboard.get().file_list()
+			&& !paths.is_empty()
+		{
+			// The lines of the list end with \r\n, and arboard leaves the \r there.
+			let paths = (paths.into_iter())
+				.map(|path| match path.to_str().and_then(|path| path.strip_suffix('\r')) {
+					Some(path) => path.into(),
+					None => path,
+				})
+				.collect::<Vec<PathBuf>>();
+			net::add_files(channel, &paths, &self.net.event_sender());
+			return true;
+		}
+		if clipboard.get_text().is_ok_and(|text| !text.is_empty()) {
+			return false;
+		}
+		let Ok(image) = clipboard.get_image() else {
+			return false;
+		};
+		self.net.send(net::Command::EncodeImage {
+			channel,
+			image: net::Image {
+				width: image.width as u32,
+				height: image.height as u32,
+				rgba: image.bytes.into_owned(),
+			},
+		});
+		true
 	}
 
 	fn sign_out(&mut self, ui: &mut UiContext) {
@@ -373,13 +445,19 @@ impl SceneState {
 				self.login.phase = LoginPhase::Totp;
 				self.login.error = error;
 			}
-			Event::SignedIn { media, webapp } => {
+			Event::SignedIn {
+				media,
+				webapp,
+				max_file_size,
+			} => {
 				self.sign_out(ui);
 				self.login.phase = LoginPhase::Idle;
 				self.login.error = None;
 				self.page_id = PageId::Chat;
 				self.chat.media = media;
 				self.chat.webapp = webapp;
+				self.chat.max_file_size = max_file_size;
+				self.chat.search_key = Some(pages::chat::search_key().hash());
 				self.chat.invite_key = Some(pages::chat::invite_key().hash());
 			}
 			// The network thread turns this one into a SignedOut.
@@ -404,14 +482,42 @@ impl SceneState {
 				if matches!(update, net::types::Update::Ready(_)) {
 					self.images.retry_failed();
 				}
+				let message = match &update {
+					net::types::Update::MessageCreate(message) => Some(message.clone()),
+					_ => None,
+				};
 				self.store.apply(update);
+				if let Some(message) = message {
+					let is_focused = self.window.has_focus();
+					(self.chat).notify(&message, &self.store, &self.net, is_focused);
+				}
+				self.chat.after_update(&self.store, &self.net);
 			}
 
-			Event::Messages {
+			Event::Messages { channel, page, result } => {
+				self.store.add_page(channel, page, result);
+				if matches!(page, Page::After(_)) {
+					self.chat.on_newer_messages(&self.store);
+				}
+			}
+			Event::SendProgress {
 				channel,
-				before,
-				result,
-			} => self.store.add_page(channel, before, result),
+				nonce,
+				sent,
+				total,
+			} => self.store.set_progress(channel, &nonce, (sent, total)),
+			Event::SearchResults { id, result } => self.chat.on_search_results(id, result),
+			Event::Files { channel, files } => self.chat.add_files(channel, files, &self.net),
+			Event::NotificationUsed { channel, action } => {
+				(self.chat).on_notification(channel, action, &mut self.store, &self.net, ui);
+				if action != net::desktop::NotificationAction::DeclineCall {
+					self.window.set_minimized(false);
+					self.window.focus_window();
+					// Not every desktop lets a window come to the front by itself.
+					(self.window).request_user_attention(Some(UserAttentionType::Informational));
+				}
+			}
+			Event::Voice(session, event) => self.chat.on_voice(session, event, &self.net),
 			Event::Sent { channel, nonce, result } => self.store.finish_sending(channel, &nonce, result),
 			Event::DmOpened(channel) => {
 				let id = channel.id;

@@ -1,0 +1,623 @@
+/*
+ * Copyright (C) 2026 Some1sm
+ *
+ * This file is part of Fluster.
+ *
+ * Fluster is free software: you can redistribute it and/or modify it under the
+ * terms of the GNU Affero General Public License as published by the Free
+ * Software Foundation, either version 3 of the License, or (at your option) any
+ * later version.
+ *
+ * Fluster is distributed in the hope that it will be useful, but WITHOUT ANY
+ * WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR
+ * A PARTICULAR PURPOSE. See the GNU Affero General Public License for more
+ * details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with Fluster. If not, see <https://www.gnu.org/licenses/>.
+ */
+//! What there is to see of calls: who is in them, their pictures, and the buttons.
+
+use rust_i18n::t;
+use uing::{
+	UiContext, WidgetDim, WidgetKey, WidgetReaction,
+	components::ButtonColors,
+	glam::Vec4,
+	parley::FontWeight,
+	prelude::{FILL, HUG_ROUND, fixed},
+	wk,
+};
+use winit::window::CursorIcon;
+
+use super::{Action, View, sidebar::user_avatar};
+use crate::gui::components::label::Label;
+use crate::{
+	call::{Call, Phase, Problem},
+	gui::{
+		components::{
+			button::{ButtonBuilder, ButtonSize, ButtonStyle},
+			icon::{PhosphorIcon, phosphor_icon},
+		},
+		images::fit,
+		theme::*,
+	},
+	net::types::{Channel, VoiceState},
+	voice::StreamId,
+};
+
+const GAP: f32 = SPACING_2;
+/// How much of the page a call in a private conversation takes, above its messages.
+const STRIP_HEIGHT: f32 = 360.0;
+
+pub fn explain(problem: Problem) -> String {
+	match problem {
+		Problem::Refused(code) => match code.as_str() {
+			"VOICE_PERMISSION_DENIED" => t!("call.refused.permission"),
+			"VOICE_MEMBER_TIMED_OUT" => t!("call.refused.timed_out"),
+			"VOICE_CHANNEL_FULL" => t!("call.refused.full"),
+			"VOICE_CONNECTION_LIMIT_REACHED" => t!("call.refused.connections"),
+			"VOICE_CAMERA_USER_LIMIT" => t!("call.refused.cameras"),
+			"VOICE_UNCLAIMED_ACCOUNT" | "VOICE_ACCOUNT_VERIFICATION_REQUIRED" => t!("call.refused.unverified"),
+			"VOICE_AGE_RESTRICTED" => t!("call.refused.age"),
+			"VOICE_NOT_CONFIGURED" | "VOICE_TOKEN_FAILED" => t!("call.refused.no_server"),
+			"VOICE_E2EE_REQUIRED" | "STAGE_CLIENT_UNSUPPORTED" => t!("call.unsupported"),
+			_ => t!("call.refused.other", code => code),
+		}
+		.into_owned(),
+		Problem::Unsupported => t!("call.unsupported").into_owned(),
+		Problem::Ended(reason) => t!("call.ended", reason => reason).into_owned(),
+		Problem::Camera(error) => t!("call.camera_failed", error => error).into_owned(),
+		Problem::Screen(error) => t!("call.screen_failed", error => error).into_owned(),
+		Problem::Other(problem) => problem,
+	}
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Look {
+	Normal,
+	/// Something is on that isn't always on.
+	On,
+	/// Something is off that is usually on, or it ends the call.
+	Red,
+}
+
+fn round_button(
+	view: &View,
+	ui: &mut UiContext,
+	key: WidgetKey,
+	icon: PhosphorIcon,
+	look: Look,
+	size: f32,
+) -> WidgetReaction {
+	let theme = view.theme;
+	let (fill, hovered, color) = match look {
+		Look::Normal => (
+			theme.background_tertiary,
+			theme.background_tertiary_hover,
+			theme.text_primary,
+		),
+		Look::On => (theme.brand_primary, theme.brand_secondary, WHITE),
+		Look::Red => (theme.button_danger_fill, theme.button_danger_active_fill, WHITE),
+	};
+	let colors = ButtonColors {
+		regular: (fill, TRANSPARENT_BLACK),
+		hovered: (hovered, TRANSPARENT_BLACK),
+		pressed: (hovered, TRANSPARENT_BLACK),
+	};
+	let button = (ui.btn_box(key, colors))
+		.size_fixed(size, size)
+		.border_radius(Vec4::splat(size / 2.0))
+		.build();
+	let icon = (phosphor_icon(ui, wk!([key]), icon, (size * 0.5).round(), color))
+		.center()
+		.build();
+	ui.add_child(button, icon);
+	button
+}
+
+/// Everything that can be switched on and off in a call, and the button that ends it.
+fn controls(view: &View, ui: &mut UiContext, key: WidgetKey, call: &Call, size: f32) -> WidgetReaction {
+	let row = (ui.build_widget(key)).size_hug_round().flex_row(GAP).center().build();
+	let calls = &view.chat.calls;
+	let on = |is_on: bool| if is_on { Look::On } else { Look::Normal };
+	let off = |is_off: bool| if is_off { Look::Red } else { Look::Normal };
+
+	let microphone = match calls.is_muted() {
+		true => PhosphorIcon::MicrophoneSlash,
+		false => PhosphorIcon::Microphone,
+	};
+	let ear = match calls.is_deaf() {
+		true => PhosphorIcon::EarSlash,
+		false => PhosphorIcon::Ear,
+	};
+	let camera = match call.camera {
+		true => PhosphorIcon::VideoCamera,
+		false => PhosphorIcon::VideoCameraSlash,
+	};
+	let buttons = [
+		(microphone, off(calls.is_muted()), Action::ToggleMute),
+		(ear, off(calls.is_deaf()), Action::ToggleDeaf),
+		(camera, on(call.camera), Action::ToggleCamera),
+		(PhosphorIcon::Monitor, on(call.screen), Action::ToggleScreen),
+		(PhosphorIcon::PhoneDisconnect, Look::Red, Action::LeaveCall),
+	];
+	for (i, (icon, look, action)) in buttons.into_iter().enumerate() {
+		let button = round_button(view, ui, wk!([key], i), icon, look, size);
+		if button.l_clicked() {
+			view.act(action);
+		}
+		ui.add_child(row, button);
+	}
+	row
+}
+
+/// The part of the sidebar that says that we're in a call, wherever we're looking.
+pub fn panel(view: &View, ui: &mut UiContext) -> Option<WidgetReaction> {
+	let theme = view.theme;
+	let call = view.chat.calls.current.as_ref()?;
+
+	let panel = (ui.build_widget(wk!()))
+		.size_wh(FILL, HUG_ROUND)
+		.flex_col(SPACING_2)
+		.pad_hv(SPACING_4, SPACING_3)
+		.border(
+			theme.background_modifier_accent,
+			Vec4::new(1.0, 0.0, 0.0, 0.0),
+			Vec4::ZERO,
+		)
+		.clip_content()
+		.build();
+	{
+		let place = (ui.build_widget(wk!()))
+			.size_wh(FILL, HUG_ROUND)
+			.flex_col(0.0)
+			.cursor_icons(CursorIcon::Pointer, CursorIcon::Pointer)
+			.clickable()
+			.build();
+		{
+			let (status, color) = match call.phase {
+				Phase::Joining | Phase::Connecting => (t!("chat.connecting"), theme.text_tertiary),
+				Phase::Connected => (t!("call.connected"), theme.status_online),
+				Phase::Reconnecting => (t!("chat.reconnecting"), theme.status_warning),
+			};
+			let tp = (theme.tp_regular(FONT_SIZE_SM))
+				.color(color)
+				.font_weight(FontWeight::SEMI_BOLD);
+			let status = ui.label(wk!(), &status, &tp).not_selectable().build();
+			ui.add_child(place, status);
+
+			let name = (view.store.channel(call.channel)).map_or_else(String::new, |c| view.store.channel_name(c));
+			let tp = theme.tp_regular(FONT_SIZE_XS).color(theme.text_tertiary);
+			let name = ui.label(wk!(), &name, &tp).not_selectable().build();
+			ui.add_child(place, name);
+		}
+		if place.l_clicked() {
+			view.act(Action::OpenChannel(call.channel));
+		}
+		ui.add_child(panel, place);
+
+		let controls = controls(view, ui, wk!(), call, 34.0);
+		ui.add_child(panel, controls);
+	}
+	Some(panel)
+}
+
+/// Someone who is in a voice channel, below its name in the sidebar.
+pub fn participant_row(view: &View, ui: &mut UiContext, key: WidgetKey, state: &VoiceState) -> WidgetReaction {
+	let theme = view.theme;
+	let name = view.store.user_name(state.guild_id, state.user_id);
+	let is_speaking = is_speaking(view, state);
+
+	let row = (ui.build_widget(key))
+		.size_wh(FILL, fixed(28.0))
+		.pad_trbl(0.0, SPACING_2, 0.0, SPACING_8)
+		.clip_content()
+		.build();
+	{
+		let label = (ui.build_widget(wk!([key])))
+			.size_hug_round()
+			.flex_row(SPACING_2)
+			.center_left()
+			.build();
+		{
+			let ring = (ui.build_widget(wk!([key])))
+				.size_fixed(24.0, 24.0)
+				.border_radius(Vec4::splat(12.0));
+			let ring = match is_speaking {
+				true => ring.color(theme.status_online).build(),
+				false => ring.build(),
+			};
+			let picture = (ui.build_widget(wk!([key]))).size_fixed(20.0, 20.0).center().build();
+			let avatar = user_avatar(view, ui, wk!([key]), state.user_id, name, 20.0);
+			ui.add_child(picture, avatar);
+			ui.add_child(ring, picture);
+			ui.add_child(label, ring);
+
+			let color = match is_speaking {
+				true => theme.text_primary,
+				false => theme.text_tertiary,
+			};
+			let tp = theme.tp_regular(FONT_SIZE_SM).color(color);
+			let name = ui.label(wk!([key]), name, &tp).not_selectable().center().build();
+			ui.add_child(label, name);
+		}
+		ui.add_child(row, label);
+
+		let icons = (ui.build_widget(wk!([key])))
+			.size_hug_round()
+			.flex_row(SPACING_1)
+			.color(theme.background_secondary)
+			.center_right()
+			.build();
+		for (i, icon) in state_icons(state).into_iter().enumerate() {
+			let icon = phosphor_icon(ui, wk!([key], i), icon, 14.0, theme.text_tertiary)
+				.center()
+				.build();
+			ui.add_child(icons, icon);
+		}
+		ui.add_child(row, icons);
+	}
+	row
+}
+
+fn state_icons(state: &VoiceState) -> Vec<PhosphorIcon> {
+	[
+		(state.self_stream, PhosphorIcon::Monitor),
+		(state.self_video, PhosphorIcon::VideoCamera),
+		(state.mute || state.self_mute, PhosphorIcon::MicrophoneSlash),
+		(state.deaf || state.self_deaf, PhosphorIcon::EarSlash),
+	]
+	.into_iter()
+	.filter_map(|(is_shown, icon)| is_shown.then_some(icon))
+	.collect()
+}
+
+fn is_speaking(view: &View, state: &VoiceState) -> bool {
+	(view.chat.calls.current.as_ref()).is_some_and(|call| call.speaking.contains(&state.connection_id))
+}
+
+/// Above everything else while someone calls us.
+pub fn incoming(view: &View, ui: &mut UiContext) -> Option<WidgetReaction> {
+	let theme = view.theme;
+	let channel = view.store.channel(view.store.incoming_call()?)?;
+	if view.chat.calls.is_in(channel.id) {
+		return None;
+	}
+
+	let banner = (ui.build_widget(wk!()))
+		.size_wh(FILL, HUG_ROUND)
+		.pad_hv(SPACING_4, SPACING_3)
+		.color(theme.background_tertiary)
+		.border(theme.status_online, Vec4::new(0.0, 0.0, 2.0, 0.0), Vec4::ZERO)
+		.build();
+	let row = (ui.build_widget(wk!()))
+		.size_hug_round()
+		.flex_row(SPACING_3)
+		.center()
+		.build();
+	{
+		let tp = theme.tp_regular(FONT_SIZE_MD).font_weight(FontWeight::SEMI_BOLD);
+		let text = t!("call.incoming", name => view.store.channel_name(channel));
+		let text = ui.label(wk!(), &text, &tp).center().build();
+		ui.add_child(row, text);
+
+		let answer = round_button(view, ui, wk!(), PhosphorIcon::Phone, Look::On, 36.0);
+		if answer.l_clicked() {
+			view.act(Action::Answer(channel.id));
+		}
+		ui.add_child(row, answer);
+
+		let decline = round_button(view, ui, wk!(), PhosphorIcon::PhoneDisconnect, Look::Red, 36.0);
+		if decline.l_clicked() {
+			view.act(Action::Decline(channel.id));
+		}
+		ui.add_child(row, decline);
+	}
+	ui.add_child(banner, row);
+	Some(banner)
+}
+
+/// The call of the open conversation, above its messages.
+pub fn strip(view: &View, ui: &mut UiContext, channel: &Channel) -> Option<WidgetReaction> {
+	if view.chat.calls.is_in(channel.id) {
+		return Some(stage(view, ui, channel, fixed(STRIP_HEIGHT)));
+	}
+	if !view.store.has_call(channel.id) || view.store.incoming_call() == Some(channel.id) {
+		return None;
+	}
+
+	let theme = view.theme;
+	let banner = (ui.build_widget(wk!()))
+		.size_wh(FILL, HUG_ROUND)
+		.pad_hv(SPACING_4, SPACING_2)
+		.color(theme.background_secondary)
+		.build();
+	let row = (ui.build_widget(wk!()))
+		.size_hug_round()
+		.flex_row(SPACING_3)
+		.center_left()
+		.build();
+	let tp = theme.tp_regular(FONT_SIZE_SM).color(theme.text_secondary);
+	let text = ui.label(wk!(), &t!("call.going_on"), &tp).center().build();
+	ui.add_child(row, text);
+	let join = (ButtonBuilder::new())
+		.size(ButtonSize::Small)
+		.icon_start(Some(PhosphorIcon::Phone))
+		.label(Some(&t!("call.join")))
+		.build(ui, theme, wk!());
+	if join.l_clicked() {
+		view.act(Action::Answer(channel.id));
+	}
+	ui.add_child(row, join);
+	ui.add_child(banner, row);
+	Some(banner)
+}
+
+/// One of the boxes on the stage.
+struct Tile<'a> {
+	state: &'a VoiceState,
+	stream: StreamId,
+}
+
+/// Everyone in a voice channel or a call.
+pub fn stage(view: &View, ui: &mut UiContext, channel: &Channel, height: WidgetDim) -> WidgetReaction {
+	let theme = view.theme;
+	let call = (view.chat.calls.current.as_ref()).filter(|call| call.channel == channel.id);
+	let stage = (ui.build_widget(wk!()))
+		.size_wh(FILL, height)
+		.flex_col(SPACING_3)
+		.pad_all(SPACING_3)
+		.color(theme.background_primary)
+		.clip_content()
+		.build();
+
+	let states = view.store.in_voice(channel.id);
+	let mut tiles = Vec::new();
+	for state in &states {
+		for is_screen in [true, false] {
+			if is_screen && !state.self_stream {
+				continue;
+			}
+			tiles.push(Tile {
+				state,
+				stream: StreamId {
+					connection: state.connection_id.clone(),
+					is_screen,
+				},
+			});
+		}
+	}
+	// Screens first, because that's what everyone looks at.
+	tiles.sort_by_key(|tile| !tile.stream.is_screen);
+	if let Some(focused) = &view.chat.focused_tile
+		&& call.is_some()
+		&& tiles.iter().any(|tile| tile.stream == *focused)
+	{
+		tiles.retain(|tile| tile.stream == *focused);
+	}
+
+	let area_key = wk!();
+	let area_size = (ui.widgets.get_from_key_hash(area_key.hash())).map(|widget| widget.solved_rect().size);
+	let area = ui.build_widget(area_key).size_fill().clip_content().build();
+	if tiles.is_empty() {
+		let text = match call {
+			Some(_) => t!("chat.connecting"),
+			None => t!("call.nobody"),
+		};
+		let tp = theme.tp_regular(FONT_SIZE_SM).color(theme.text_tertiary);
+		let text = ui.label(wk!(), &text, &tp).center().build();
+		ui.add_child(area, text);
+	} else if let Some(size) = area_size.filter(|size| size.x > 0.0 && size.y > 0.0) {
+		let (columns, width, height) = grid(tiles.len(), size.x, size.y);
+		let rows = (ui.build_widget(wk!())).size_hug_round().flex_col(GAP).center().build();
+		for (i, line) in tiles.chunks(columns).enumerate() {
+			let row = (ui.build_widget(wk!(i)))
+				.size_hug_round()
+				.flex_row(GAP)
+				.center()
+				.build();
+			for tile in line {
+				let tile = tile_box(view, ui, tile, call, width, height);
+				ui.add_child(row, tile);
+			}
+			ui.add_child(rows, row);
+		}
+		ui.add_child(area, rows);
+	} else {
+		// The size is known in the next frame.
+		ui.request_next_frame();
+	}
+	ui.add_child(stage, area);
+
+	let footer = match call {
+		Some(call) => controls(view, ui, wk!(), call, 44.0),
+		None => {
+			let join = (ButtonBuilder::new())
+				.icon_start(Some(PhosphorIcon::Phone))
+				.label(Some(&t!("call.join")))
+				.anchorigin(uing::Anchor::CENTER)
+				.build(ui, theme, wk!());
+			if join.l_clicked() {
+				view.act(Action::JoinVoice(channel.id));
+			}
+			join
+		}
+	};
+	ui.add_child(stage, footer);
+	stage
+}
+
+/// How to fill a space with boxes that are as big as possible: the number of columns, and the size of each box.
+fn grid(count: usize, width: f32, height: f32) -> (usize, f32, f32) {
+	const SHAPE: f32 = 16.0 / 9.0;
+
+	let size = |columns: usize| {
+		let rows = count.div_ceil(columns);
+		let max_width = (width - GAP * (columns - 1) as f32) / columns as f32;
+		let max_height = (height - GAP * (rows - 1) as f32) / rows as f32;
+		max_width.min(max_height * SHAPE).max(0.0)
+	};
+	let columns = (1..=count.max(1))
+		.max_by(|a, b| size(*a).total_cmp(&size(*b)))
+		.unwrap_or(1);
+	let width = size(columns).floor();
+	(columns, width, (width / SHAPE).floor())
+}
+
+fn tile_box(
+	view: &View,
+	ui: &mut UiContext,
+	tile: &Tile,
+	call: Option<&Call>,
+	width: f32,
+	height: f32,
+) -> WidgetReaction {
+	let theme = view.theme;
+	let Tile { state, stream } = tile;
+	let key = wk!([wk!(u8::from(stream.is_screen))], [&stream.connection]);
+	let name = view.store.user_name(state.guild_id, state.user_id);
+	let is_ours = call.is_some_and(|call| call.connection.as_ref() == Some(&stream.connection));
+	let is_watching = call.is_some_and(|call| call.watching.contains(stream));
+
+	let scale = ui.scale_factor();
+	let picture = (call.filter(|call| call.streams.contains(stream) && !(is_ours && stream.is_screen)))
+		.and_then(|_| view.videos.get(stream, width * scale, height * scale));
+
+	let speaking = !stream.is_screen && is_speaking(view, state);
+	let border = if speaking {
+		theme.status_online
+	} else {
+		TRANSPARENT_BLACK
+	};
+	let tile = (ui.build_widget(key))
+		.size_fixed(width, height)
+		.color(theme.background_tertiary)
+		.border(border, Vec4::splat(2.0), Vec4::splat(RADIUS_LG))
+		.clip_content();
+	let tile = match picture.is_some() {
+		true => (tile.cursor_icons(CursorIcon::Pointer, CursorIcon::Pointer))
+			.clickable()
+			.build(),
+		false => tile.build(),
+	};
+	if tile.l_clicked() {
+		view.act(Action::FocusTile(stream.clone()));
+	}
+
+	if let Some(picture) = picture {
+		let (max_width, max_height) = (f64::from(width - 4.0), f64::from(height - 4.0));
+		// It can be smaller than its place, and then it's made bigger.
+		let shape = (f64::from(picture.width) * 1000.0, f64::from(picture.height) * 1000.0);
+		if let Some((width, height)) = fit(shape.0, shape.1, max_width, max_height) {
+			let image = (ui.build_widget(wk!([key])))
+				.size_fixed(width, height)
+				.center()
+				.image(picture.texture)
+				.build();
+			ui.add_child(tile, image);
+		}
+	} else if stream.is_screen {
+		let holder = (ui.build_widget(wk!([key])))
+			.size_hug_round()
+			.flex_col(SPACING_2)
+			.center()
+			.build();
+		let text = match (is_ours, is_watching) {
+			(true, _) => t!("call.sharing"),
+			(_, true) => t!("chat.loading"),
+			_ => t!("call.shares_screen", name => name),
+		};
+		let tp = theme.tp_regular(FONT_SIZE_SM).color(theme.text_secondary);
+		let text = ui.label(wk!([key]), &text, &tp).center().build();
+		ui.add_child(holder, text);
+		if call.is_some() && !is_ours && !is_watching {
+			let watch = (ButtonBuilder::new())
+				.size(ButtonSize::Small)
+				.icon_start(Some(PhosphorIcon::Eye))
+				.label(Some(&t!("call.watch")))
+				.anchorigin(uing::Anchor::CENTER)
+				.build(ui, theme, wk!([key]));
+			if watch.l_clicked() {
+				view.act(Action::Watch(stream.clone()));
+			}
+			ui.add_child(holder, watch);
+		}
+		ui.add_child(tile, holder);
+	} else {
+		let size = (height * 0.45).clamp(16.0, 96.0).round();
+		let holder = (ui.build_widget(wk!([key]))).size_fixed(size, size).center().build();
+		let avatar = user_avatar(view, ui, wk!([key]), state.user_id, name, size);
+		ui.add_child(holder, avatar);
+		ui.add_child(tile, holder);
+	}
+
+	let corner = (ui.build_widget(wk!([key])))
+		.size_hug_round()
+		.pad_all(SPACING_2)
+		.bottom_left()
+		.build();
+	let label = (ui.build_widget(wk!([key])))
+		.size_hug_round()
+		.flex_row(SPACING_1)
+		.pad_hv(SPACING_2, 2.0)
+		.color(0x000000a0)
+		.border_radius(Vec4::splat(RADIUS_SM))
+		.build();
+	{
+		let tp = theme.tp_regular(FONT_SIZE_XS).color(WHITE);
+		let text = ui.label(wk!([key]), name, &tp).not_selectable().center().build();
+		ui.add_child(label, text);
+		let icons = match stream.is_screen {
+			true => vec![PhosphorIcon::Monitor],
+			false => state_icons(state),
+		};
+		let icons = icons
+			.into_iter()
+			.filter(|icon| stream.is_screen || !matches!(icon, PhosphorIcon::Monitor | PhosphorIcon::VideoCamera));
+		for (i, icon) in icons.enumerate() {
+			let icon = phosphor_icon(ui, wk!([key], i), icon, 12.0, WHITE).center().build();
+			ui.add_child(label, icon);
+		}
+	}
+	ui.add_child(corner, label);
+	ui.add_child(tile, corner);
+
+	if is_watching {
+		let corner = (ui.build_widget(wk!([key])))
+			.size_hug_round()
+			.pad_all(SPACING_2)
+			.top_right()
+			.build();
+		let stop = (ButtonBuilder::new())
+			.style(ButtonStyle::Secondary)
+			.size(ButtonSize::Small)
+			.icon_start(Some(PhosphorIcon::X))
+			.build(ui, theme, wk!([key]));
+		if stop.l_clicked() {
+			view.act(Action::Watch(stream.clone()));
+		}
+		ui.add_child(corner, stop);
+		ui.add_child(tile, corner);
+	}
+	tile
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn grids() {
+		assert_eq!(grid(1, 1600.0, 900.0), (1, 1600.0, 900.0));
+		assert_eq!(grid(2, 1600.0, 450.0).0, 2);
+		assert_eq!(grid(2, 400.0, 900.0).0, 1);
+		assert_eq!(grid(4, 1600.0, 900.0).0, 2);
+		for count in 1..30 {
+			let (columns, width, height) = grid(count, 800.0, 500.0);
+			let rows = count.div_ceil(columns) as f32;
+			assert!(columns as f32 * (width + GAP) - GAP <= 800.0, "{count}");
+			assert!(rows * (height + GAP) - GAP <= 500.0, "{count}");
+			assert!(width > 50.0, "{count}");
+		}
+	}
+}

@@ -47,7 +47,6 @@ chat:
   joined: You joined the community.
   unavailable: This community is unavailable right now.
 
-  voice_unsupported: Fluster can't do voice yet. Use the website for that.
   kind_unsupported: Fluster can't show this kind of channel yet. Use the website for that.
 
   message_placeholder: Message %{name}
@@ -61,6 +60,11 @@ chat:
   editing: Editing your message. Leave it empty to cancel.
   edited: (edited)
   sending: Sending…
+  uploading: "Sending… %{percent} % of %{total}"
+  pick_files: Choose files to send
+  file_too_big: "%{name} is too big. This server takes files up to %{max}."
+  too_many_files: A message can have %{max} files at most.
+  show_newer: Show newer messages
   not_sent: "Not sent: %{error}"
   discard: Discard
   delete_confirm: Delete?
@@ -88,3 +92,53 @@ chat:
     stage: changed something about the stage.
     poll_result: "'s poll has ended."
     unknown: did something that Fluster doesn't know about yet.
+
+search:
+  placeholder: Search
+  help: |-
+    Type something and press Enter. These help to find it:
+    from:alice, from:"Alice B", from:me
+    has:image, has:video, has:file, has:link
+  everywhere: Whole community
+  here: This channel
+  searching: Searching…
+  indexing: The server is preparing these messages for searching. This can take a moment…
+  nothing: Nothing found.
+  one_result: 1 message
+  results: "%{count} messages"
+  newer: Newer
+  older: Older
+  unknown_person: There is nobody called “%{name}” here.
+  unavailable: This server has no search.
+  message_gone: The message isn't there anymore.
+
+notification:
+  open: Open
+
+call:
+  connected: In a call
+  join: Join
+  nobody: Nobody is here yet.
+  going_on: There is a call in this conversation.
+  incoming: "%{name} is calling"
+  calls_you: Incoming call
+  answer: Answer
+  decline: Decline
+  watch: Watch
+  sharing: You are sharing your screen.
+  shares_screen: "%{name} is sharing their screen."
+  unsupported: This channel uses a kind of voice that Fluster doesn't have. Use the official app for it.
+  ended: "The call ended: %{reason}"
+  camera_failed: "The camera doesn't work: %{error}"
+  screen_failed: "Could not share the screen: %{error}"
+
+  refused:
+    permission: You aren't allowed to join this channel.
+    timed_out: You can't join while you're timed out.
+    full: This channel is full.
+    connections: You're already in this channel with too many devices.
+    cameras: Too many people have their camera on.
+    unverified: Finish setting up your account on the website before you join a call.
+    age: This channel is only for adults.
+    no_server: This server isn't set up for calls, or its voice server doesn't answer.
+    other: "The server didn't let you in (%{code})."
