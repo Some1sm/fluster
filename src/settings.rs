@@ -75,9 +75,6 @@ pub struct SoundSettings {
 	pub push_to_talk: bool,
 	/// What the window system calls the key, or the mouse button.
 	pub talk_key: Option<String>,
-	/// What [`KeySettings::everywhere`] was before there were other keys. Only for files from back then.
-	#[serde(skip_serializing)]
-	pub talk_everywhere: bool,
 	/// Only send something while someone speaks.
 	pub voice_activation: bool,
 	pub voice_mode: VoiceMode,
@@ -134,15 +131,16 @@ impl KeyAction {
 		Self::Leave,
 	];
 
-	/// The desktop remembers its keys by this name.
+	/// The desktop remembers its keys by this name. KDE Plasma only asks about names that it has never seen, and
+	/// remembers a closed dialog as "no key". These are new, because the dialog used to be hidden behind our window.
 	pub fn id(self) -> &'static str {
 		match self {
-			Self::Talk => "push-to-talk",
-			Self::Mute => "toggle-mute",
-			Self::Deafen => "toggle-deafen",
-			Self::Camera => "toggle-camera",
-			Self::Screen => "toggle-screen",
-			Self::Leave => "leave-call",
+			Self::Talk => "talk",
+			Self::Mute => "mute",
+			Self::Deafen => "deafen",
+			Self::Camera => "camera",
+			Self::Screen => "screen",
+			Self::Leave => "leave",
 		}
 	}
 }
@@ -156,7 +154,9 @@ pub struct KeySettings {
 	pub camera: Option<String>,
 	pub screen: Option<String>,
 	pub leave: Option<String>,
-	/// Ask the desktop for keys that work in other windows too.
+	/// Ask the desktop for keys that work in other windows too. It had another name in the file when it was off by
+	/// default, so that nobody keeps that by accident.
+	#[serde(rename = "from_desktop")]
 	pub everywhere: bool,
 }
 
@@ -225,7 +225,6 @@ impl Default for SoundSettings {
 			typing_attenuation: false,
 			push_to_talk: false,
 			talk_key: None,
-			talk_everywhere: false,
 			voice_activation: false,
 			voice_mode: VoiceMode::Hybrid,
 			threshold: 35,
@@ -245,7 +244,7 @@ impl Default for KeySettings {
 			camera: None,
 			screen: None,
 			leave: None,
-			everywhere: false,
+			everywhere: true,
 		}
 	}
 }
@@ -338,9 +337,6 @@ fn load_from(path: &Path) -> Option<Settings> {
 	sound.noise_strength = sound.noise_strength.clamp(1, MAX_NOISE_STRENGTH);
 	sound.threshold = sound.threshold.min(100);
 	sound.ducking = sound.ducking.min(100);
-	if std::mem::take(&mut sound.talk_everywhere) && sound.push_to_talk {
-		settings.keys.everywhere = true;
-	}
 	let screen = &mut settings.screen;
 	screen.max_height = screen.max_height.map(|height| height.max(240));
 	screen.frames_per_second = screen.frames_per_second.clamp(1, MAX_FRAMES_PER_SECOND);
@@ -398,10 +394,10 @@ mod tests {
 		assert_eq!(screen.max_height, Some(1080));
 		assert!(settings.sound.noise_suppression && settings.notifications.messages);
 
-		assert!(settings.screen_sound && !settings.keys.everywhere);
+		assert!(settings.screen_sound && settings.keys.everywhere);
 
-		// The key for other windows was only for push to talk once.
-		fs::write(&path, r#"{"sound": {"push_to_talk": true, "talk_everywhere": true}}"#).unwrap();
+		// This was off by default once, and only a choice made since then counts.
+		fs::write(&path, r#"{"keys": {"everywhere": false}}"#).unwrap();
 		let mut settings = load_from(&path).unwrap();
 		assert!(settings.keys.everywhere);
 		settings.keys.everywhere = false;

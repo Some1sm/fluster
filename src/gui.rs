@@ -42,6 +42,7 @@ use crate::{
 		},
 		theme::{Theme, theme_dark},
 		videos::Videos,
+		window_name::WindowName,
 	},
 	net::{self, Event, NetHandle},
 	session,
@@ -57,6 +58,7 @@ mod keys;
 mod text;
 mod theme;
 mod videos;
+mod window_name;
 
 #[allow(unused)]
 #[warn(unused_imports)]
@@ -91,6 +93,8 @@ static FLUSTER_LOGO_128_PNG: &[u8] = include_bytes!("../assets/images/fluster-lo
 
 struct SceneState {
 	window: Arc<Window>,
+	/// Dialogs of the desktop belong to it.
+	_window_name: WindowName,
 	/// Frames left to draw even if nothing else happens.
 	settle_frames: u8,
 	/// A key like Shift that is held, as long as nothing else was pressed at the same time.
@@ -122,7 +126,8 @@ impl MainScene {
 
 		let theme = theme_dark();
 
-		let net = net::spawn({
+		let window_name = WindowName::new(&window);
+		let net = net::spawn(window_name.as_str().to_owned(), {
 			let window = Arc::clone(&window);
 			move || {
 				window.request_redraw();
@@ -159,6 +164,7 @@ impl MainScene {
 			ui,
 			state: SceneState {
 				window,
+				_window_name: window_name,
 				settle_frames: SETTLE_FRAMES,
 				lone_modifier: None,
 				is_fullscreen: false,
@@ -451,6 +457,8 @@ impl SceneState {
 		}
 
 		let toggles = KeyAction::ALL.into_iter().filter(|action| *action != KeyAction::Talk);
+		// If the desktop has a key for it, that's the only one.
+		let toggles = toggles.filter(|action| self.chat.desktop_key_name(*action).is_none());
 		let mut toggles = toggles.filter(|action| self.chat.settings.key(*action) == Some(&full_name));
 		if let Some(action) = toggles.next()
 			&& self.chat.calls.current.is_some()

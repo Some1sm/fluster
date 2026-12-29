@@ -186,7 +186,7 @@ settings:
   press_key: Press a key or a mouse button now…
   other_key: "%{key}, choose another one"
   no_key: Without a key, nobody can hear you.
-  shortcut_refused: your desktop said no. Turn this off and on again to be asked once more.
+  shortcut_refused: your desktop said no. Turn this off and on again to choose keys after all.
   shortcut_over: your desktop took it back. Turn this off and on again.
   shortcut_elsewhere: You can change this key in the settings of your desktop, below shortcuts.
   voice_activation: Voice activation
@@ -272,6 +272,7 @@ settings:
 keys:
   title: Keys
   about: "For calls. They can have others in front, like Ctrl or Shift, and mouse buttons work too. Esc keeps the old one."
+  about_desktop: For calls, also while you are in a game or another window. Click a key to change it in the settings of your desktop.
   mute: Turn the microphone on or off
   deafen: Turn all sound on or off
   camera: Turn the camera on or off
@@ -279,10 +280,12 @@ keys:
   leave: Leave the call
   press: Press a key…
   everywhere: Keys for other windows too
-  everywhere_about: Without this, the keys only work while you're in this window. Your desktop watches these, so nothing else can use them.
+  everywhere_about: Your desktop watches the keys, so they work everywhere, and nothing else can use them. Without this, they only work in this window.
   elsewhere: "In other windows: %{key}"
-  waiting: Your desktop is asking which keys to use.
-  change: Change the keys for other windows
+  none_elsewhere: There is no key for push to talk in other windows yet. The button above lets you choose one.
+  only_here: "Only in this window: %{key}"
+  waiting: Your desktop is asking which keys to use. Look for its window.
+  change: Change the keys in the settings of your desktop
   failed: "That didn't work: %{error}"
   talk_about: The key for push to talk is below "Voice and video".
 

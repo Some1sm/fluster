@@ -499,7 +499,7 @@ impl ChatState {
 	}
 
 	/// What the desktop calls the key for this.
-	fn desktop_key_name(&self, action: KeyAction) -> Option<&str> {
+	pub fn desktop_key_name(&self, action: KeyAction) -> Option<&str> {
 		match &self.desktop_keys {
 			Some(DesktopKeys::Ready(names)) => names.get(&action).map(String::as_str),
 			_ => None,

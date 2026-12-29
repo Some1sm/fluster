@@ -82,9 +82,8 @@ in `settings.json` next to it.
 
 All of this is in the settings, below *Voice and video*, and works in the middle of a call:
 
-- **Push to talk**, with a key or a mouse button. It works while you're in Fluster's window. For a key that works in
-  other windows and games too, turn on *Keys for other windows too*. Your desktop then asks which ones, if it has the
-  [portal](https://flatpak.github.io/xdg-desktop-portal/) for it. KDE Plasma and GNOME do.
+- **Push to talk**, with a key or a mouse button. That one works while you're in Fluster's window. For other windows and
+  games, choose a key in the settings of your desktop, see [below](#keys).
 - **Voice activation**: what counts is whether it sounds like a voice, whether it's louder than the knob on the meter,
   or both. Together with push to talk, you have to hold the key *and* speak.
 - **Noise removal** in four strengths, with the one from WebRTC or with a small neural network
@@ -162,9 +161,13 @@ fill it in.
 | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>M</kbd> | In a call: turn the microphone on or off |
 | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>D</kbd> | In a call: turn all sound on or off |
 
-The last two can be changed in the settings, below *Keys*. There you can also choose keys for the camera, for sharing
-the screen and for leaving the call, and mouse buttons work too. With *Keys for other windows too*, your desktop watches
-them everywhere, for example while you're in a game.
+The last two work everywhere, for example while you're in a game. Your desktop watches them, if it has the
+[portal](https://flatpak.github.io/xdg-desktop-portal/) for it. KDE Plasma and GNOME do. It asks once which keys to use,
+also for the camera, for sharing the screen, for leaving the call and for push to talk. Later, they are changed in the
+settings of the desktop. *Settings*, *Keys* takes you there.
+
+Without the portal, or with *Keys for other windows too* turned off, the keys only work in Fluster's window. You choose
+them below *Settings*, *Keys* then, and mouse buttons work too.
 
 ## Searching
 

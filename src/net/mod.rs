@@ -323,8 +323,8 @@ impl NetHandle {
 	}
 }
 
-/// Start the network thread. `wake` is called when there are events to read.
-pub fn spawn(wake: impl Fn() + Send + Sync + 'static) -> NetHandle {
+/// Start the network thread. `wake` is called when there are events to read. Dialogs of the desktop belong to `window`.
+pub fn spawn(window: String, wake: impl Fn() + Send + Sync + 'static) -> NetHandle {
 	let (command_sender, commands) = unbounded_channel();
 	let (event_sender, event_receiver) = mpsc::channel();
 	let (press_sender, press_receiver) = mpsc::channel();
@@ -348,7 +348,7 @@ pub fn spawn(wake: impl Fn() + Send + Sync + 'static) -> NetHandle {
 				.thread_keep_alive(Duration::from_secs(5))
 				.build()
 				.expect("cannot start the network runtime");
-			runtime.block_on(run(commands, expired, events));
+			runtime.block_on(run(window, commands, expired, events));
 		})
 		.expect("cannot start the network thread");
 
@@ -382,6 +382,8 @@ struct Net {
 
 	online: Option<Online>,
 	fetching: HashSet<String>,
+	/// What the desktop calls our window.
+	window: String,
 	desktop: Desktop,
 	/// The task that watches the keys for other windows, and the way to change them.
 	key_task: Option<(JoinHandle<()>, UnboundedSender<()>)>,
@@ -395,12 +397,18 @@ struct Online {
 	search: Option<JoinHandle<()>>,
 }
 
-async fn run(mut commands: UnboundedReceiver<Command>, mut expired: UnboundedReceiver<()>, events: Events) {
+async fn run(
+	window: String,
+	mut commands: UnboundedReceiver<Command>,
+	mut expired: UnboundedReceiver<()>,
+	events: Events,
+) {
 	let (login_sender, mut login_steps) = unbounded_channel();
 	let (fetched_sender, mut fetched) = unbounded_channel::<String>();
 
 	let mut net = Net {
 		http: Api::new_http_client().expect("cannot start the HTTP client"),
+		window,
 		desktop: Desktop::new(events.clone()),
 		key_task: None,
 		events,
@@ -636,7 +644,7 @@ impl Net {
 				if let Some(wanted) = wanted {
 					let (sender, change) = unbounded_channel();
 					self.events.send(Event::DesktopKeys(DesktopKeys::Waiting));
-					let task = tokio::spawn(desktop::listen_for_keys(wanted, change, events));
+					let task = tokio::spawn(desktop::listen_for_keys(self.window.clone(), wanted, change, events));
 					self.key_task = Some((task, sender));
 				}
 			}
@@ -645,13 +653,16 @@ impl Net {
 					let _ = change.send(());
 				}
 			}
-			Command::PickFiles(channel) => drop(tokio::spawn(async move {
-				let title = rust_i18n::t!("chat.pick_files");
-				match desktop::pick_files(&title).await {
-					Ok(paths) => add_files(channel, &paths, &events),
-					Err(e) => events.send(Event::Error(format!("Could not open the file dialog: {e}"))),
-				}
-			})),
+			Command::PickFiles(channel) => {
+				let window = self.window.clone();
+				tokio::spawn(async move {
+					let title = rust_i18n::t!("chat.pick_files");
+					match desktop::pick_files(&window, &title).await {
+						Ok(paths) => add_files(channel, &paths, &events),
+						Err(e) => events.send(Event::Error(format!("Could not open the file dialog: {e}"))),
+					}
+				});
+			}
 			Command::EncodeImage { channel, image } => drop(tokio::task::spawn_blocking(move || {
 				if let Some(png) = encode_png(&image) {
 					let now = jiff::Zoned::now().strftime("%Y-%m-%d_%H-%M-%S");

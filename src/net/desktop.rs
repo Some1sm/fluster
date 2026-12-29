@@ -344,7 +344,7 @@ mod linux {
 	}
 
 	/// Ask for files. The list is empty if nothing was picked.
-	pub async fn pick_files(title: &str) -> zbus::Result<Vec<PathBuf>> {
+	pub async fn pick_files(window: &str, title: &str) -> zbus::Result<Vec<PathBuf>> {
 		let connection = zbus::Connection::session().await?;
 		let answer = Answer::expect(&connection).await?;
 		let options = HashMap::from([
@@ -352,7 +352,7 @@ mod linux {
 			("multiple", Value::from(true)),
 		]);
 		let chooser = FileChooserProxy::new(&connection).await?;
-		chooser.open_file("", title, options).await?;
+		chooser.open_file(window, title, options).await?;
 
 		let mut results = answer.get().await?.unwrap_or_default();
 		let uris = results.remove("uris").map(Vec::<String>::try_from);
@@ -385,9 +385,14 @@ mod linux {
 
 	/// Watch keys even while another window has the keyboard. It goes on until it's dropped. Whenever there is something
 	/// in `change`, the desktop lets the person choose other keys.
-	pub async fn listen_for_keys(wanted: ListenForKeys, mut change: UnboundedReceiver<()>, events: Events) {
+	pub async fn listen_for_keys(
+		window: String,
+		wanted: ListenForKeys,
+		mut change: UnboundedReceiver<()>,
+		events: Events,
+	) {
 		let release = Release(wanted.talk_key.clone());
-		let result = try_listen_for_keys(wanted, &mut change, &events).await;
+		let result = try_listen_for_keys(&window, wanted, &mut change, &events).await;
 		drop(release);
 		let problem = match result {
 			Ok(problem) => problem,
@@ -399,6 +404,7 @@ mod linux {
 
 	/// Returns why it's over.
 	async fn try_listen_for_keys(
+		window: &str,
 		wanted: ListenForKeys,
 		change: &mut UnboundedReceiver<()>,
 		events: &Events,
@@ -441,7 +447,7 @@ mod linux {
 		});
 		let answer = Answer::expect(&connection).await?;
 		let options = HashMap::from([("handle_token", Value::from(answer.token.as_str()))]);
-		shortcuts.bind_shortcuts(&session, &about, "", options).await?;
+		shortcuts.bind_shortcuts(&session, &about, window, options).await?;
 		let Some(mut results) = answer.get().await? else {
 			return Ok(rust_i18n::t!("settings.shortcut_refused").into_owned());
 		};
@@ -486,7 +492,7 @@ mod linux {
 					}
 				}
 				Some(()) = change.recv() => {
-					if let Err(e) = shortcuts.configure_shortcuts(&session, "", HashMap::new()).await {
+					if let Err(e) = shortcuts.configure_shortcuts(&session, window, HashMap::new()).await {
 						tracing::warn!("Cannot change the keys: {e}");
 						events.send(Event::Error(rust_i18n::t!("settings.shortcut_elsewhere").into_owned()));
 					}
@@ -528,11 +534,16 @@ mod other {
 		pub async fn close(&self, _channel: Id) {}
 	}
 
-	pub async fn pick_files(_title: &str) -> Result<Vec<PathBuf>, &'static str> {
+	pub async fn pick_files(_window: &str, _title: &str) -> Result<Vec<PathBuf>, &'static str> {
 		Err("not on this system yet, drop the files on the window instead")
 	}
 
-	pub async fn listen_for_keys(_wanted: ListenForKeys, _change: UnboundedReceiver<()>, events: Events) {
+	pub async fn listen_for_keys(
+		_window: String,
+		_wanted: ListenForKeys,
+		_change: UnboundedReceiver<()>,
+		events: Events,
+	) {
 		let problem = "not on this system yet".to_owned();
 		events.send(super::super::Event::DesktopKeys(DesktopKeys::Failed(problem)));
 	}

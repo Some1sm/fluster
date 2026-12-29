@@ -1298,7 +1298,7 @@ dependencies = [
 
 [[package]]
 name = "fluster"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "arboard",
  "base64 0.22.1",
@@ -1332,6 +1332,8 @@ dependencies = [
  "tracing-subscriber",
  "uing",
  "v4l",
+ "wayland-client",
+ "wayland-protocols",
  "webrtc-sys",
  "winit",
  "zbus",

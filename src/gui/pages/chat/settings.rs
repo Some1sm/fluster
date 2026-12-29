@@ -755,8 +755,11 @@ impl Content<'_> {
 				self.note(ui, wk!(), &t!("settings.no_key"), self.theme().text_warning);
 			}
 			self.keys_everywhere(ui, wk!());
-			if let Some(name) = self.view.chat.desktop_key_name(KeyAction::Talk) {
-				let text = t!("keys.elsewhere", key => name);
+			if self.is_desktop_ready() {
+				let text = match self.view.chat.desktop_key_name(KeyAction::Talk) {
+					Some(name) => t!("keys.elsewhere", key => name),
+					None => t!("keys.none_elsewhere"),
+				};
 				self.note(ui, wk!(), &text, self.theme().text_tertiary);
 			}
 		}
@@ -795,6 +798,11 @@ impl Content<'_> {
 		}
 	}
 
+	/// Whether the desktop watches the keys, and lets people change them.
+	fn is_desktop_ready(&self) -> bool {
+		matches!(self.view.chat.desktop_keys, Some(DesktopKeys::Ready(_)))
+	}
+
 	/// The keys that the desktop watches.
 	fn keys_everywhere(&self, ui: &mut UiContext, key: WidgetKey) {
 		let theme = self.theme();
@@ -824,7 +832,11 @@ impl Content<'_> {
 	fn keys(&self, ui: &mut UiContext) {
 		let theme = self.theme();
 		self.title(ui, wk!(), &t!("keys.title"));
-		self.note(ui, wk!(), &t!("keys.about"), theme.text_tertiary);
+		let about = match self.is_desktop_ready() {
+			true => t!("keys.about_desktop"),
+			false => t!("keys.about"),
+		};
+		self.note(ui, wk!(), &about, theme.text_tertiary);
 
 		let keys = [
 			(KeyAction::Mute, t!("keys.mute")),
@@ -853,26 +865,30 @@ impl Content<'_> {
 			.build();
 		let name = ui.label(wk!([key]), name, &theme.tp_regular(FONT_SIZE_SM)).build();
 		ui.add_child(labels, name);
-		if let Some(name) = self.view.chat.desktop_key_name(action) {
+		let from_desktop = self.view.chat.desktop_key_name(action);
+		let ours = self.settings().key(action).filter(|_| from_desktop.is_none());
+		let is_desktop_ready = self.is_desktop_ready();
+		if is_desktop_ready && let Some(name) = ours {
 			let tp = theme.tp_regular(FONT_SIZE_XS).color(theme.text_tertiary);
-			let name = ui.label(wk!([key]), &t!("keys.elsewhere", key => name), &tp).build();
+			let text = t!("keys.only_here", key => keys::describe(name));
+			let name = ui.label(wk!([key]), &text, &tp).build();
 			ui.add_child(labels, name);
 		}
 		ui.add_child(row, labels);
 
-		let chosen = self.settings().key(action);
 		let is_choosing = self.page.choosing_key == Some(action);
-		let label = match (chosen, is_choosing) {
-			(_, true) => t!("keys.press"),
-			(Some(name), false) => keys::describe(name).into(),
-			(None, false) => t!("settings.choose_key"),
+		let label = match (from_desktop, ours) {
+			_ if is_choosing => t!("keys.press"),
+			(Some(name), _) => name.into(),
+			(None, Some(name)) if !is_desktop_ready => keys::describe(name).into(),
+			_ => t!("settings.choose_key"),
 		};
 		let buttons = (ui.build_widget(wk!([key])))
 			.size_hug_round()
 			.flex_row(SPACING_2)
 			.anchorigin(Anchor::CENTER_RIGHT)
 			.build();
-		if chosen.is_some() && !is_choosing {
+		if ours.is_some() && !is_choosing {
 			let remove = (ButtonBuilder::new())
 				.style(ButtonStyle::GhostMuted)
 				.size(ButtonSize::Small)
@@ -893,8 +909,11 @@ impl Content<'_> {
 			.label(Some(&label))
 			.build(ui, theme, wk!([key]));
 		if choose.l_clicked() {
-			let action = (!is_choosing).then_some(action);
-			self.view.act(Action::ChooseKey(action));
+			// The desktop doesn't take keys from us once it has asked for them. They can only be changed there.
+			self.view.act(match is_desktop_ready {
+				true => Action::ChangeDesktopKeys,
+				false => Action::ChooseKey((!is_choosing).then_some(action)),
+			});
 		}
 		ui.add_child(buttons, choose);
 		ui.add_child(row, buttons);
