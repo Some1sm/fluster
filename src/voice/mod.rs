@@ -57,7 +57,7 @@ use crate::{
 	net::{Event, Events, Image},
 	settings::{Codec, Settings},
 };
-use audio::Audio;
+use audio::{Audio, Chime};
 pub use audio::{Ringtone, SoundDevice, SoundTest, TestPhase};
 use capture::{Capture, CaptureEvent, Source};
 pub use processing::{KeySource, TalkKey};
@@ -748,7 +748,12 @@ impl Call {
 	/// Returns why the call is over, if it is.
 	fn on_event(&mut self, event: RoomEvent) -> Option<String> {
 		match event {
-			RoomEvent::Connected { .. } | RoomEvent::ParticipantConnected(_) => self.subscribe(),
+			RoomEvent::Connected { .. } => self.subscribe(),
+			RoomEvent::ParticipantConnected(_) => {
+				self.subscribe();
+				self.chime(Chime::Joined);
+			}
+			RoomEvent::ParticipantDisconnected(_) => self.chime(Chime::Left),
 			RoomEvent::TrackPublished {
 				publication,
 				participant,
@@ -781,6 +786,17 @@ impl Call {
 			_ => {}
 		}
 		None
+	}
+
+	fn chime(&self, chime: Chime) {
+		// When we lose the connection, it only looks like everyone leaves and comes back.
+		let is_connected = self.room.connection_state() == ConnectionState::Connected;
+		if let Some(audio) = &self.audio
+			&& self.settings.notifications.call_sounds
+			&& is_connected
+		{
+			audio.chime(chime);
+		}
 	}
 
 	fn receive(&mut self, track: RemoteTrack, publication: &RemoteTrackPublication, participant: &RemoteParticipant) {

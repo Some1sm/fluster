@@ -81,6 +81,7 @@ struct Knobs {
 	is_deaf: AtomicBool,
 	talk_key: TalkKey,
 	meter: Meter,
+	chimes: Mutex<Chimes>,
 }
 
 impl Knobs {
@@ -102,6 +103,7 @@ impl Audio {
 				is_deaf: AtomicBool::new(false),
 				talk_key,
 				meter: Meter::default(),
+				chimes: Mutex::default(),
 			}),
 			streams: Vec::new(),
 		};
@@ -147,6 +149,11 @@ impl Audio {
 		self.knobs.is_deaf.store(is_deaf, Ordering::Relaxed);
 	}
 
+	/// Tell us that someone came or left.
+	pub fn chime(&self, chime: Chime) {
+		self.knobs.chimes.lock().unwrap().add(chime);
+	}
+
 	/// Something else that can be heard, until the result is dropped. The volume of people can be evened out.
 	pub fn add_voice(&self, is_person: bool) -> Voice {
 		Voice::new(Arc::clone(&self.mixer), is_person)
@@ -163,6 +170,8 @@ impl Audio {
 			if settings.comfort_noise {
 				noise.add_to(block);
 			}
+			// Not any quieter while we speak, or we would miss it.
+			knobs.chimes.lock().unwrap().add_to(block);
 			let volume = match knobs.is_deaf.load(Ordering::Relaxed) {
 				true => 0.0,
 				false => gain(settings.speaker_volume),
@@ -300,17 +309,65 @@ impl Ringtone {
 	}
 }
 
+/// What happened in a call.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Chime {
+	Joined,
+	Left,
+}
+
+/// The ones that are still to be heard, one after another.
+#[derive(Default)]
+struct Chimes {
+	waiting: VecDeque<Chime>,
+	/// How many samples of the first one were played.
+	position: usize,
+}
+
+impl Chimes {
+	/// When many people come at once, once is enough.
+	fn add(&mut self, chime: Chime) {
+		if self.waiting.back() != Some(&chime) {
+			self.waiting.push_back(chime);
+		}
+	}
+
+	fn add_to(&mut self, block: &mut [Frame]) {
+		for frame in block {
+			let Some(chime) = self.waiting.front() else {
+				return;
+			};
+			// Up is someone who comes, and down is someone who leaves.
+			let notes = match chime {
+				Chime::Joined => [587.3, 880.0],
+				Chime::Left => [587.3, 392.0],
+			};
+			match play_notes(&notes, 0.16, self.position as f32 / RATE as f32) {
+				Some(sample) => {
+					self.position += 1;
+					*frame = frame.map(|other| other + sample);
+				}
+				None => {
+					self.waiting.pop_front();
+					self.position = 0;
+				}
+			}
+		}
+	}
+}
+
 /// Four short notes that fade out, then silence. The time is in seconds and starts over after three of them.
 fn ring(time: f32) -> f32 {
 	const NOTES: [f32; 4] = [659.3, 880.0, 659.3, 880.0];
-	const LENGTH: f32 = 0.22;
+	play_notes(&NOTES, 0.22, time).unwrap_or_default()
+}
 
-	let Some(note) = NOTES.get((time / LENGTH) as usize) else {
-		return 0.0;
-	};
-	let time = time % LENGTH;
-	let volume = 0.12 * (time / 0.005).min(1.0) * (1.0 - time / LENGTH);
-	volume * (TAU * note * time).sin()
+/// Notes that fade out, one after another. Nothing means that they are over. The times are in seconds.
+fn play_notes(notes: &[f32], length: f32, time: f32) -> Option<f32> {
+	let note = notes.get((time / length) as usize)?;
+	let time = time % length;
+	let volume = 0.12 * (time / 0.005).min(1.0) * (1.0 - time / length);
+	Some(volume * (TAU * note * time).sin())
 }
 
 /// Shows how loud the microphone is, records what you say, and plays it the way that others would hear it.
@@ -862,6 +919,24 @@ mod tests {
 		assert!(loudest(0.0, 0.2) > 0.05);
 		assert!(loudest(0.0, 0.88) < 0.2);
 		assert_eq!(loudest(0.9, 3.0), 0.0);
+	}
+
+	#[test]
+	fn chimes() {
+		let mut chimes = Chimes::default();
+		let mut second = |added: &[Chime]| {
+			added.iter().for_each(|chime| chimes.add(*chime));
+			let mut block = vec![[0.0; 2]; RATE as usize];
+			chimes.add_to(&mut block);
+			// How long there is something to hear.
+			block.iter().rposition(|frame| frame[0].abs() > 0.001).unwrap_or(0) as f32 / RATE as f32
+		};
+		assert_eq!(second(&[]), 0.0);
+		let once = second(&[Chime::Joined]);
+		assert!((0.25..0.33).contains(&once), "{once}");
+		assert_eq!(second(&[Chime::Joined, Chime::Joined, Chime::Joined]), once);
+		assert!(second(&[Chime::Joined, Chime::Left]) > 1.8 * once);
+		assert_eq!(second(&[]), 0.0);
 	}
 
 	#[test]

@@ -191,6 +191,8 @@ pub struct NotificationSettings {
 	/// Whether they say what is in the message.
 	pub show_text: bool,
 	pub ringtone: bool,
+	/// When someone joins or leaves the call that we are in.
+	pub call_sounds: bool,
 }
 
 impl Default for Settings {
@@ -269,6 +271,7 @@ impl Default for NotificationSettings {
 			sound: true,
 			show_text: true,
 			ringtone: true,
+			call_sounds: true,
 		}
 	}
 }

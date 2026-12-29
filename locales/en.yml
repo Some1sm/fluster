@@ -260,6 +260,8 @@ settings:
   show_text_about: Without this, they only say who wrote.
   ringtone: Ring when someone calls
   ringtone_about: The notification about the call is there either way.
+  call_sounds: Play a sound when someone joins or leaves
+  call_sounds_about: Only for the call that you are in.
   test_notification: Show one now
   test_title: Fluster
   test_body: Notifications work!

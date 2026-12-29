@@ -1158,6 +1158,9 @@ impl Content<'_> {
 		let (name, about) = (t!("settings.ringtone"), t!("settings.ringtone_about"));
 		let is_on = self.switch(ui, wk!(), &name, &about, chosen.ringtone);
 		self.change(|settings| settings.notifications.ringtone = is_on);
+		let (name, about) = (t!("settings.call_sounds"), t!("settings.call_sounds_about"));
+		let is_on = self.switch(ui, wk!(), &name, &about, chosen.call_sounds);
+		self.change(|settings| settings.notifications.call_sounds = is_on);
 		self.divider(ui, wk!());
 		let label = t!("settings.test_notification");
 		self.button(ui, wk!(), PhosphorIcon::Bell, &label, Action::TestNotification);

@@ -33,6 +33,7 @@ small changes, are in [vendor](vendor). Each one has a Readme.md that says what 
 - **Sending files**: with the paperclip, by pasting files or a picture, or by dropping them on the window.
 - **Desktop notifications** for messages and calls. They follow the notification settings of your account, and
   you can answer or decline a call right there.
+- **A sound** when someone joins or leaves the call that you're in.
 - **Search**, in one channel or in a whole community, and jumping to what you found.
 - **Settings**, behind the gear at the bottom left: your status, which microphone, speakers and camera to use and
   how loud, codec, resolution, frame rate and bitrate for screen sharing, what notifications show, and the zoom.
