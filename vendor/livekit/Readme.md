@@ -1,0 +1,10 @@
+# livekit, with a change for Fluster
+
+This is [livekit](https://github.com/livekit/rust-sdks) 0.7.32 by LiveKit, as it is on crates.io. The license is in
+[LICENSE](LICENSE). The tests are left out.
+
+What is different:
+
+- `create_sender` in `src/rtc_engine/rtc_session.rs` offers all codecs for a video, with the chosen one first. Before, it
+  only offered the chosen one. A server only remembers the codecs of the first video in a connection, so all videos
+  after it had to use the codec of the first one, no matter what was chosen for them.

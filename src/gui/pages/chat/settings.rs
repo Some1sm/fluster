@@ -43,7 +43,7 @@ use crate::{
 		theme::*,
 	},
 	net::types::Status,
-	settings::{MAX_VOLUME, MAX_ZOOM, MIN_ZOOM, Settings},
+	settings::{Codec, MAX_BITRATE, MAX_VOLUME, MAX_ZOOM, MIN_BITRATE, MIN_ZOOM, Settings},
 	voice::{CameraTest, Devices, Ringtone, SoundTest, StreamId, TestPhase},
 };
 
@@ -56,6 +56,7 @@ pub enum Section {
 	#[default]
 	Account,
 	Voice,
+	Screen,
 	Notifications,
 	Appearance,
 }
@@ -137,6 +138,7 @@ pub fn settings(view: &View, ui: &mut UiContext, page: &SettingsPage) -> WidgetR
 		let sections = [
 			(Section::Account, PhosphorIcon::User, t!("settings.account")),
 			(Section::Voice, PhosphorIcon::Microphone, t!("settings.voice")),
+			(Section::Screen, PhosphorIcon::Monitor, t!("settings.screen")),
 			(Section::Notifications, PhosphorIcon::Bell, t!("settings.notifications")),
 			(Section::Appearance, PhosphorIcon::Palette, t!("settings.appearance")),
 		];
@@ -201,6 +203,7 @@ pub fn settings(view: &View, ui: &mut UiContext, page: &SettingsPage) -> WidgetR
 				match page.section {
 					Section::Account => content.account(ui),
 					Section::Voice => content.voice(ui),
+					Section::Screen => content.screen(ui),
 					Section::Notifications => content.notifications(ui),
 					Section::Appearance => content.appearance(ui),
 				}
@@ -397,20 +400,34 @@ impl Content<'_> {
 		is_on != (row.l_clicked() && !switch.l_clicked())
 	}
 
-	/// A number in percent that can be dragged.
 	fn volume(&self, ui: &mut UiContext, key: WidgetKey, name: &str, value: u32) -> u32 {
+		self.number(ui, key, name, value, (0, MAX_VOLUME), 5, |value| format!("{value} %"))
+	}
+
+	/// A number that can be dragged.
+	#[allow(clippy::too_many_arguments)]
+	fn number(
+		&self,
+		ui: &mut UiContext,
+		key: WidgetKey,
+		name: &str,
+		value: u32,
+		range: (u32, u32),
+		step: u32,
+		show: impl Fn(u32) -> String,
+	) -> u32 {
 		let theme = self.theme();
 		let mut value = value;
 		let group = (ui.build_widget(key))
 			.size_wh(FILL, HUG_ROUND)
 			.flex_col(SPACING_1)
 			.build();
-		let slider = slider(ui, theme, wk!([key]), self.width, &mut value, (0, MAX_VOLUME), 5);
+		let slider = slider(ui, theme, wk!([key]), self.width, &mut value, range, step);
 		let labels = ui.build_widget(wk!([key])).size_wh(FILL, HUG_ROUND).build();
 		let tp = theme.tp_regular(FONT_SIZE_SM);
 		let name = ui.label(wk!([key]), name, &tp).build();
 		ui.add_child(labels, name);
-		let number = (ui.label(wk!([key]), &format!("{value} %"), &tp.color(theme.text_tertiary)))
+		let number = (ui.label(wk!([key]), &show(value), &tp.color(theme.text_tertiary)))
 			.anchorigin(Anchor::CENTER_RIGHT)
 			.build();
 		ui.add_child(labels, number);
@@ -418,6 +435,44 @@ impl Content<'_> {
 		ui.add_child(group, slider);
 		ui.add_child(self.column, group);
 		value
+	}
+
+	/// A few choices next to each other. Returns the chosen one.
+	fn choices<T: Copy + PartialEq>(
+		&self,
+		ui: &mut UiContext,
+		key: WidgetKey,
+		name: &str,
+		choices: &[(T, &str)],
+		chosen: T,
+	) -> T {
+		let mut chosen = chosen;
+		let row = (ui.build_widget(key))
+			.size_wh(FILL, HUG_ROUND)
+			.flex_row(SPACING_2)
+			.build();
+		let count = choices.len() as f32;
+		let width = ((self.width - (count - 1.0) * SPACING_2) / count).floor();
+		let before = chosen;
+		for (i, (choice, label)) in choices.iter().enumerate() {
+			let style = match *choice == before {
+				true => ButtonStyle::Primary,
+				false => ButtonStyle::Secondary,
+			};
+			let button = (ButtonBuilder::new())
+				.style(style)
+				.size(ButtonSize::Small)
+				.width(fixed(width))
+				.label(Some(label))
+				.build(ui, self.theme(), wk!([key], i));
+			if button.l_clicked() {
+				chosen = *choice;
+			}
+			ui.add_child(row, button);
+		}
+		self.heading(ui, wk!([key]), name);
+		ui.add_child(self.column, row);
+		chosen
 	}
 
 	/// A list with the chosen one on top. The choices show up below it. Returns the one that was picked.
@@ -742,6 +797,58 @@ impl Content<'_> {
 			}
 		}
 		ui.add_child(self.column, area);
+	}
+
+	fn screen(&self, ui: &mut UiContext) {
+		let color = self.theme().text_tertiary;
+		let screen = &self.settings().screen;
+		self.title(ui, wk!(), &t!("settings.screen"));
+		self.note(ui, wk!(), &t!("settings.screen_about"), color);
+
+		let choices = [
+			(Codec::Vp8, "VP8"),
+			(Codec::Vp9, "VP9"),
+			(Codec::H264, "H.264"),
+			(Codec::Av1, "AV1"),
+		];
+		let codec = self.choices(ui, wk!(), &t!("settings.codec"), &choices, screen.codec);
+		self.change(|settings| settings.screen.codec = codec);
+		let about = match screen.codec {
+			Codec::Vp8 => t!("settings.vp8_about"),
+			Codec::Vp9 => t!("settings.vp9_about"),
+			Codec::H264 => t!("settings.h264_about"),
+			Codec::Av1 => t!("settings.av1_about"),
+		};
+		self.note(ui, wk!(), &about, color);
+
+		let original = t!("settings.original_size");
+		let choices = [
+			(Some(720), "720p"),
+			(Some(1080), "1080p"),
+			(Some(1440), "1440p"),
+			(None, &*original),
+		];
+		let max_height = self.choices(ui, wk!(), &t!("settings.resolution"), &choices, screen.max_height);
+		self.change(|settings| settings.screen.max_height = max_height);
+
+		let choices = [(5, "5"), (15, "15"), (30, "30"), (60, "60")];
+		let name = t!("settings.frame_rate");
+		let frames = self.choices(ui, wk!(), &name, &choices, screen.frames_per_second);
+		self.change(|settings| settings.screen.frames_per_second = frames);
+
+		let (text, motion) = (t!("settings.prefer_text"), t!("settings.prefer_motion"));
+		let choices = [(false, &*text), (true, &*motion)];
+		let is_motion = self.choices(ui, wk!(), &t!("settings.prefer"), &choices, screen.prefer_motion);
+		self.change(|settings| settings.screen.prefer_motion = is_motion);
+		self.note(ui, wk!(), &t!("settings.prefer_about"), color);
+
+		self.divider(ui, wk!());
+		let (range, show) = ((MIN_BITRATE, MAX_BITRATE), |kbits: u32| {
+			format!("{:.1} Mbit/s", f64::from(kbits) / 1000.0)
+		});
+		let bitrate = self.number(ui, wk!(), &t!("settings.bitrate"), screen.bitrate, range, 500, show);
+		self.change(|settings| settings.screen.bitrate = bitrate);
+		self.note(ui, wk!(), &t!("settings.bitrate_about"), color);
 	}
 
 	fn notifications(&self, ui: &mut UiContext) {

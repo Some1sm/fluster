@@ -3,7 +3,7 @@ name = "fluster"
 description = "A native desktop client for Fluxer."
 authors = ["Speykious", "Some1sm"]
 license = "AGPL-3.0"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 repository = "https://github.com/Some1sm/fluster"
 
@@ -99,6 +99,11 @@ let_and_return = "allow"
 # Let me create functions with more than 7 arguments in peace!
 too_many_arguments = "allow"
 
+
+# See the Readme.md in each of them for what is different.
+[patch.crates-io]
+livekit = { path = "vendor/livekit" }
+webrtc-sys = { path = "vendor/webrtc-sys" }
 
 # Make target file smaller by not generating debug symbols.
 # If somehow a problem occurs in a dependency, we can comment it out temporarily.

@@ -55,7 +55,7 @@ use tokio::{
 
 use crate::{
 	net::{Event, Events, Image},
-	settings::Settings,
+	settings::{Codec, Settings},
 };
 use audio::Audio;
 pub use audio::{Ringtone, SoundDevice, SoundTest, TestPhase};
@@ -67,11 +67,6 @@ mod capture;
 mod screen;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
-/// Screens are mostly text, which needs more than faces do.
-const SCREEN_ENCODING: VideoEncoding = VideoEncoding {
-	max_bitrate: 5_000_000,
-	max_framerate: 30.0,
-};
 
 /// A picture that someone sends.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -510,6 +505,11 @@ impl Call {
 
 	async fn change(&mut self, settings: Settings) {
 		let is_new_camera = settings.camera != self.settings.camera;
+		if let Some(sending) = &self.captures[1]
+			&& settings.screen != self.settings.screen
+		{
+			sending.capture.change(settings.screen.clone());
+		}
 		self.settings = settings;
 		if let Some(mut audio) = self.audio.take() {
 			audio.change(&self.settings.sound);
@@ -557,11 +557,7 @@ impl Call {
 		let slot = usize::from(is_screen);
 		if let Some(Sending { capture, track }) = self.captures[slot].take() {
 			drop(capture);
-			if let Some(track) = track {
-				if let Err(e) = self.room.local_participant().unpublish_track(&track).await {
-					tracing::warn!("Voice: could not take back a video: {e}");
-				}
-			}
+			self.unpublish(track).await;
 			self.output.frames.remove(&self.own_stream(is_screen));
 			self.output.announce_streams();
 		}
@@ -574,11 +570,19 @@ impl Call {
 			move |frame| output.show(&stream, frame)
 		};
 		let from = match is_screen {
-			true => Source::Screen,
+			true => Source::Screen(self.settings.screen.clone()),
 			false => Source::Camera(self.settings.camera.clone()),
 		};
 		let capture = Capture::start(from, self.captured.clone(), preview);
 		self.captures[slot] = Some(Sending { capture, track: None });
+	}
+
+	async fn unpublish(&self, track: Option<TrackSid>) {
+		if let Some(track) = track
+			&& let Err(e) = self.room.local_participant().unpublish_track(&track).await
+		{
+			tracing::warn!("Voice: could not take back a video: {e}");
+		}
 	}
 
 	fn own_stream(&self, is_screen: bool) -> StreamId {
@@ -593,20 +597,36 @@ impl Call {
 		let is_current = |sending: &Option<Sending>, id: u64| sending.as_ref().is_some_and(|s| s.capture.id == id);
 
 		match event {
-			CaptureEvent::Started { id, is_screen, source } => {
+			CaptureEvent::Started { id, screen, source } => {
+				let is_screen = screen.is_some();
 				let slot = usize::from(is_screen);
 				if !is_current(&self.captures[slot], id) {
 					return;
 				}
+				// The one with the old settings.
+				let old = self.captures[slot].as_mut().and_then(|sending| sending.track.take());
+				self.unpublish(old).await;
 				let name = if is_screen { "screen" } else { "camera" };
+				let is_encrypted = self.room.e2ee_manager().enabled();
 				let track = LocalVideoTrack::create_video_track(name, RtcVideoSource::Native(source));
 				let options = TrackPublishOptions {
 					source: match is_screen {
 						true => TrackSource::Screenshare,
 						false => TrackSource::Camera,
 					},
-					video_codec: VideoCodec::VP8,
-					video_encoding: is_screen.then_some(SCREEN_ENCODING),
+					video_codec: match screen.as_ref().map(|settings| settings.codec) {
+						Some(Codec::Vp8) | None => VideoCodec::VP8,
+						Some(Codec::Vp9) => VideoCodec::VP9,
+						// Encrypted, H.264 freezes every few seconds, and AV1 doesn't arrive at all.
+						Some(Codec::H264) if is_encrypted => VideoCodec::VP8,
+						Some(Codec::Av1) if is_encrypted => VideoCodec::VP9,
+						Some(Codec::H264) => VideoCodec::H264,
+						Some(Codec::Av1) => VideoCodec::AV1,
+					},
+					video_encoding: screen.map(|settings| VideoEncoding {
+						max_bitrate: u64::from(settings.bitrate) * 1000,
+						max_framerate: settings.frames_per_second.into(),
+					}),
 					simulcast: !is_screen,
 					..Default::default()
 				};

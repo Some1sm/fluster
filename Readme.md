@@ -13,7 +13,8 @@ Native, lightweight desktop client for [Fluxer](https://fluxer.app).
 
 This is a fork of [Speykious/fluster](https://github.com/Speykious/fluster). Speykious made the look, the
 login screen, the widgets and [uing](https://git.speykious.dev/Speykious/uing), the GUI framework that it all
-runs on. A copy of uing with a small change is in [vendor/uing](vendor/uing/Readme.md). This fork adds what was missing to use it as a chat client.
+runs on. This fork adds what was missing to use it as a chat client. Copies of uing and of two LiveKit libraries, with
+small changes, are in [vendor](vendor). Each one has a Readme.md that says what is different.
 
 > [!IMPORTANT]
 > The original is made by a human, without any AI. **This fork is not**: the networking, the chat screens and
@@ -34,7 +35,8 @@ runs on. A copy of uing with a small change is in [vendor/uing](vendor/uing/Read
   you can answer or decline a call right there.
 - **Search**, in one channel or in a whole community, and jumping to what you found.
 - **Settings**, behind the gear at the bottom left: your status, which microphone, speakers and camera to use and
-  how loud, noise and echo removal, what notifications show, and the zoom.
+  how loud, noise and echo removal, codec, resolution, frame rate and bitrate for screen sharing, what notifications
+  show, and the zoom.
 - Pictures, embeds, links, mentions, code blocks and spoilers.
 - Joining a community with an invite link.
 - Reconnecting by itself.
@@ -51,6 +53,8 @@ Calls:
 - They need a server that uses LiveKit. Fluxer's newer voice server and calls directly between two devices
   aren't supported. Fluster tells you when a channel needs the official app.
 - There are no volume controls for single people.
+- In encrypted calls, the screen is always shared with VP8 or VP9. H.264 and AV1 don't work reliably with the
+  encryption of LiveKit's library.
 - Screen sharing has no sound. On X11 it's always the first screen. On Wayland, your desktop asks which screen
   or window you want to share.
 

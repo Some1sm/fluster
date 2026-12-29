@@ -20,7 +20,7 @@
 
 use std::{
 	sync::{
-		Arc,
+		Arc, Mutex,
 		atomic::{AtomicBool, AtomicU64, Ordering},
 	},
 	time::{Duration, Instant},
@@ -32,18 +32,22 @@ use livekit::webrtc::{
 };
 use tokio::{runtime::Handle, sync::mpsc::UnboundedSender};
 
-use super::{camera, screen};
+use super::{camera, fit, screen};
+use crate::settings::ScreenSettings;
 
 pub const FRAMES_PER_SECOND: u32 = 30;
 /// Send the last picture again after this time, for everyone who joined since then. Screens can stay the same for
 /// minutes.
 const REPEAT_AFTER: Duration = Duration::from_millis(500);
+/// Wait until the person is done with changing the settings, because each change starts a new video.
+const CHANGE_AFTER: Duration = Duration::from_millis(600);
 
 pub enum CaptureEvent {
-	/// The first picture is there, so now we know how big they are.
+	/// The first picture is there, so now we know how big they are. This comes again if the settings change.
 	Started {
 		id: u64,
-		is_screen: bool,
+		/// Not for cameras.
+		screen: Option<ScreenSettings>,
 		source: NativeVideoSource,
 	},
 	/// There's no error if the person just didn't want to go on.
@@ -58,15 +62,24 @@ pub enum CaptureEvent {
 pub enum Source {
 	/// The one with this name, or the first one that works.
 	Camera(Option<String>),
-	Screen,
+	Screen(ScreenSettings),
 }
 
 pub struct Capture {
 	pub id: u64,
 	is_stopped: Arc<AtomicBool>,
+	new_settings: NewSettings,
 }
 
+/// What the thread didn't notice yet, and since when.
+type NewSettings = Arc<Mutex<Option<(Instant, ScreenSettings)>>>;
+
 impl Capture {
+	/// Go on with other settings, but with the same screen.
+	pub fn change(&self, settings: ScreenSettings) {
+		*self.new_settings.lock().unwrap() = Some((Instant::now(), settings));
+	}
+
 	/// Start to send pictures.
 	pub fn start(
 		from: Source,
@@ -101,17 +114,23 @@ impl Capture {
 		on_event: impl Fn(CaptureEvent) + Send + Sync + 'static,
 		preview: impl Fn(BoxVideoFrame) + Send + 'static,
 	) -> Self {
-		let is_screen = matches!(from, Source::Screen);
+		let screen = match &from {
+			Source::Screen(settings) => Some(settings.clone()),
+			Source::Camera(_) => None,
+		};
+		let is_screen = screen.is_some();
 		static COUNTER: AtomicU64 = AtomicU64::new(0);
 		let id = COUNTER.fetch_add(1, Ordering::Relaxed);
 		let is_stopped = Arc::new(AtomicBool::new(false));
+		let new_settings = NewSettings::default();
 
 		let on_event: Arc<OnEvent> = Arc::new(on_event);
 		let mut sink = Sink {
 			id,
-			is_screen,
+			screen,
 			is_sending: runtime.is_some(),
 			is_stopped: Arc::clone(&is_stopped),
+			new_settings: Arc::clone(&new_settings),
 			on_event: Arc::clone(&on_event),
 			preview: Box::new(preview),
 			source: None,
@@ -121,7 +140,7 @@ impl Capture {
 		let run = move || {
 			let _guard = runtime.as_ref().map(Handle::enter);
 			let result = match from {
-				Source::Screen => screen::capture(&mut sink),
+				Source::Screen(_) => screen::capture(&mut sink),
 				Source::Camera(name) => camera::capture(&mut sink, name.as_deref()),
 			};
 			on_event(CaptureEvent::Stopped {
@@ -133,7 +152,11 @@ impl Capture {
 		let name = if is_screen { "screen" } else { "camera" };
 		(std::thread::Builder::new().name(name.into()).spawn(run)).expect("cannot start a thread for pictures");
 
-		Self { id, is_stopped }
+		Self {
+			id,
+			is_stopped,
+			new_settings,
+		}
 	}
 }
 
@@ -148,15 +171,18 @@ type OnEvent = dyn Fn(CaptureEvent) + Send + Sync;
 /// Where the pictures go.
 pub struct Sink {
 	id: u64,
-	is_screen: bool,
+	/// Not for cameras.
+	screen: Option<ScreenSettings>,
 	/// Without this, it's only a preview.
 	is_sending: bool,
 	is_stopped: Arc<AtomicBool>,
+	new_settings: NewSettings,
 	on_event: Arc<OnEvent>,
 	preview: Box<dyn Fn(BoxVideoFrame) + Send>,
 	source: Option<NativeVideoSource>,
 	start: Instant,
-	last: Option<(Instant, VideoFrame<I420Buffer>)>,
+	/// The last picture of the screen, in its real size.
+	last: Option<(Instant, I420Buffer)>,
 }
 
 impl Sink {
@@ -165,60 +191,98 @@ impl Sink {
 	}
 
 	pub fn put(&mut self, buffer: I420Buffer) {
-		if !self.is_sending {
-			return (self.preview)(VideoFrame {
-				rotation: VideoRotation::VideoRotation0,
-				timestamp_us: 0,
-				buffer: Box::new(buffer),
-			});
+		if self.screen.is_some() {
+			self.last = Some((Instant::now(), buffer));
+			return self.send_screen();
 		}
 
+		if self.is_sending {
+			self.send(&buffer);
+		}
+		(self.preview)(VideoFrame {
+			rotation: VideoRotation::VideoRotation0,
+			timestamp_us: self.start.elapsed().as_micros() as i64,
+			buffer: Box::new(buffer),
+		});
+	}
+
+	/// How many pictures of the screen there should be in a second.
+	pub fn frames_per_second(&self) -> u32 {
+		(self.screen.as_ref()).map_or(FRAMES_PER_SECOND, |settings| settings.frames_per_second)
+	}
+
+	/// Between two pictures of the screen: use new settings, and send the last picture again if it's time for that.
+	pub fn between(&mut self) {
+		let mut new = self.new_settings.lock().unwrap();
+		let is_settled = new.as_ref().is_some_and(|(time, _)| time.elapsed() >= CHANGE_AFTER);
+		let settings = if is_settled { new.take() } else { None };
+		drop(new);
+
+		let is_changed = settings.is_some_and(|(_, settings)| {
+			let is_changed = self.screen.as_ref() != Some(&settings);
+			self.screen = Some(settings);
+			is_changed
+		});
+		if is_changed {
+			// The next picture starts a new video.
+			self.source = None;
+		}
+		let is_old = (self.last.as_ref()).is_some_and(|(time, _)| time.elapsed() >= REPEAT_AFTER);
+		if is_changed || is_old {
+			self.send_screen();
+		}
+	}
+
+	fn send_screen(&mut self) {
+		let (Some(settings), Some((time, mut picture))) = (&self.screen, self.last.take()) else {
+			return;
+		};
+		let size = (picture.width(), picture.height());
+		let (width, height) = match settings.max_height {
+			Some(max_height) => fit(size.0, size.1, max_height * 16 / 9, max_height),
+			None => size,
+		};
+		match (width, height) == size {
+			true => self.send(&picture),
+			false => {
+				let smaller = picture.scale(width as i32, height as i32);
+				self.send(&smaller);
+			}
+		}
+		let time = if time.elapsed() >= REPEAT_AFTER {
+			Instant::now()
+		} else {
+			time
+		};
+		self.last = Some((time, picture));
+	}
+
+	fn send(&mut self, buffer: &I420Buffer) {
 		let source = self.source.get_or_insert_with(|| {
 			let resolution = VideoResolution {
 				width: buffer.width(),
 				height: buffer.height(),
 			};
-			let source = NativeVideoSource::new(resolution, self.is_screen);
+			let is_sharp = (self.screen.as_ref()).is_some_and(|settings| !settings.prefer_motion);
+			let source = NativeVideoSource::new(resolution, is_sharp);
 			(self.on_event)(CaptureEvent::Started {
 				id: self.id,
-				is_screen: self.is_screen,
+				screen: self.screen.clone(),
 				source: source.clone(),
 			});
 			source
 		});
-
-		let frame = VideoFrame {
+		source.capture_frame(&VideoFrame {
 			rotation: VideoRotation::VideoRotation0,
 			timestamp_us: self.start.elapsed().as_micros() as i64,
 			buffer,
-		};
-		source.capture_frame(&frame);
-		if self.is_screen {
-			// A picture of the window that shows the picture of the window isn't useful.
-			self.last = Some((Instant::now(), frame));
-		} else {
-			(self.preview)(VideoFrame {
-				rotation: frame.rotation,
-				timestamp_us: frame.timestamp_us,
-				buffer: Box::new(frame.buffer),
-			});
-		}
-	}
-
-	pub fn repeat(&mut self) {
-		if let (Some(source), Some((time, frame))) = (&self.source, &mut self.last) {
-			if time.elapsed() >= REPEAT_AFTER {
-				*time = Instant::now();
-				frame.timestamp_us = self.start.elapsed().as_micros() as i64;
-				source.capture_frame(frame);
-			}
-		}
+		});
 	}
 }
 
 /// Wait until it's time for the next picture.
-pub fn wait_for_next(last: &mut Instant) {
-	let next = *last + Duration::from_secs(1) / FRAMES_PER_SECOND;
+pub fn wait_for_next(last: &mut Instant, frames_per_second: u32) {
+	let next = *last + Duration::from_secs(1) / frames_per_second;
 	std::thread::sleep(next.saturating_duration_since(Instant::now()));
 	*last = Instant::now().min(next + Duration::from_secs(1));
 }

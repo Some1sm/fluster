@@ -71,8 +71,8 @@ pub fn capture(sink: &mut Sink) -> Result<(), String> {
 				Err(CaptureError::Permanent) => return Err("the screen can't be captured".into()),
 			}
 		}
-		sink.repeat();
-		wait_for_next(&mut last);
+		sink.between();
+		wait_for_next(&mut last, sink.frames_per_second());
 	}
 	Ok(())
 }
@@ -97,9 +97,6 @@ fn to_i420(
 ) -> Option<livekit::webrtc::video_frame::I420Buffer> {
 	use livekit::webrtc::{native::yuv_helper::argb_to_i420, video_frame::I420Buffer};
 
-	const MAX_WIDTH: u32 = 1920;
-	const MAX_HEIGHT: u32 = 1080;
-
 	// The sides are even numbers, because colors only have half of the resolution.
 	let (width, height) = (frame.width() & !1, frame.height() & !1);
 	if width < 2 || height < 2 || frame.data().len() < frame.stride() as usize * height as usize {
@@ -111,10 +108,5 @@ fn to_i420(
 	let (y, u, v) = buffer.data_mut();
 	#[rustfmt::skip]
 	argb_to_i420(frame.data(), frame.stride(), y, stride_y, u, stride_u, v, stride_v, width, height);
-
-	let size = super::fit(width as u32, height as u32, MAX_WIDTH, MAX_HEIGHT);
-	if size != (width as u32, height as u32) {
-		buffer = buffer.scale(size.0 as i32, size.1 as i32);
-	}
 	Some(buffer)
 }

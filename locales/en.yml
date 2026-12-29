@@ -186,6 +186,23 @@ settings:
   gain: Adjust the volume automatically
   gain_about: Makes you louder when you speak softly, and the other way around.
 
+  screen: Screen sharing
+  screen_about: Changes also work while you are sharing. The picture is gone for a moment then.
+  codec: Codec
+  vp8_about: Works everywhere.
+  vp9_about: Sharper than VP8 with the same bitrate.
+  h264_about: The graphics card does the work if it can, which leaves more for games. Encrypted calls use VP8 instead.
+  av1_about: The best picture with a low bitrate. Older devices may not be able to show it. Encrypted calls use VP9 instead.
+  resolution: Resolution, at most
+  original_size: As it is
+  frame_rate: Pictures per second
+  prefer: Best for
+  prefer_text: Text and windows
+  prefer_motion: Videos and games
+  prefer_about: If the connection or the computer is too slow, the first one stays sharp, and the second one stays smooth.
+  bitrate: Bitrate, at most
+  bitrate_about: More looks better, but needs a faster upload. If the connection can't do it, it goes lower by itself.
+
   busy: Your status is "Do not disturb", so there are no notifications right now.
   messages: Show new messages
   messages_about: Only while you aren't looking at the conversation. Muted channels stay quiet.

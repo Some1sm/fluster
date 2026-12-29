@@ -30,6 +30,10 @@ pub const MIN_ZOOM: u32 = 70;
 pub const MAX_ZOOM: u32 = 160;
 /// Quiet microphones need more than what is there.
 pub const MAX_VOLUME: u32 = 200;
+/// For shared screens, in kilobits per second.
+pub const MIN_BITRATE: u32 = 500;
+pub const MAX_BITRATE: u32 = 20_000;
+pub const MAX_FRAMES_PER_SECOND: u32 = 60;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -38,6 +42,7 @@ pub struct Settings {
 	pub sound: SoundSettings,
 	/// The name of a camera. Nothing means the first one that works.
 	pub camera: Option<String>,
+	pub screen: ScreenSettings,
 	pub notifications: NotificationSettings,
 }
 
@@ -53,6 +58,29 @@ pub struct SoundSettings {
 	pub echo_cancellation: bool,
 	pub noise_suppression: bool,
 	pub automatic_gain: bool,
+}
+
+/// How the screen is shared.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScreenSettings {
+	pub codec: Codec,
+	/// The most lines that a picture has. Nothing means as many as the screen.
+	pub max_height: Option<u32>,
+	pub frames_per_second: u32,
+	/// At most, in kilobits per second.
+	pub bitrate: u32,
+	/// When the connection or the computer is too slow: stay smooth instead of sharp.
+	pub prefer_motion: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Codec {
+	Vp8,
+	Vp9,
+	H264,
+	Av1,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -71,6 +99,7 @@ impl Default for Settings {
 			zoom: 100,
 			sound: SoundSettings::default(),
 			camera: None,
+			screen: ScreenSettings::default(),
 			notifications: NotificationSettings::default(),
 		}
 	}
@@ -86,6 +115,20 @@ impl Default for SoundSettings {
 			echo_cancellation: true,
 			noise_suppression: true,
 			automatic_gain: true,
+		}
+	}
+}
+
+impl Default for ScreenSettings {
+	fn default() -> Self {
+		Self {
+			// Everything can show it, and it's not much work.
+			codec: Codec::Vp8,
+			max_height: Some(1080),
+			frames_per_second: 30,
+			// Screens are mostly text, which needs more than faces do.
+			bitrate: 5_000,
+			prefer_motion: false,
 		}
 	}
 }
@@ -127,6 +170,10 @@ fn load_from(path: &Path) -> Option<Settings> {
 	let sound = &mut settings.sound;
 	sound.microphone_volume = sound.microphone_volume.min(MAX_VOLUME);
 	sound.speaker_volume = sound.speaker_volume.min(MAX_VOLUME);
+	let screen = &mut settings.screen;
+	screen.max_height = screen.max_height.map(|height| height.max(240));
+	screen.frames_per_second = screen.frames_per_second.clamp(1, MAX_FRAMES_PER_SECOND);
+	screen.bitrate = screen.bitrate.clamp(MIN_BITRATE, MAX_BITRATE);
 	Some(settings)
 }
 
@@ -157,13 +204,26 @@ mod tests {
 		};
 		settings.sound.microphone = Some("alsa_input.usb".into());
 		settings.notifications.sound = false;
+		settings.screen.codec = Codec::H264;
+		settings.screen.max_height = None;
 		save_to(&path, &settings).unwrap();
 		assert_eq!(load_from(&path), Some(settings));
 
 		// Older files don't have everything, and newer ones can have more.
-		fs::write(&path, r#"{"zoom": 5000, "sound": {"speaker_volume": 999}, "later": 1}"#).unwrap();
+		fs::write(
+			&path,
+			r#"{"zoom": 5000, "sound": {"speaker_volume": 999}, "later": 1,
+			"screen": {"codec": "av1", "frames_per_second": 0, "bitrate": 1}}"#,
+		)
+		.unwrap();
 		let settings = load_from(&path).unwrap();
 		assert_eq!((settings.zoom, settings.sound.speaker_volume), (MAX_ZOOM, MAX_VOLUME));
+		let screen = &settings.screen;
+		assert_eq!(
+			(screen.codec, screen.frames_per_second, screen.bitrate),
+			(Codec::Av1, 1, MIN_BITRATE)
+		);
+		assert_eq!(screen.max_height, Some(1080));
 		assert!(settings.sound.noise_suppression && settings.notifications.messages);
 
 		fs::write(&path, "nonsense").unwrap();

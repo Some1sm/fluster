@@ -430,7 +430,9 @@ impl ChatState {
 	}
 
 	pub fn change_settings(&mut self, settings: Settings) {
-		let is_for_calls = settings.sound != self.settings.sound || settings.camera != self.settings.camera;
+		let now = &self.settings;
+		let is_for_calls =
+			settings.sound != now.sound || settings.camera != now.camera || settings.screen != now.screen;
 		if is_for_calls && let Some(engine) = &self.engine {
 			engine.send(VoiceCommand::Change(Box::new(settings.clone())));
 		}

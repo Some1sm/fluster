@@ -25,7 +25,7 @@ use std::time::Instant;
 
 use livekit::webrtc::video_frame::I420Buffer;
 
-use super::capture::{Sink, wait_for_next};
+use super::capture::{FRAMES_PER_SECOND, Sink, wait_for_next};
 
 const TEST: &str = "test";
 
@@ -78,7 +78,7 @@ fn capture_test_picture(sink: &mut Sink, is_other: bool) {
 		}
 		sink.put(buffer);
 		offset += 4;
-		wait_for_next(&mut last);
+		wait_for_next(&mut last, FRAMES_PER_SECOND);
 	}
 }
 
