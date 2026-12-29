@@ -53,7 +53,7 @@ use crate::{
 		api::SearchResults,
 		desktop::{DesktopKeys, ListenForKeys, Notification, NotificationAction},
 		new_nonce, open_in_browser,
-		types::{Emoji, Id, Message, Status, Update, channel_type, message_type},
+		types::{Channel, Emoji, Id, Message, Status, Update, channel_type, message_type},
 		upload::{MAX_FILES, Upload},
 	},
 	settings::{KeyAction, Settings},
@@ -76,6 +76,8 @@ pub use settings::{BotAction, Bots, Section, SettingsPage, zoom_in, zoom_out};
 mod person;
 mod share;
 mod sidebar;
+mod threads;
+pub use threads::thread_key;
 mod voice;
 
 /// The server shows "is typing" for 10 seconds.
@@ -129,6 +131,17 @@ pub enum Action {
 	TestCamera(bool),
 	TestNotification,
 	Bots(BotAction),
+
+	/// Show the threads of this channel, or hide them.
+	ToggleThreads(Id),
+	/// Start one, about a message if there is one.
+	NewThread(Id, Option<Id>),
+	CreateThread,
+	/// Join a thread, or leave it.
+	JoinThread(Id, bool),
+	LoadOldThreads,
+	/// Show or hide what people write in a voice channel.
+	ToggleVoiceChat,
 
 	OpenSearch,
 	CloseSearch,
@@ -233,6 +246,9 @@ pub struct ChatState {
 	/// Channels that the desktop shows a notification for.
 	notified: HashSet<Id>,
 
+	threads: Option<threads::Threads>,
+	focus_thread: bool,
+
 	search: Option<search::Search>,
 	/// Counts the searches.
 	last_search: u64,
@@ -268,10 +284,12 @@ pub struct ChatState {
 	pub composer_key: Option<WidgetKeyHash>,
 	pub invite_key: Option<WidgetKeyHash>,
 	pub search_key: Option<WidgetKeyHash>,
+	pub thread_key: Option<WidgetKeyHash>,
 	pub submit_search: bool,
 	pub cancel_search: bool,
 	pub submit: bool,
 	pub submit_invite: bool,
+	pub submit_thread: bool,
 	/// Enter was pressed in a text field of the settings.
 	pub submit_setting: bool,
 	pub cancel: bool,
@@ -279,6 +297,8 @@ pub struct ChatState {
 	pub typed: bool,
 	/// Put this into the composer and move the cursor there.
 	compose: Option<String>,
+	/// Another channel was opened just now.
+	is_newly_open: bool,
 
 	/// Changes to start over at the bottom of the message list.
 	generation: u64,
@@ -309,6 +329,13 @@ impl<'a> View<'a> {
 		}
 	}
 
+	/// The list of threads next to a channel, and that channel. A forum shows its own in the middle.
+	fn shown_threads(&self) -> Option<(&'a threads::Threads, &'a Channel)> {
+		let threads = self.chat.threads.as_ref()?;
+		let parent = self.store.channel(threads.parent)?;
+		(self.chat.channel != Some(parent.id) || !parent.is_forum()).then_some((threads, parent))
+	}
+
 	fn names(&self) -> StoreNames<'a> {
 		StoreNames {
 			store: self.store,
@@ -332,6 +359,7 @@ pub fn chat(state: &mut SceneState, ui: &mut UiContext) -> WidgetReaction {
 
 	let mut composer = None;
 	let mut search_input = None;
+	let mut thread_input = None;
 	let window_frame = (ui.build_widget(wk!()))
 		.color(view.theme.background_secondary)
 		.size_fill()
@@ -366,6 +394,12 @@ pub fn chat(state: &mut SceneState, ui: &mut UiContext) -> WidgetReaction {
 					let stage = voice::stage(&view, ui, channel, FILL);
 					ui.add_child(main, stage);
 				}
+				Some(channel) if channel.is_forum() => {
+					let header = messages::header(&view, ui, channel);
+					ui.add_child(main, header);
+					let list = threads::forum(&view, ui, channel);
+					ui.add_child(main, list);
+				}
 				Some(channel) => {
 					let header = messages::header(&view, ui, channel);
 					ui.add_child(main, header);
@@ -390,11 +424,24 @@ pub fn chat(state: &mut SceneState, ui: &mut UiContext) -> WidgetReaction {
 			let panel = search::panel(&view, ui, search);
 			ui.add_child(window_frame, panel);
 			search_input = ui.widgets.get_id_from_key_hash(search_key().hash());
+		} else if let Some((threads, parent)) = view.shown_threads() {
+			let panel = threads::panel(&view, ui, threads, parent);
+			ui.add_child(window_frame, panel);
+			thread_input = ui.widgets.get_id_from_key_hash(thread_key().hash());
+		} else if let Some(channel) = view.chat.channel.and_then(|id| view.store.channel(id))
+			&& channel.is_voice()
+			&& view.chat.shows_messages(channel)
+		{
+			let (panel, input) = voice::chat_panel(&view, ui, channel);
+			ui.add_child(window_frame, panel);
+			composer = Some(input);
 		} else if view.chat.settings.show_members
 			&& let Some(guild) = view.chat.guild.and_then(|id| view.store.guild(id))
-			&& let Some(channel) = view.chat.channel
+			&& let Some(channel) = view.chat.channel.and_then(|id| view.store.channel(id))
+			// There, it would show people who have nothing to do with the thread.
+			&& !channel.is_thread()
 		{
-			let panel = members::panel(&view, ui, guild, channel);
+			let panel = members::panel(&view, ui, guild, channel.id);
 			ui.add_child(window_frame, panel);
 		}
 	}
@@ -421,6 +468,7 @@ pub fn chat(state: &mut SceneState, ui: &mut UiContext) -> WidgetReaction {
 	// Keys only count once.
 	chat.submit = false;
 	chat.submit_invite = false;
+	chat.submit_thread = false;
 	chat.submit_setting = false;
 	chat.submit_search = false;
 	chat.cancel_search = false;
@@ -428,6 +476,10 @@ pub fn chat(state: &mut SceneState, ui: &mut UiContext) -> WidgetReaction {
 	chat.edit_last = false;
 	chat.typed = false;
 	chat.format = None;
+	if composer.is_none() && chat.channel.is_some() && chat.compose.is_none() {
+		// Something else has its place now. What was typed waits until it's back.
+		chat.compose = chat.composer_text(ui).map(str::to_owned);
+	}
 	chat.composer_key = composer.map(|(key, _)| key.hash());
 	if let (Some((_, id)), Some(text)) = (composer, &chat.compose) {
 		ui.focus_on(Some(id));
@@ -438,11 +490,21 @@ pub fn chat(state: &mut SceneState, ui: &mut UiContext) -> WidgetReaction {
 			true => ui.on_text_input_action(TextInputAction::DeleteLeftChar, false, "", None),
 			false => ui.on_text_input_action(TextInputAction::Commit, false, text, None),
 		};
+		let is_voice = (chat.channel.and_then(|id| store.channel(id))).is_some_and(Channel::is_voice);
+		if chat.is_newly_open && is_voice && text.is_empty() {
+			// In a call, keys are for other things until someone wants to write.
+			ui.focus_on(None);
+		}
+		chat.is_newly_open = false;
 		chat.compose = None;
 	}
 	if chat.focus_search && search_input.is_some() {
 		ui.focus_on(search_input);
 		chat.focus_search = false;
+	}
+	if chat.focus_thread && thread_input.is_some() {
+		ui.focus_on(thread_input);
+		chat.focus_thread = false;
 	}
 
 	if !actions.is_empty() {
@@ -519,6 +581,9 @@ impl ChatState {
 		}
 		if self.channel.is_some_and(|id| store.channel(id).is_none()) {
 			self.channel = None;
+		}
+		if (self.threads.as_ref()).is_some_and(|threads| store.channel(threads.parent).is_none()) {
+			self.threads = None;
 		}
 
 		let mouse = ui.mouse().pos;
@@ -732,9 +797,17 @@ impl ChatState {
 		self.ringing = ringing;
 	}
 
+	/// Whether the messages of the open channel are on the screen. In voice channels, they share their place.
+	fn shows_messages(&self, channel: &Channel) -> bool {
+		channel.is_text()
+			|| (channel.is_voice() && self.settings.show_voice_chat && self.search.is_none() && self.threads.is_none())
+	}
+
 	/// Tell the desktop about a new message, unless the person is looking at it already.
 	pub fn notify(&mut self, message: &Message, store: &Store, net: &NetHandle, is_window_focused: bool) {
-		let is_shown = self.settings_page.is_none() && self.channel == Some(message.channel_id);
+		let is_shown = self.settings_page.is_none()
+			&& self.channel == Some(message.channel_id)
+			&& (store.channel(message.channel_id)).is_some_and(|channel| self.shows_messages(channel));
 		let is_seen = is_window_focused && is_shown && store.context.is_none();
 		// A call that rings has its own notification.
 		let is_ringing = message.kind == message_type::CALL && self.ringing == Some(message.channel_id);
@@ -751,7 +824,10 @@ impl ChatState {
 			false => store.user_name(channel.guild_id, message.author.id),
 		};
 		let place = match channel.guild_id.and_then(|id| store.guild(id)) {
-			Some(guild) => Some(format!("#{}, {}", store.channel_name(channel), guild.name)),
+			Some(guild) => {
+				let hash = if has_hash(channel.kind) { "#" } else { "" };
+				Some(format!("{hash}{}, {}", store.channel_name(channel), guild.name))
+			}
 			None if channel.kind == channel_type::GROUP_DM => Some(store.channel_name(channel)),
 			None => None,
 		};
@@ -818,7 +894,71 @@ impl ChatState {
 		}
 	}
 
+	fn open_threads(&mut self, parent: Id, about: Option<Id>, net: &NetHandle) {
+		self.close_search(net);
+		let threads = self.threads.take().filter(|threads| threads.parent == parent);
+		let mut threads = threads.unwrap_or_else(|| threads::Threads::new(parent));
+		threads.about = about;
+		self.threads = Some(threads);
+	}
+
+	fn create_thread(&mut self, store: &Store, net: &NetHandle, ui: &UiContext) {
+		let Some(threads) = &mut self.threads else { return };
+		let name = self.thread_key.and_then(|key| ui.get_text_input_content(key));
+		let name = name.unwrap_or_default().trim().to_owned();
+		if let Some(parent) = store.channel(threads.parent)
+			&& !name.is_empty()
+			&& !threads.is_creating
+		{
+			threads.is_creating = true;
+			net.send(Command::CreateThread {
+				parent: Box::new(parent.clone()),
+				message: threads.about,
+				name,
+			});
+		}
+	}
+
+	pub fn on_thread_created(
+		&mut self,
+		result: Result<Box<Channel>, String>,
+		store: &mut Store,
+		net: &NetHandle,
+		ui: &UiContext,
+	) {
+		if let Some(threads) = &mut self.threads {
+			threads.is_creating = false;
+		}
+		match result {
+			Ok(thread) => {
+				// The name was used, and the thread has the place of the list now.
+				self.threads = None;
+				let id = thread.id;
+				store.add_threads(self.guild, vec![*thread]);
+				self.open_channel(id, store, ui);
+			}
+			Err(error) => self.show_toast(t!("threads.not_created", error => error).into_owned(), net),
+		}
+	}
+
+	pub fn on_old_threads(&mut self, parent: Id, result: Result<(Vec<Channel>, bool), String>, store: &mut Store) {
+		let result = result.map(|(threads, has_more)| {
+			let oldest = threads
+				.last()
+				.and_then(|thread| thread.thread_metadata.as_ref()?.archive_timestamp);
+			store.add_threads(store.channel(parent).and_then(|c| c.guild_id), threads);
+			oldest.filter(|_| has_more)
+		});
+		if let Some(threads) = self.threads.as_mut().filter(|threads| threads.parent == parent) {
+			threads.old = match result {
+				Ok(before) => threads::Old::Loaded { before },
+				Err(e) => threads::Old::Failed(e),
+			};
+		}
+	}
+
 	pub fn open_search(&mut self) {
+		self.threads = None;
 		self.search.get_or_insert_default();
 		self.focus_search = true;
 	}
@@ -889,6 +1029,13 @@ impl ChatState {
 				}
 			}
 			Update::MessageSet(message) => self.forget_size(message.id),
+			// A message has the same number as the thread that was started from it.
+			Update::ChannelsSet(channels) => {
+				for thread in channels.iter().filter(|c| c.is_thread()) {
+					self.forget_size(thread.id);
+				}
+			}
+			Update::ChannelDelete(channel) => self.forget_size(channel.id),
 			Update::ReactionAdd { message_id, .. }
 			| Update::ReactionRemove { message_id, .. }
 			| Update::ReactionsClear { message_id, .. } => self.forget_size(*message_id),
@@ -911,13 +1058,22 @@ impl ChatState {
 			return;
 		}
 		self.leave_channel(store, ui);
-		let guild = store.channel(channel).and_then(|c| c.guild_id);
+		let new = store.channel(channel);
+		let guild = new.and_then(|c| c.guild_id);
+		let is_forum = new.is_some_and(Channel::is_forum);
+		// The list stays while going from one thread to the next.
+		let parent = new.filter(|c| c.is_thread()).and_then(|c| c.parent_id);
+		(self.threads).take_if(|threads| threads.parent != channel && Some(threads.parent) != parent);
+		if is_forum {
+			self.threads.get_or_insert_with(|| threads::Threads::new(channel));
+		}
 		// What was found belongs to another place.
 		if guild.is_none() || guild != self.guild {
 			self.search = None;
 		}
 		self.guild = guild;
 		self.channel = Some(channel);
+		self.is_newly_open = true;
 		self.last_channels.insert(guild, channel);
 		self.compose = Some(self.drafts.remove(&channel).unwrap_or_default());
 	}
@@ -1009,8 +1165,19 @@ impl ChatState {
 
 	/// Load the messages of the open channel, and the members that wrote them.
 	fn load_what_is_shown(&mut self, store: &mut Store, net: &NetHandle) {
+		if store.is_ready
+			&& let Some(threads) = &mut self.threads
+			&& let threads::Old::Wanted { before } = threads.old
+		{
+			threads.old = threads::Old::Loading;
+			net.send(Command::LoadOldThreads {
+				parent: threads.parent,
+				before,
+			});
+		}
+
 		let Some(channel) = self.channel else { return };
-		if !store.is_ready || !store.channel(channel).is_some_and(|c| c.is_text()) {
+		if !store.is_ready || !store.channel(channel).is_some_and(|c| self.shows_messages(c)) {
 			return;
 		}
 
@@ -1182,6 +1349,26 @@ impl ChatState {
 				has_sound: self.settings.notifications.sound,
 			})),
 
+			Action::ToggleThreads(parent) => match self.threads.take() {
+				Some(threads) if threads.parent == parent && self.search.is_none() => {}
+				_ => self.open_threads(parent, None, net),
+			},
+			Action::NewThread(parent, about) => {
+				self.open_threads(parent, about, net);
+				self.focus_thread = true;
+			}
+			Action::CreateThread => self.create_thread(store, net, ui),
+			Action::JoinThread(thread, join) => net.send(Command::JoinThread { thread, join }),
+			Action::LoadOldThreads => {
+				if let Some(threads) = &mut self.threads {
+					threads.load_more();
+				}
+			}
+			Action::ToggleVoiceChat => {
+				let is_shown = (self.channel.and_then(|id| store.channel(id))).is_some_and(|c| self.shows_messages(c));
+				self.show_voice_chat(!is_shown, net);
+			}
+
 			Action::OpenSearch => self.open_search(),
 			Action::CloseSearch => self.close_search(net),
 			Action::SubmitSearch => self.submit_search(store, net, ui),
@@ -1203,7 +1390,13 @@ impl ChatState {
 			Action::OpenMessage(channel, message) => {
 				let search = self.search.take();
 				self.open_channel(channel, store, ui);
-				self.search = search;
+				if store.channel(channel).is_some_and(Channel::is_voice) {
+					// There's only one place for both.
+					net.send(Command::StopSearch);
+					self.show_voice_chat(true, net);
+				} else {
+					self.search = search;
+				}
 				self.jump_to_latest(store);
 				if self.channel == Some(channel) {
 					store.open_context(channel, message);
@@ -1392,9 +1585,20 @@ impl ChatState {
 			}
 			Action::ToggleMembers => {
 				let mut settings = self.settings.clone();
-				// The search takes their place, so they aren't visible while it's open.
-				settings.show_members = self.search.is_some() || !settings.show_members;
+				// Other things take their place, and they aren't visible while one of those is open.
+				let is_voice = self
+					.channel
+					.and_then(|id| store.channel(id))
+					.is_some_and(Channel::is_voice);
+				let is_hidden =
+					self.search.is_some() || self.threads.is_some() || (is_voice && settings.show_voice_chat);
+				if is_voice {
+					self.show_voice_chat(false, net);
+				}
+				settings.show_members = is_hidden || !settings.show_members;
+				settings.show_voice_chat = self.settings.show_voice_chat;
 				self.close_search(net);
+				self.threads = None;
 				self.change_settings(settings);
 			}
 			Action::ToggleConnection => self.show_connection = !self.show_connection,
@@ -1450,6 +1654,16 @@ impl ChatState {
 				}
 			}
 		}
+	}
+
+	fn show_voice_chat(&mut self, show: bool, net: &NetHandle) {
+		if show {
+			self.close_search(net);
+			self.threads = None;
+		}
+		let mut settings = self.settings.clone();
+		settings.show_voice_chat = show;
+		self.change_settings(settings);
 	}
 
 	fn jump_to_latest(&mut self, store: &mut Store) {

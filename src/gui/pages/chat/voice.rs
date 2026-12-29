@@ -29,7 +29,7 @@ use uing::{
 };
 use winit::window::CursorIcon;
 
-use super::{Action, View, sidebar::user_avatar};
+use super::{Action, View, composer, messages, sidebar::user_avatar};
 use crate::gui::components::label::Label;
 use crate::{
 	call::{Call, Phase, Problem},
@@ -469,6 +469,30 @@ struct Tile<'a> {
 }
 
 /// Everyone in a voice channel or a call.
+/// How wide the messages next to a call are.
+pub const CHAT_WIDTH: f32 = 400.0;
+
+/// What people write in a voice channel. Also returns the text input in it, like [`composer::composer`].
+pub fn chat_panel(view: &View, ui: &mut UiContext, channel: &Channel) -> (WidgetReaction, (WidgetKey, uing::WidgetId)) {
+	let theme = view.theme;
+	let panel = (ui.build_widget(wk!()))
+		.size_wh(fixed(CHAT_WIDTH), FILL)
+		.flex_col(0.0)
+		.color(theme.background_secondary_lighter)
+		.border(
+			theme.background_modifier_accent,
+			Vec4::new(0.0, 0.0, 0.0, 1.0),
+			Vec4::ZERO,
+		)
+		.clip_content()
+		.build();
+	let list = messages::message_list(view, ui, channel);
+	ui.add_child(panel, list);
+	let (footer, input) = composer::composer(view, ui, channel);
+	ui.add_child(panel, footer);
+	(panel, input)
+}
+
 pub fn stage(view: &View, ui: &mut UiContext, channel: &Channel, height: WidgetDim) -> WidgetReaction {
 	let theme = view.theme;
 	let call = (view.chat.calls.current.as_ref()).filter(|call| call.channel == channel.id);

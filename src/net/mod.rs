@@ -129,6 +129,23 @@ pub enum Command {
 	ChangeFriendship(Id, Friendship),
 	AcceptInvite(String),
 
+	/// In this channel, and about this message if there is one.
+	CreateThread {
+		parent: Box<Channel>,
+		message: Option<Id>,
+		name: String,
+	},
+	/// Or leave it.
+	JoinThread {
+		thread: Id,
+		join: bool,
+	},
+	/// The ones that were archived before this.
+	LoadOldThreads {
+		parent: Id,
+		before: Option<jiff::Timestamp>,
+	},
+
 	/// All of these are answered with a [`BotAnswer`].
 	LoadBots,
 	CreateBot(String),
@@ -251,6 +268,12 @@ pub enum Event {
 	/// Something about a call. The number says which connection it comes from.
 	Voice(u64, VoiceEvent),
 	DmOpened(Channel),
+	ThreadCreated(Result<Box<Channel>, String>),
+	/// The second one says whether there are more.
+	OldThreads {
+		parent: Id,
+		result: Result<(Vec<Channel>, bool), String>,
+	},
 	InviteAccepted,
 	Image {
 		url: String,
@@ -841,6 +864,23 @@ impl Online {
 				if let Err(e) = api.change_relationship(user, change).await {
 					report(&events, "That didn't work", e);
 				}
+			})),
+			Command::CreateThread { parent, message, name } => drop(tokio::spawn(async move {
+				let result = api.create_thread(&parent, message, &name).await;
+				events.send(Event::ThreadCreated(result.map(Box::new).map_err(|e| e.to_string())));
+			})),
+			Command::JoinThread { thread, join } => drop(tokio::spawn(async move {
+				// If it works, the gateway tells us what is different now.
+				if let Err(e) = api.join_thread(thread, join).await {
+					report(&events, "That didn't work", e);
+				}
+			})),
+			Command::LoadOldThreads { parent, before } => drop(tokio::spawn(async move {
+				let result = api.archived_threads(parent, before).await;
+				events.send(Event::OldThreads {
+					parent,
+					result: result.map_err(|e| e.to_string()),
+				});
 			})),
 			Command::AcceptInvite(code) => drop(tokio::spawn(async move {
 				match api.accept_invite(&code).await {

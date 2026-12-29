@@ -127,10 +127,11 @@ pub fn header(view: &View, ui: &mut UiContext, channel: &Channel) -> WidgetReact
 			.flex_row(SPACING_2)
 			.center_left()
 			.build();
-		if has_hash(channel.kind) || channel.is_voice() {
-			let icon = match channel.is_voice() {
-				true => PhosphorIcon::SpeakerHigh,
-				false => PhosphorIcon::Hash,
+		if has_hash(channel.kind) || channel.is_voice() || channel.is_thread() || channel.is_forum() {
+			let icon = match () {
+				_ if channel.is_voice() => PhosphorIcon::SpeakerHigh,
+				_ if has_hash(channel.kind) => PhosphorIcon::Hash,
+				_ => PhosphorIcon::Chats,
 			};
 			let icon = phosphor_icon(ui, wk!(), icon, 20.0, theme.text_tertiary)
 				.center()
@@ -141,6 +142,21 @@ pub fn header(view: &View, ui: &mut UiContext, channel: &Channel) -> WidgetReact
 		let tp = theme.tp_regular(FONT_SIZE_MD).font_weight(FontWeight::SEMI_BOLD);
 		let name = ui.label(wk!(), &view.store.channel_name(channel), &tp).center().build();
 		ui.add_child(row, name);
+
+		let parent = channel.parent_id.filter(|_| channel.is_thread());
+		if let Some(parent) = parent.and_then(|id| view.store.channel(id)) {
+			let hash = if has_hash(parent.kind) { "#" } else { "" };
+			let label = t!("threads.in", name => format!("{hash}{}", view.store.channel_name(parent)));
+			let back = (ButtonBuilder::new())
+				.style(ButtonStyle::GhostMuted)
+				.size(ButtonSize::Small)
+				.label(Some(&label))
+				.build(ui, theme, wk!());
+			if back.l_clicked() {
+				view.act(Action::OpenChannel(parent.id));
+			}
+			ui.add_child(row, back);
+		}
 
 		if let Some(topic) = channel.topic.as_ref().filter(|topic| !topic.is_empty()) {
 			let tp = theme.tp_regular(FONT_SIZE_SM).color(theme.text_tertiary);
@@ -157,9 +173,30 @@ pub fn header(view: &View, ui: &mut UiContext, channel: &Channel) -> WidgetReact
 			.color(theme.background_secondary_lighter)
 			.center_right()
 			.build();
-		let tool = |ui: &mut UiContext, key: WidgetKey, icon: PhosphorIcon, action: Action| {
+		if channel.is_thread() {
+			let is_in = channel.member.is_some();
+			let label = if is_in { t!("threads.leave") } else { t!("threads.join") };
 			let button = (ButtonBuilder::new())
-				.style(ButtonStyle::GhostMuted)
+				.style(if is_in {
+					ButtonStyle::Secondary
+				} else {
+					ButtonStyle::Primary
+				})
+				.size(ButtonSize::Small)
+				.label(Some(&label))
+				.anchorigin(uing::Anchor::CENTER)
+				.build(ui, theme, wk!());
+			if button.l_clicked() {
+				view.act(Action::JoinThread(channel.id, !is_in));
+			}
+			// Nobody can join an archived one, but writing something in it brings it back.
+			if is_in || !channel.is_archived() {
+				ui.add_child(buttons, button);
+			}
+		}
+		let tool = |ui: &mut UiContext, key: WidgetKey, icon: PhosphorIcon, style: ButtonStyle, action: Action| {
+			let button = (ButtonBuilder::new())
+				.style(style)
 				.size(ButtonSize::Small)
 				.icon_start(Some(icon))
 				.build(ui, theme, key);
@@ -168,19 +205,45 @@ pub fn header(view: &View, ui: &mut UiContext, channel: &Channel) -> WidgetReact
 			}
 			ui.add_child(buttons, button);
 		};
+		let idle = ButtonStyle::GhostMuted;
 		let can_be_called = matches!(channel.kind, channel_type::DM | channel_type::GROUP_DM);
 		if can_be_called && !view.chat.calls.is_in(channel.id) {
-			tool(ui, wk!(), PhosphorIcon::Phone, Action::StartCall(channel.id));
+			tool(ui, wk!(), PhosphorIcon::Phone, idle, Action::StartCall(channel.id));
 		}
-		if channel.is_text() {
+		if channel.is_voice() {
+			let style = match () {
+				_ if view.chat.shows_messages(channel) => ButtonStyle::Secondary,
+				_ if view.store.is_unread(channel) => ButtonStyle::Primary,
+				_ => idle,
+			};
+			tool(ui, wk!(), PhosphorIcon::ChatCircle, style, Action::ToggleVoiceChat);
+		}
+		let with_threads = match channel.can_have_threads() {
+			true => Some(channel.id),
+			false => parent,
+		};
+		if let Some(with_threads) = with_threads {
+			let style = match view.shown_threads() {
+				Some(_) if view.chat.search.is_none() => ButtonStyle::Secondary,
+				_ => idle,
+			};
+			tool(
+				ui,
+				wk!(),
+				PhosphorIcon::Chats,
+				style,
+				Action::ToggleThreads(with_threads),
+			);
+		}
+		if channel.has_messages() {
 			let action = match view.chat.search {
 				Some(_) => Action::CloseSearch,
 				None => Action::OpenSearch,
 			};
-			tool(ui, wk!(), PhosphorIcon::MagnifyingGlass, action);
+			tool(ui, wk!(), PhosphorIcon::MagnifyingGlass, idle, action);
 		}
-		if channel.guild_id.is_some() {
-			tool(ui, wk!(), PhosphorIcon::Users, Action::ToggleMembers);
+		if channel.guild_id.is_some() && !channel.is_thread() {
+			tool(ui, wk!(), PhosphorIcon::Users, idle, Action::ToggleMembers);
 		}
 		ui.add_child(header, buttons);
 	}
@@ -438,6 +501,10 @@ fn message_row(
 	let theme = view.theme;
 	let me = view.store.me.id;
 	let is_mine = message.author.id == me;
+	let copy = starter_copy(message);
+	let is_copy = copy.is_some();
+	let message = copy.as_ref().unwrap_or(message);
+	let thread = view.store.thread_at(message).filter(|_| !is_copy);
 
 	let row = ui.build_widget(key).size_wh(FILL, HUG_ROUND).flex_col(0.0).build();
 
@@ -469,12 +536,17 @@ fn message_row(
 		let line = (ui.build_widget(wk!([key])))
 			.size_wh(FILL, HUG_ROUND)
 			.pad_trbl(0.0, SPACING_4, 0.0, TEXT_INDENT)
+			.flex_col(SPACING_1)
 			.build();
 		let name = view.store.user_name(view.chat.guild, message.author.id);
 		let text = format!("{}  ·  {}", system_text(message, name), text::message_time(time, now));
 		let tp = theme.tp_regular(FONT_SIZE_SM).color(theme.text_tertiary).multiline();
 		let text = ui.label(wk!([key]), &text, &tp).size_wh(FILL, HUG_ROUND).build();
 		ui.add_child(line, text);
+		if let Some(thread) = thread {
+			let chip = thread_chip(view, ui, wk!([key]), thread);
+			ui.add_child(line, chip);
+		}
 		ui.add_child(body, line);
 		ui.add_child(row, body);
 		return row;
@@ -545,16 +617,67 @@ fn message_row(
 			let reactions = reactions(view, ui, wk!([key]), message);
 			ui.add_child(content, reactions);
 		}
+		if let Some(thread) = thread {
+			let chip = thread_chip(view, ui, wk!([key]), thread);
+			ui.add_child(content, chip);
+		}
 	}
 	ui.add_child(body, content);
 
-	if is_hovered || view.chat.confirm_delete == Some(message.id) {
-		let toolbar = toolbar(view, ui, wk!([key]), message, is_mine);
+	if (is_hovered || view.chat.confirm_delete == Some(message.id)) && !is_copy {
+		let toolbar = toolbar(view, ui, wk!([key]), message, is_mine, thread.is_none());
 		ui.add_child(body, toolbar);
 	}
 
 	ui.add_child(row, body);
 	row
+}
+
+/// A thread starts with the message that it's about. The real one is somewhere else, so nothing can be done with this.
+fn starter_copy(message: &Message) -> Option<Message> {
+	let original = (message.referenced_message.as_ref()).filter(|_| message.kind == message_type::THREAD_STARTER)?;
+	Some(Message {
+		kind: message_type::DEFAULT,
+		author: original.author.clone(),
+		content: original.content.clone(),
+		attachments: original.attachments.clone(),
+		embeds: original.embeds.clone(),
+		..message.clone()
+	})
+}
+
+/// Opens the thread that belongs to a message.
+fn thread_chip(view: &View, ui: &mut UiContext, key: WidgetKey, thread: &Channel) -> WidgetReaction {
+	let theme = view.theme;
+	let colors = ButtonColors {
+		regular: (theme.background_secondary, theme.background_modifier_accent),
+		hovered: (theme.background_tertiary, theme.text_tertiary),
+		pressed: (theme.background_tertiary, theme.brand_primary),
+	};
+	let chip = (ui.btn_box(key, colors))
+		.size_wh(HUG_ROUND, fixed(30.0))
+		.pad_hv(SPACING_3, 0.0)
+		.flex_row(SPACING_2)
+		.border_width(Vec4::ONE)
+		.border_radius(Vec4::splat(RADIUS_MD))
+		.clip_content()
+		.build();
+	let icon = phosphor_icon(ui, wk!([key]), PhosphorIcon::Chats, 15.0, theme.text_secondary)
+		.center()
+		.build();
+	ui.add_child(chip, icon);
+	let tp = theme.tp_regular(FONT_SIZE_SM).font_weight(FontWeight::SEMI_BOLD);
+	let name = view.store.channel_name(thread);
+	let name = ui.label(wk!([key]), &name, &tp).not_selectable().center().build();
+	ui.add_child(chip, name);
+	let tp = theme.tp_regular(FONT_SIZE_XS).color(theme.text_tertiary);
+	let count = super::threads::count(thread);
+	let count = ui.label(wk!([key]), &count, &tp).not_selectable().center().build();
+	ui.add_child(chip, count);
+	if chip.l_clicked() {
+		view.act(Action::OpenChannel(thread.id));
+	}
+	chip
 }
 
 fn date_divider(view: &View, ui: &mut UiContext, key: WidgetKey, time: &Zoned) -> WidgetReaction {
@@ -788,7 +911,8 @@ fn picture(
 	proxy_url: &str,
 	(width, height): (f64, f64),
 ) -> Option<WidgetReaction> {
-	let (width, height) = fit(width, height, MAX_IMAGE_SIZE.0, MAX_IMAGE_SIZE.1)?;
+	let max_width = MAX_IMAGE_SIZE.0.min(max_width(view).into());
+	let (width, height) = fit(width, height, max_width, MAX_IMAGE_SIZE.1)?;
 	let scale = ui.scale_factor().clamp(1.0, 2.0);
 	let url = thumbnail_url(proxy_url, (width * scale).round(), (height * scale).round());
 
@@ -801,6 +925,15 @@ fn picture(
 		Some(image) => picture.image(image).build(),
 		None => picture.color(view.theme.background_tertiary).build(),
 	})
+}
+
+/// There's less space next to a call.
+fn max_width(view: &View) -> f32 {
+	const REGULAR: f32 = 440.0;
+	match view.chat.channel.and_then(|id| view.store.channel(id)) {
+		Some(channel) if channel.is_voice() => super::voice::CHAT_WIDTH - TEXT_INDENT - 2.0 * SPACING_4,
+		_ => REGULAR,
+	}
 }
 
 fn embeds(view: &View, ui: &mut UiContext, key: WidgetKey, parent: WidgetId, embeds: &[Embed]) {
@@ -825,7 +958,7 @@ fn embeds(view: &View, ui: &mut UiContext, key: WidgetKey, parent: WidgetId, emb
 		let card = ui.build_widget(key).flex_col(SPACING_1_5);
 		let card = match is_only_picture {
 			true => card.size_hug_round(),
-			false => (card.size_wh(fixed(440.0), HUG_ROUND))
+			false => (card.size_wh(fixed(max_width(view)), HUG_ROUND))
 				.pad_hv(SPACING_4, SPACING_3)
 				.color(theme.background_secondary)
 				.border(accent, Vec4::new(0.0, 0.0, 0.0, 4.0), Vec4::splat(RADIUS_SM))
@@ -931,7 +1064,14 @@ fn reactions(view: &View, ui: &mut UiContext, key: WidgetKey, message: &Message)
 }
 
 /// What can be done with a message, shown while the mouse is on it.
-fn toolbar(view: &View, ui: &mut UiContext, key: WidgetKey, message: &Message, is_mine: bool) -> WidgetReaction {
+fn toolbar(
+	view: &View,
+	ui: &mut UiContext,
+	key: WidgetKey,
+	message: &Message,
+	is_mine: bool,
+	has_no_thread: bool,
+) -> WidgetReaction {
 	let theme = view.theme;
 	let holder = ui
 		.build_widget(key)
@@ -992,6 +1132,11 @@ fn toolbar(view: &View, ui: &mut UiContext, key: WidgetKey, message: &Message, i
 		None,
 		Action::Reply(id),
 	);
+	let can_have_threads = (view.store.channel(message.channel_id)).is_some_and(Channel::can_have_threads);
+	if can_have_threads && has_no_thread {
+		let action = Action::NewThread(message.channel_id, Some(id));
+		tool(ui, wk!([key]), Some(PhosphorIcon::Chats), None, action);
+	}
 	if is_mine {
 		tool(ui, wk!([key]), Some(PhosphorIcon::PencilSimple), None, Action::Edit(id));
 		match view.chat.confirm_delete == Some(id) {
@@ -1085,7 +1230,11 @@ pub fn system_text(message: &Message, name: &str) -> String {
 		6 => t!("chat.system.channel_pinned_message"),
 		7 => t!("chat.system.user_join"),
 		12 => t!("chat.system.channel_follow_add"),
-		18 | 21 => t!("chat.system.thread_created"),
+		message_type::THREAD_CREATED if !message.content.is_empty() => {
+			t!("chat.system.thread_named", name => message.content)
+		}
+		message_type::THREAD_CREATED => t!("chat.system.thread_created"),
+		message_type::THREAD_STARTER => return t!("chat.system.thread_starter_gone").into_owned(),
 		27..=31 => t!("chat.system.stage"),
 		46 => return format!("{name}{}", t!("chat.system.poll_result")),
 		_ => t!("chat.system.unknown"),

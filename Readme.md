@@ -28,6 +28,10 @@ small changes, are in [vendor](vendor). Each one has a Readme.md that says what 
 - Any Fluxer server: the official one and self-hosted ones.
 - Communities, channels and direct messages, with unread marks and mention counts, in your own order.
 - Reading and writing messages: history, replies, edits, deleting, reactions, typing indicators.
+- **Threads**: the button at the top right lists those of a channel, also older ones, and makes a new one. To start one
+  about a message, point at the message. The ones that you're in are below their channel on the left.
+- **A chat in every voice channel**, next to the call. The button at the top right hides it, and gets a color when there's
+  something new.
 - **Formatting**: select text and choose code, bold, italic and more, see [below](#formatting).
 - **Who is there**: the members of a community, next to the chat. The button at the top right hides them.
 - **A right click on someone**, anywhere: make their voice or their shared screen louder or quieter, mute them only for
@@ -53,7 +57,8 @@ small changes, are in [vendor](vendor). Each one has a Readme.md that says what 
 
 ## What doesn't work yet
 
-- Threads, forums and stages.
+- Stages. In forums you can read posts and answer them, but new posts have to be made on the website.
+- Private threads can't be made, older private ones aren't listed, and there's no list of who is in a thread.
 - Headings and lists are shown as they were typed. Custom emoji are shown by their name.
 - Making an account, and changing your name, picture, password or what a community notifies you about, happen on
   the website.

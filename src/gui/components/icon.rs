@@ -40,6 +40,7 @@ pub enum PhosphorIcon {
 	CellSignalLow = 0xe146,
 	CellSignalMedium = 0xe148,
 	ChatCircle = 0xe168,
+	Chats = 0xe17c,
 	Check = 0xe182,
 	Code = 0xe1bc,
 	CodeBlock = 0xeafe,

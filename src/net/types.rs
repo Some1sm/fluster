@@ -174,7 +174,13 @@ pub mod channel_type {
 	pub const GROUP_DM: u32 = 3;
 	pub const GUILD_CATEGORY: u32 = 4;
 	pub const GUILD_ANNOUNCEMENT: u32 = 5;
+	pub const ANNOUNCEMENT_THREAD: u32 = 10;
+	pub const PUBLIC_THREAD: u32 = 11;
+	pub const PRIVATE_THREAD: u32 = 12;
 	pub const GUILD_STAGE_VOICE: u32 = 13;
+	pub const GUILD_FORUM: u32 = 15;
+	/// A forum where the pictures are what matters.
+	pub const GUILD_MEDIA: u32 = 16;
 	pub const GUILD_LINK: u32 = 998;
 	pub const DM_PERSONAL_NOTES: u32 = 999;
 }
@@ -200,16 +206,105 @@ pub struct Channel {
 	pub last_message_id: Option<Id>,
 	#[serde(default, deserialize_with = "lenient")]
 	pub recipients: Vec<User>,
+
+	/// Only threads have these three.
+	#[serde(default)]
+	pub thread_metadata: Option<ThreadMetadata>,
+	#[serde(default, deserialize_with = "nullable")]
+	pub message_count: u32,
+	/// Nothing if we didn't join it.
+	#[serde(default)]
+	pub member: Option<ThreadMember>,
+}
+
+/// Threads are channels inside of other channels.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ThreadMetadata {
+	/// Nobody wrote anything in a while. Writing something brings it back.
+	#[serde(default, deserialize_with = "nullable")]
+	pub archived: bool,
+	#[serde(default)]
+	pub archive_timestamp: Option<jiff::Timestamp>,
+	/// Only moderators can write in it.
+	#[serde(default, deserialize_with = "nullable")]
+	pub locked: bool,
+}
+
+/// Someone in a thread. Everything but the ID of the user is about our own membership.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ThreadMember {
+	/// The thread.
+	#[serde(default)]
+	pub id: Option<Id>,
+	#[serde(default)]
+	pub user_id: Option<Id>,
+	/// What we want to be told about, see [`thread_flags`].
+	#[serde(default, deserialize_with = "nullable")]
+	pub flags: u32,
+	#[serde(default, deserialize_with = "nullable")]
+	muted: bool,
+	#[serde(default)]
+	mute_config: Option<MuteConfig>,
+}
+
+pub mod thread_flags {
+	pub const ALL_MESSAGES: u32 = 1 << 1;
+	pub const ONLY_MENTIONS: u32 = 1 << 2;
+	pub const NO_MESSAGES: u32 = 1 << 3;
+}
+
+impl ThreadMember {
+	pub fn is_muted(&self) -> bool {
+		is_muted(self.muted, self.mute_config.as_ref())
+	}
+
+	/// One of [`notify_about`], or [`None`] for mentions.
+	pub fn wanted(&self) -> Option<u32> {
+		match self.flags {
+			flags if flags & thread_flags::ALL_MESSAGES != 0 => Some(notify_about::EVERYTHING),
+			flags if flags & thread_flags::NO_MESSAGES != 0 => Some(notify_about::NOTHING),
+			flags if flags & thread_flags::ONLY_MENTIONS != 0 => None,
+			_ => Some(notify_about::INHERIT),
+		}
+	}
 }
 
 impl Channel {
-	/// Whether it has a message list that Fluster can show.
+	/// Whether it's mostly there for its messages.
 	pub fn is_text(&self) -> bool {
 		use channel_type::*;
 		matches!(
 			self.kind,
 			GUILD_TEXT | DM | GROUP_DM | GUILD_ANNOUNCEMENT | DM_PERSONAL_NOTES
-		)
+		) || self.is_thread()
+	}
+
+	/// People can write in voice channels too.
+	pub fn has_messages(&self) -> bool {
+		self.is_text() || self.is_voice()
+	}
+
+	pub fn is_thread(&self) -> bool {
+		use channel_type::*;
+		matches!(self.kind, ANNOUNCEMENT_THREAD | PUBLIC_THREAD | PRIVATE_THREAD)
+	}
+
+	/// Forums have nothing but threads.
+	pub fn is_forum(&self) -> bool {
+		matches!(self.kind, channel_type::GUILD_FORUM | channel_type::GUILD_MEDIA)
+	}
+
+	/// Whether people can start threads from its messages.
+	pub fn can_have_threads(&self) -> bool {
+		matches!(self.kind, channel_type::GUILD_TEXT | channel_type::GUILD_ANNOUNCEMENT)
+	}
+
+	pub fn is_archived(&self) -> bool {
+		self.thread_metadata.as_ref().is_some_and(|thread| thread.archived)
+	}
+
+	pub fn is_locked(&self) -> bool {
+		self.thread_metadata.as_ref().is_some_and(|thread| thread.locked)
 	}
 
 	pub fn is_voice(&self) -> bool {
@@ -239,6 +334,9 @@ pub struct GuildReady {
 	pub roles: Vec<Role>,
 	#[serde(default, deserialize_with = "lenient")]
 	pub channels: Vec<Channel>,
+	/// Only the ones that we joined.
+	#[serde(default, deserialize_with = "lenient")]
+	pub threads: Vec<Channel>,
 	#[serde(default, deserialize_with = "lenient")]
 	pub members: Vec<Member>,
 	#[serde(default, deserialize_with = "lenient")]
@@ -454,9 +552,13 @@ struct MuteConfig {
 
 impl NotificationLevel {
 	pub fn is_muted(&self) -> bool {
-		let end = self.mute_config.as_ref().and_then(|config| config.end_time);
-		self.muted && end.is_none_or(|end| end > jiff::Timestamp::now())
+		is_muted(self.muted, self.mute_config.as_ref())
 	}
+}
+
+fn is_muted(muted: bool, config: Option<&MuteConfig>) -> bool {
+	let end = config.and_then(|config| config.end_time);
+	muted && end.is_none_or(|end| end > jiff::Timestamp::now())
 }
 
 /// Someone in a voice channel or a call.
@@ -527,7 +629,10 @@ pub struct Call {
 pub mod message_type {
 	pub const DEFAULT: u32 = 0;
 	pub const CALL: u32 = 3;
+	pub const THREAD_CREATED: u32 = 18;
 	pub const REPLY: u32 = 19;
+	/// The first one in a thread, with a copy of the message that it's about.
+	pub const THREAD_STARTER: u32 = 21;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize)]
@@ -644,6 +749,16 @@ pub struct ReferencedMessage {
 	pub author: User,
 	#[serde(default, deserialize_with = "nullable")]
 	pub content: String,
+	#[serde(default, deserialize_with = "lenient")]
+	pub attachments: Vec<Attachment>,
+	#[serde(default, deserialize_with = "lenient")]
+	pub embeds: Vec<Embed>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MessageReference {
+	#[serde(default)]
+	pub channel_id: Option<Id>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -680,8 +795,34 @@ pub struct Message {
 	pub message_snapshots: Vec<MessageSnapshot>,
 	#[serde(default)]
 	pub referenced_message: Option<ReferencedMessage>,
+	/// Where the other message is, or the thread that this one announces.
+	#[serde(default)]
+	pub message_reference: Option<MessageReference>,
+	/// The thread that was started from this message.
+	#[serde(default)]
+	pub thread: Option<Box<Channel>>,
 	#[serde(default)]
 	pub poll: Option<Value>,
+}
+
+/// Threads, with our memberships next to them.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ThreadList {
+	#[serde(default, deserialize_with = "lenient")]
+	threads: Vec<Channel>,
+	#[serde(default, deserialize_with = "lenient")]
+	members: Vec<ThreadMember>,
+}
+
+impl ThreadList {
+	/// Every thread with the membership that belongs to it.
+	pub fn into_threads(mut self) -> Vec<Channel> {
+		for thread in &mut self.threads {
+			let member = self.members.iter().find(|member| member.id == Some(thread.id));
+			thread.member = member.cloned().or(thread.member.take());
+		}
+		self.threads
+	}
 }
 
 /// A change that the gateway told us about.
@@ -715,8 +856,24 @@ pub enum Update {
 		user_id: Id,
 	},
 	MemberList(Box<MemberListUpdate>),
+	/// Threads are in here too.
 	ChannelsSet(Vec<Channel>),
 	ChannelDelete(Channel),
+	/// All the threads that aren't archived, in these channels or everywhere.
+	ThreadsSync {
+		guild_id: Id,
+		parents: Option<Vec<Id>>,
+		threads: Vec<Channel>,
+	},
+	/// Our own membership.
+	ThreadMemberSet {
+		thread: Id,
+		member: ThreadMember,
+	},
+	ThreadMembersRemove {
+		thread: Id,
+		users: Vec<Id>,
+	},
 	RecipientAdd {
 		channel_id: Id,
 		user: User,
@@ -835,6 +992,20 @@ pub fn parse_dispatch(event: &str, d: Value) -> serde_json::Result<Option<Update
 		channels: Vec<Channel>,
 	}
 	#[derive(Deserialize)]
+	struct ThreadsSync {
+		guild_id: Id,
+		#[serde(default)]
+		channel_ids: Option<Vec<Id>>,
+		#[serde(flatten)]
+		list: ThreadList,
+	}
+	#[derive(Deserialize)]
+	struct ThreadMembers {
+		id: Id,
+		#[serde(default, deserialize_with = "nullable")]
+		removed_member_ids: Vec<Id>,
+	}
+	#[derive(Deserialize)]
 	struct Recipient {
 		channel_id: Id,
 		user: User,
@@ -919,9 +1090,32 @@ pub fn parse_dispatch(event: &str, d: Value) -> serde_json::Result<Option<Update
 			}
 		}
 		"GUILD_MEMBER_LIST_UPDATE" => Update::MemberList(from_value(d)?),
-		"CHANNEL_CREATE" | "CHANNEL_UPDATE" => Update::ChannelsSet(vec![from_value(d)?]),
+		"CHANNEL_CREATE" | "CHANNEL_UPDATE" | "THREAD_CREATE" | "THREAD_UPDATE" => {
+			Update::ChannelsSet(vec![from_value(d)?])
+		}
 		"CHANNEL_UPDATE_BULK" => Update::ChannelsSet(from_value::<ChannelsBulk>(d)?.channels),
-		"CHANNEL_DELETE" => Update::ChannelDelete(from_value(d)?),
+		"CHANNEL_DELETE" | "THREAD_DELETE" => Update::ChannelDelete(from_value(d)?),
+		"THREAD_LIST_SYNC" => {
+			let sync: ThreadsSync = from_value(d)?;
+			Update::ThreadsSync {
+				guild_id: sync.guild_id,
+				parents: sync.channel_ids,
+				threads: sync.list.into_threads(),
+			}
+		}
+		"THREAD_MEMBER_UPDATE" => {
+			let member: ThreadMember = from_value(d)?;
+			let Some(thread) = member.id else { return Ok(None) };
+			Update::ThreadMemberSet { thread, member }
+		}
+		// The ones who joined aren't shown anywhere, and we hear about ourselves in another way.
+		"THREAD_MEMBERS_UPDATE" => {
+			let ThreadMembers { id, removed_member_ids } = from_value(d)?;
+			Update::ThreadMembersRemove {
+				thread: id,
+				users: removed_member_ids,
+			}
+		}
 		"CHANNEL_RECIPIENT_ADD" => {
 			let Recipient { channel_id, user } = from_value(d)?;
 			Update::RecipientAdd { channel_id, user }

@@ -55,6 +55,20 @@ pub fn composer(view: &View, ui: &mut UiContext, channel: &Channel) -> (WidgetRe
 		.build();
 
 	compose_banner(view, ui, footer.id());
+	let hint = match () {
+		_ if channel.is_locked() => Some(t!("threads.locked")),
+		_ if channel.is_archived() => Some(t!("threads.archived")),
+		_ => None,
+	};
+	if let Some(hint) = hint {
+		let tp = theme.tp_regular(FONT_SIZE_SM).color(theme.text_tertiary).multiline();
+		let hint = ui
+			.label(wk!(), &hint, &tp)
+			.size_wh(FILL, HUG_ROUND)
+			.pad_trbl(0.0, 0.0, SPACING_2, 0.0)
+			.build();
+		ui.add_child(footer, hint);
+	}
 	let key = wk!();
 	let has_selection =
 		(ui.get_text_input(key.hash())).is_some_and(|input| !input.editor.raw_selection().is_collapsed());

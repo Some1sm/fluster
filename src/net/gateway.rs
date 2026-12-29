@@ -61,6 +61,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// The heartbeats that the server wants are too far apart to say how good the connection is right now.
 const PING_INTERVAL: Duration = Duration::from_secs(10);
+/// The server doesn't tell us about threads without this.
+const UNDERSTANDS_THREADS: u32 = 1 << 2;
 
 /// Measures how long it takes until the server answers.
 struct Ping {
@@ -127,7 +129,7 @@ impl GatewayCommand {
 		match self {
 			Self::Subscribe(guild) => json!({
 				"op": op::LAZY_REQUEST,
-				"d": {"subscriptions": {guild.to_string(): {"active": true, "typing": true}}},
+				"d": {"subscriptions": {guild.to_string(): {"active": true, "typing": true, "threads": true}}},
 			}),
 			Self::RequestMembers { guild, users } => json!({
 				"op": op::REQUEST_GUILD_MEMBERS,
@@ -136,7 +138,7 @@ impl GatewayCommand {
 			Self::WatchMembers { guild, channel, ranges } => json!({
 				"op": op::LAZY_REQUEST,
 				"d": {"subscriptions": {guild.to_string(): {
-					"active": true, "typing": true, "member_list_channels": {channel.to_string(): ranges},
+					"active": true, "typing": true, "threads": true, "member_list_channels": {channel.to_string(): ranges},
 				}}},
 			}),
 			Self::Voice(state) => json!({"op": op::VOICE_STATE_UPDATE, "d": state}),
@@ -373,6 +375,7 @@ async fn greet(socket: &mut Socket, api: &Api, resume: Option<&Resume>) -> Resul
 					"e2ee_capable": true,
 				},
 				"ignored_events": IGNORED_EVENTS,
+				"flags": UNDERSTANDS_THREADS,
 			},
 		}),
 	};

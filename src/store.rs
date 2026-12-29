@@ -31,8 +31,8 @@ use crate::net::{
 	api::PAGE_SIZE,
 	types::{
 		Call, Channel, Emoji, GuildReady, GuildSettings, Id, ListedMember, Member, MemberGroup, MemberListUpdate,
-		Message, NotificationLevel, Reaction, Ready, Relationship, Role, Status, Update, User, UserSettings,
-		VoiceState, channel_type, notify_about,
+		Message, NotificationLevel, Reaction, Ready, Relationship, Role, Status, ThreadMember, Update, User,
+		UserSettings, VoiceState, channel_type, message_type, notify_about,
 	},
 	upload::Upload,
 };
@@ -195,6 +195,28 @@ impl Store {
 			.find(|c| c.id == id)
 	}
 
+	/// The threads of a channel that we know about, the ones where something happened last first.
+	pub fn threads_of(&self, parent: &Channel) -> Vec<&Channel> {
+		let guild = parent.guild_id.and_then(|id| self.guild(id));
+		let mut threads: Vec<&Channel> = (guild.into_iter().flat_map(|guild| &guild.channels))
+			.filter(|c| c.is_thread() && c.parent_id == Some(parent.id))
+			.collect();
+		threads.sort_by_key(|c| Reverse(c.last_message_id.unwrap_or(c.id).max(c.id)));
+		threads
+	}
+
+	/// The thread that a message is about: the one that was started from it, or the one that it announces.
+	pub fn thread_at<'a>(&'a self, message: &'a Message) -> Option<&'a Channel> {
+		let id = match message.kind {
+			message_type::THREAD_CREATED => message.message_reference.as_ref()?.channel_id?,
+			message_type::THREAD_STARTER => return None,
+			// They have the same number.
+			_ => message.id,
+		};
+		// A thread knows more about itself than an old message does.
+		(self.channel(id).filter(|c| c.is_thread())).or(message.thread.as_deref())
+	}
+
 	pub fn log(&self, channel: Id) -> Option<&Log> {
 		self.logs.get(&channel)
 	}
@@ -320,23 +342,31 @@ impl Store {
 	}
 
 	pub fn has_unread(&self, channel: &Channel) -> bool {
+		// Everyone gets the messages of public threads, but only those who joined follow them.
+		if channel.is_thread() && channel.member.is_none() && self.mentions(channel.id) == 0 {
+			return false;
+		}
 		// Without a mark, nothing says that there is anything new.
 		(self.read_marks.get(&channel.id))
 			.is_some_and(|mark| mark.mentions > 0 || channel.last_message_id > mark.last_read)
 	}
 
-	/// The settings of a channel, then the ones of its category, then the ones of the community.
+	/// The settings of a channel, then the ones of what it's in, then the ones of the community.
 	fn notification_levels(&self, channel: &Channel) -> impl Iterator<Item = &NotificationLevel> {
 		let settings = self.guild_settings.get(&channel.guild_id);
 		let overrides = settings.map(|settings| &settings.channel_overrides);
-		let places = [Some(channel.id), channel.parent_id];
+		// Threads are in a channel, which can be in a category.
+		let grandparent =
+			(channel.parent_id.filter(|_| channel.is_thread())).and_then(|id| self.channel(id)?.parent_id);
+		let places = [Some(channel.id), channel.parent_id, grandparent];
 		(places.into_iter().flatten())
 			.filter_map(move |id| overrides?.get(&id))
 			.chain(settings.map(|settings| &settings.level))
 	}
 
 	pub fn is_muted(&self, channel: &Channel) -> bool {
-		self.notification_levels(channel).any(NotificationLevel::is_muted)
+		channel.member.as_ref().is_some_and(ThreadMember::is_muted)
+			|| self.notification_levels(channel).any(NotificationLevel::is_muted)
 	}
 
 	/// Whether to show a notification for a message that just arrived.
@@ -347,13 +377,20 @@ impl Store {
 		if message.author.id == self.me.id || self.is_busy() {
 			return false;
 		}
+		let wanted = match &channel.member {
+			Some(member) => member.wanted(),
+			None if channel.is_thread() => None,
+			None => Some(notify_about::INHERIT),
+		};
+		let Some(wanted) = wanted else {
+			return self.is_named_in(message);
+		};
 
-		let level = (self
-			.notification_levels(channel)
-			.map(|level| level.message_notifications))
-		.find(|level| *level != notify_about::INHERIT)
-		.or_else(|| Some(self.guild(channel.guild_id?)?.default_notifications))
-		.unwrap_or(notify_about::EVERYTHING);
+		let levels = (self.notification_levels(channel)).map(|level| level.message_notifications);
+		let level = ([wanted].into_iter().chain(levels))
+			.find(|level| *level != notify_about::INHERIT)
+			.or_else(|| Some(self.guild(channel.guild_id?)?.default_notifications))
+			.unwrap_or(notify_about::EVERYTHING);
 		match level {
 			notify_about::NOTHING => false,
 			notify_about::EVERYTHING if !self.is_muted(channel) => true,
@@ -423,10 +460,10 @@ impl Store {
 	}
 
 	pub fn guild_unread(&self, guild: &Guild) -> (bool, u32) {
-		let text_channels = || guild.channels.iter().filter(|c| c.is_text());
+		let channels = || guild.channels.iter().filter(|c| c.has_messages());
 		(
-			text_channels().any(|c| self.is_unread(c)),
-			text_channels().map(|c| self.mentions(c.id)).sum(),
+			channels().any(|c| self.is_unread(c)),
+			channels().map(|c| self.mentions(c.id)).sum(),
 		)
 	}
 
@@ -655,6 +692,10 @@ impl Store {
 		for message in page.iter().flatten() {
 			self.remember_people_of(message);
 		}
+		// Archived threads aren't announced in any other way.
+		let threads = page.iter().flatten().filter_map(|message| message.thread.as_deref());
+		let threads = threads.cloned().collect();
+		self.add_threads(self.channel(channel).and_then(|c| c.guild_id), threads);
 		let Some(page) = self.add_to_context(channel, which, page) else {
 			return;
 		};
@@ -744,6 +785,7 @@ impl Store {
 		let is_new = channel.last_message_id < Some(message_id) || is_first;
 		if is_new {
 			let previous = channel.last_message_id.replace(message_id).filter(|_| !is_first);
+			channel.message_count += u32::from(message.kind != message_type::THREAD_STARTER);
 			let mark = self.read_marks.entry(channel_id).or_insert(ReadMark {
 				last_read: previous,
 				mentions: 0,
@@ -781,6 +823,8 @@ impl Store {
 		match list.iter_mut().find(|c| c.id == channel.id) {
 			Some(existing) => {
 				channel.last_message_id = channel.last_message_id.max(existing.last_message_id);
+				// Only updates about ourselves say that we aren't in a thread anymore.
+				channel.member = channel.member.or(existing.member.take());
 				*existing = channel;
 			}
 			None => list.push(channel),
@@ -791,6 +835,35 @@ impl Store {
 		self.set_channel(channel);
 	}
 
+	/// Not every list of threads repeats which community it's about. Without one, a thread is of no use.
+	pub fn add_threads(&mut self, guild: Option<Id>, threads: Vec<Channel>) {
+		for mut thread in threads {
+			thread.guild_id = thread.guild_id.or(guild);
+			if thread.is_thread() && thread.guild_id.is_some() {
+				self.set_channel(thread);
+			}
+		}
+	}
+
+	/// These are all the threads in some channels that aren't archived.
+	fn sync_threads(&mut self, guild: Id, parents: Option<&[Id]>, threads: Vec<Channel>) {
+		let Some(guild) = self.guild_mut(guild) else { return };
+		for channel in &mut guild.channels {
+			let is_in = parents.is_none_or(|parents| channel.parent_id.is_some_and(|id| parents.contains(&id)));
+			if channel.is_thread() && is_in && !channel.is_archived() {
+				// If we're still in there, that comes with the thread. Archived ones aren't in this list,
+				// so it says nothing about them.
+				channel.member = None;
+			}
+		}
+		guild.channels.retain(|c| {
+			let is_in = parents.is_none_or(|parents| c.parent_id.is_some_and(|id| parents.contains(&id)));
+			!c.is_thread() || !is_in || c.is_archived() || threads.iter().any(|thread| thread.id == c.id)
+		});
+		let id = guild.id;
+		self.add_threads(Some(id), threads);
+	}
+
 	fn set_guild(&mut self, ready: GuildReady) {
 		let GuildReady {
 			id,
@@ -798,6 +871,7 @@ impl Store {
 			properties,
 			roles,
 			mut channels,
+			threads,
 			members,
 			voice_states,
 		} = ready;
@@ -826,7 +900,15 @@ impl Store {
 				}
 			}
 			guild.roles = roles;
+			// This only has the threads that we joined, but we can know more of them.
+			for mut thread in std::mem::take(&mut guild.channels) {
+				if thread.is_thread() && channels.iter().any(|c| Some(c.id) == thread.parent_id) {
+					thread.member = None;
+					channels.push(thread);
+				}
+			}
 			guild.channels = channels;
+			self.add_threads(Some(id), threads);
 		}
 		self.remember_members(id, members);
 
@@ -962,16 +1044,27 @@ impl Store {
 			Update::MemberList(update) => self.set_member_list(*update),
 
 			Update::ChannelsSet(channels) => channels.into_iter().for_each(|c| self.set_channel(c)),
-			Update::ChannelDelete(channel) => {
-				self.dms.retain(|c| c.id != channel.id);
-				for guild in &mut self.guilds {
-					guild.channels.retain(|c| c.id != channel.id);
+			Update::ChannelDelete(channel) => self.remove_channel(&channel),
+			Update::ThreadsSync {
+				guild_id,
+				parents,
+				threads,
+			} => self.sync_threads(guild_id, parents.as_deref(), threads),
+			Update::ThreadMemberSet { thread, member } => {
+				let me = self.me.id;
+				if let Some(thread) = self.channel_mut(thread)
+					&& member.user_id.is_none_or(|user| user == me)
+				{
+					thread.member = Some(member);
 				}
-				self.logs.remove(&channel.id);
-				self.read_marks.remove(&channel.id);
-				self.calls.remove(&channel.id);
-				self.voice_states
-					.retain(|_, state| state.channel_id != Some(channel.id));
+			}
+			Update::ThreadMembersRemove { thread, users } => {
+				let me = self.me.id;
+				if users.contains(&me)
+					&& let Some(thread) = self.channel_mut(thread)
+				{
+					thread.member = None;
+				}
 			}
 			Update::RecipientAdd { channel_id, user } => {
 				self.remember_user(&user);
@@ -1084,6 +1177,24 @@ impl Store {
 		}
 	}
 
+	fn remove_channel(&mut self, channel: &Channel) {
+		self.dms.retain(|c| c.id != channel.id);
+		for guild in &mut self.guilds {
+			// The threads in it are gone too. Channels stay when their category is deleted.
+			(guild.channels).retain(|c| c.id != channel.id && (!c.is_thread() || c.parent_id != Some(channel.id)));
+		}
+		self.logs.remove(&channel.id);
+		self.read_marks.remove(&channel.id);
+		self.calls.remove(&channel.id);
+		self.voice_states
+			.retain(|_, state| state.channel_id != Some(channel.id));
+		if let Some(parent) = channel.parent_id {
+			for message in self.copies_mut(parent, channel.id) {
+				message.thread = None;
+			}
+		}
+	}
+
 	pub fn message(&self, channel: Id, message: Id) -> Option<&Message> {
 		let context = self.context.as_ref().filter(|context| context.channel == channel);
 		let logs = [self.logs.get(&channel), context.map(|context| &context.log)];
@@ -1169,6 +1280,135 @@ mod tests {
 			"timestamp": "2026-12-29T10:00:00.000Z",
 			"author": {"id": author.to_string(), "username": format!("user{author}"), "global_name": null},
 		})
+	}
+
+	fn thread(id: u64, parent: u64, joined: bool) -> Value {
+		let member = json!({"id": id.to_string(), "user_id": ME.to_string(), "flags": 1, "muted": false});
+		json!({
+			"id": id.to_string(), "type": 11, "guild_id": "10", "parent_id": parent.to_string(), "name": "talk",
+			"message_count": 2, "last_message_id": null, "member": if joined { member } else { Value::Null },
+			"thread_metadata": {"archived": false, "locked": false, "archive_timestamp": "2026-12-29T22:05:09.850Z"},
+		})
+	}
+
+	fn store_with_threads() -> Store {
+		let mut store = Store::default();
+		let guild = json!({
+			"id": "10", "properties": {"name": "Guild"}, "threads": [thread(200, 20, true)],
+			"channels": [{"id": "20", "type": 0, "name": "general"}, {"id": "21", "type": 2, "name": "Voice"}],
+		});
+		let ready = json!({"session_id": "s", "user": {"id": ME.to_string(), "username": "me"}, "guilds": [guild]});
+		apply(&mut store, "READY", ready);
+		store
+	}
+
+	#[test]
+	fn threads_of_a_channel() {
+		let mut store = store_with_threads();
+		let ids = |store: &Store| {
+			let threads = store.threads_of(store.channel(Id(20)).unwrap());
+			threads.iter().map(|c| (c.id.0, c.member.is_some())).collect::<Vec<_>>()
+		};
+		assert_eq!(ids(&store), [(200, true)]);
+
+		// The other ones come later, with the memberships next to them.
+		let member = json!({"id": "200", "user_id": ME.to_string(), "flags": 1});
+		let sync = json!({"guild_id": "10", "threads": [thread(200, 20, false), thread(201, 20, false)],
+			"members": [member]});
+		apply(&mut store, "THREAD_LIST_SYNC", sync);
+		assert_eq!(ids(&store), [(201, false), (200, true)]);
+
+		// Changes don't repeat our membership.
+		apply(&mut store, "THREAD_UPDATE", thread(200, 20, false));
+		assert_eq!(ids(&store), [(201, false), (200, true)]);
+		let left = |user: u64| json!({"id": "200", "guild_id": "10", "removed_member_ids": [user.to_string()]});
+		apply(&mut store, "THREAD_MEMBERS_UPDATE", left(BOB));
+		assert_eq!(ids(&store), [(201, false), (200, true)]);
+		apply(&mut store, "THREAD_MEMBERS_UPDATE", left(ME));
+		assert_eq!(ids(&store), [(201, false), (200, false)]);
+
+		// Archived ones aren't in that list, so being in one of them stays as it was.
+		let mut archived = thread(202, 20, true);
+		archived["thread_metadata"]["archived"] = json!(true);
+		apply(&mut store, "THREAD_CREATE", archived);
+		let sync = json!({"guild_id": "10", "threads": [thread(200, 20, false), thread(201, 20, false)],
+			"members": []});
+		apply(&mut store, "THREAD_LIST_SYNC", sync);
+		assert_eq!(ids(&store), [(202, true), (201, false), (200, false)]);
+		apply(
+			&mut store,
+			"THREAD_DELETE",
+			json!({"id": "202", "guild_id": "10", "parent_id": "20", "type": 11}),
+		);
+
+		// Only about another channel.
+		let sync = json!({"guild_id": "10", "channel_ids": ["99"], "threads": [], "members": []});
+		apply(&mut store, "THREAD_LIST_SYNC", sync);
+		assert_eq!(ids(&store).len(), 2);
+		apply(
+			&mut store,
+			"THREAD_DELETE",
+			json!({"id": "201", "guild_id": "10", "parent_id": "20", "type": 11}),
+		);
+		assert_eq!(ids(&store), [(200, false)]);
+		// Without its channel, there's no way to get to it.
+		apply(
+			&mut store,
+			"CHANNEL_DELETE",
+			json!({"id": "20", "type": 0, "guild_id": "10"}),
+		);
+		assert!(store.channel(Id(200)).is_none());
+	}
+
+	#[test]
+	fn threads_are_new_only_for_those_in_them() {
+		let mut store = store_with_threads();
+		apply(&mut store, "THREAD_CREATE", thread(201, 20, false));
+		for id in [200, 201] {
+			let mut message = message(id + 100, BOB);
+			message["channel_id"] = json!(id.to_string());
+			let update = parse_dispatch("MESSAGE_CREATE", message.clone()).unwrap().unwrap();
+			let Update::MessageCreate(parsed) = &update else {
+				panic!()
+			};
+			assert_eq!(store.should_notify(parsed), id == 200);
+			store.apply(update);
+			// The first one makes a mark, so nothing is known before the second one.
+			message["id"] = json!((id + 110).to_string());
+			apply(&mut store, "MESSAGE_CREATE", message);
+			assert_eq!(store.is_unread(store.channel(Id(id)).unwrap()), id == 200, "{id}");
+		}
+		assert_eq!(store.channel(Id(200)).unwrap().message_count, 4);
+
+		// Someone can turn off a single thread.
+		let quiet = json!({"id": "200", "user_id": ME.to_string(), "guild_id": "10", "flags": 1, "muted": true});
+		apply(&mut store, "THREAD_MEMBER_UPDATE", quiet);
+		assert!(!store.is_unread(store.channel(Id(200)).unwrap()));
+	}
+
+	#[test]
+	fn thread_of_a_message() {
+		let mut store = store_with_threads();
+		store.open_log(Id(20));
+		let mut plain = message(200, BOB);
+		plain["thread"] = thread(200, 20, false);
+		let mut announcement = message(300, BOB);
+		announcement["type"] = json!(18);
+		announcement["message_reference"] = json!({"channel_id": "200", "type": 0});
+		apply(&mut store, "MESSAGE_CREATE", plain);
+		apply(&mut store, "MESSAGE_CREATE", announcement);
+		for id in [200, 300] {
+			let message = store.message(Id(20), Id(id)).unwrap();
+			assert_eq!(store.thread_at(message).map(|c| c.id), Some(Id(200)));
+		}
+		apply(
+			&mut store,
+			"THREAD_DELETE",
+			json!({"id": "200", "guild_id": "10", "parent_id": "20", "type": 11}),
+		);
+		for id in [200, 300] {
+			assert!(store.thread_at(store.message(Id(20), Id(id)).unwrap()).is_none());
+		}
 	}
 
 	#[test]

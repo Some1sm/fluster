@@ -49,6 +49,8 @@ pub struct Settings {
 	pub zoom: u32,
 	/// The list of people next to a channel.
 	pub show_members: bool,
+	/// What people write in a voice channel, next to the call.
+	pub show_voice_chat: bool,
 	pub sound: SoundSettings,
 	/// The name of a camera. Nothing means the first one that works.
 	pub camera: Option<String>,
@@ -251,6 +253,7 @@ impl Default for Settings {
 		Self {
 			zoom: 100,
 			show_members: true,
+			show_voice_chat: true,
 			sound: SoundSettings::default(),
 			camera: None,
 			screen: ScreenSettings::default(),

@@ -28,7 +28,7 @@ use serde_json::{Value, json};
 use super::{
 	Friendship,
 	altcha::{self, AltchaError},
-	types::{Channel, Discovery, Id, Message, Status, parse_list, relationship},
+	types::{Channel, Discovery, Id, Message, Status, ThreadList, channel_type, parse_list, relationship},
 	upload::{self, Progress, Upload},
 };
 use crate::{
@@ -37,6 +37,10 @@ use crate::{
 };
 
 pub const USER_AGENT: &str = concat!("Fluster/", env!("CARGO_PKG_VERSION"));
+
+/// Without this, the server acts as if there were no threads.
+pub(super) const FEATURES_HEADER: &str = "X-Fluxer-Features";
+pub(super) const FEATURES: &str = "channel_threads";
 
 /// How many messages to ask for at once.
 pub const PAGE_SIZE: usize = 50;
@@ -170,6 +174,8 @@ pub struct SearchQuery {
 #[derive(Debug, Default)]
 pub struct SearchResults {
 	pub messages: Vec<Message>,
+	/// The ones that some of these messages are in.
+	pub threads: Vec<Channel>,
 	pub total: u32,
 	/// The server is still getting these messages ready to be searched, so ask again later.
 	pub indexing: bool,
@@ -241,7 +247,8 @@ impl Api {
 	) -> Result<Value, ApiError> {
 		let mut retries = 0;
 		loop {
-			let mut request = self.http.request(method.clone(), format!("{}{path}", self.base));
+			let mut request =
+				(self.http.request(method.clone(), format!("{}{path}", self.base))).header(FEATURES_HEADER, FEATURES);
 			if let Some(token) = &self.token {
 				request = request.header(header::AUTHORIZATION, token);
 			}
@@ -423,6 +430,7 @@ impl Api {
 		};
 		Ok(SearchResults {
 			messages,
+			threads: read_threads(response.clone()),
 			total: response["total"].as_u64().unwrap_or_default() as u32,
 			indexing: response["indexing"] == true,
 		})
@@ -503,6 +511,49 @@ impl Api {
 		let path = format!("/users/@me/relationships/{user}");
 		self.request(method, &path, body.as_ref(), None).await?;
 		Ok(())
+	}
+
+	/// Start a thread, from a message if there is one.
+	pub async fn create_thread(&self, parent: &Channel, message: Option<Id>, name: &str) -> Result<Channel, ApiError> {
+		let (path, body) = match message {
+			Some(message) => (
+				format!("/channels/{}/messages/{message}/threads", parent.id),
+				json!({"name": name}),
+			),
+			None => {
+				let kind = match parent.kind {
+					channel_type::GUILD_ANNOUNCEMENT => channel_type::ANNOUNCEMENT_THREAD,
+					_ => channel_type::PUBLIC_THREAD,
+				};
+				let path = format!("/channels/{}/threads", parent.id);
+				(path, json!({"name": name, "type": kind}))
+			}
+		};
+		let thread = self.request(Method::POST, &path, Some(&body), None).await?;
+		Ok(serde_json::from_value(thread)?)
+	}
+
+	pub async fn join_thread(&self, thread: Id, join: bool) -> Result<(), ApiError> {
+		let method = if join { Method::PUT } else { Method::DELETE };
+		let path = format!("/channels/{thread}/thread-members/@me");
+		self.request(method, &path, None, None).await?;
+		Ok(())
+	}
+
+	/// The threads where nobody wrote anything in a while, the last ones to be archived first. Also returns whether
+	/// there are more of them.
+	pub async fn archived_threads(
+		&self,
+		parent: Id,
+		before: Option<jiff::Timestamp>,
+	) -> Result<(Vec<Channel>, bool), ApiError> {
+		let mut path = format!("/channels/{parent}/threads/archived/public?limit=50");
+		if let Some(before) = before {
+			path += &format!("&before={before}");
+		}
+		let response = self.request(Method::GET, &path, None, None).await?;
+		let has_more = response["has_more"] == true;
+		Ok((read_threads(response), has_more))
 	}
 
 	pub async fn accept_invite(&self, code: &str) -> Result<(), ApiError> {
@@ -596,6 +647,10 @@ impl Api {
 		}
 		Ok(bytes)
 	}
+}
+
+fn read_threads(response: Value) -> Vec<Channel> {
+	(serde_json::from_value::<ThreadList>(response).unwrap_or_default()).into_threads()
 }
 
 fn read_bot(application: &Value) -> Option<Bot> {

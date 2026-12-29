@@ -625,6 +625,10 @@ impl SceneState {
 			chat.submit_invite = !key_event.repeat;
 			return true;
 		}
+		if is_enter && is_focused(chat.thread_key) {
+			chat.submit_thread = !key_event.repeat;
+			return true;
+		}
 		if !ui.is_focus_text() && key_event.logical_key == Key::Named(NamedKey::Escape) {
 			chat.cancel_search = true;
 		}
@@ -707,6 +711,7 @@ impl SceneState {
 				self.chat.max_file_size = max_file_size;
 				self.chat.search_key = Some(pages::chat::search_key().hash());
 				self.chat.invite_key = Some(pages::chat::invite_key().hash());
+				self.chat.thread_key = Some(pages::chat::thread_key().hash());
 				self.chat.listen_for_keys(&self.net);
 			}
 			// The network thread turns this one into a SignedOut.
@@ -765,7 +770,12 @@ impl SceneState {
 				sent,
 				total,
 			} => self.store.set_progress(channel, &nonce, (sent, total)),
-			Event::SearchResults { id, result } => self.chat.on_search_results(id, result),
+			Event::SearchResults { id, mut result } => {
+				if let Ok(results) = &mut result {
+					self.store.add_threads(None, std::mem::take(&mut results.threads));
+				}
+				self.chat.on_search_results(id, result);
+			}
 			Event::Files { channel, files } => self.chat.add_files(channel, files, &self.net),
 			Event::NotificationUsed { channel, action } => {
 				(self.chat).on_notification(channel, action, &mut self.store, &self.net, ui);
@@ -783,6 +793,8 @@ impl SceneState {
 				self.store.add_dm(channel);
 				self.chat.open_channel(id, &mut self.store, ui);
 			}
+			Event::ThreadCreated(result) => self.chat.on_thread_created(result, &mut self.store, &self.net, ui),
+			Event::OldThreads { parent, result } => self.chat.on_old_threads(parent, result, &mut self.store),
 			Event::InviteAccepted => self.chat.joined_community(&self.net),
 			Event::Image { url, image } => self.images.add(ui, renderer, url, image),
 			Event::Error(message) => self.chat.show_toast(message, &self.net),

@@ -237,6 +237,10 @@ pub fn channel_list(view: &View, ui: &mut UiContext) -> WidgetReaction {
 				for channel in ordered_channels(guild) {
 					let row = channel_row(view, ui, channel);
 					ui.add_child(list, row);
+					for thread in shown_threads(view, channel) {
+						let row = channel_row(view, ui, thread);
+						ui.add_child(list, row);
+					}
 					if channel.is_voice() {
 						for state in view.store.in_voice(channel.id) {
 							let key = wk!([wk!()], [&state.connection_id]);
@@ -271,6 +275,18 @@ pub fn channel_list(view: &View, ui: &mut UiContext) -> WidgetReaction {
 	sidebar
 }
 
+/// The threads that we follow, and the one that is open. The oldest ones come first, so that nothing jumps around while
+/// people write in them.
+fn shown_threads<'a>(view: &View<'a>, channel: &Channel) -> Vec<&'a Channel> {
+	if !channel.can_have_threads() && !channel.is_forum() {
+		return Vec::new();
+	}
+	let mut threads = view.store.threads_of(channel);
+	threads.retain(|c| view.chat.channel == Some(c.id) || (c.member.is_some() && !c.is_archived()));
+	threads.sort_by_key(|c| c.id);
+	threads
+}
+
 /// In the order that they are shown: loose channels first, then each category with what is in it.
 /// Voice channels go below the others.
 pub fn ordered_channels(guild: &Guild) -> Vec<&Channel> {
@@ -279,7 +295,7 @@ pub fn ordered_channels(guild: &Guild) -> Vec<&Channel> {
 
 	let children = |parent: Option<Id>| {
 		let mut children: Vec<&Channel> = (guild.channels.iter())
-			.filter(|c| !is_category(c) && c.parent_id.filter(|id| category_exists(*id)) == parent)
+			.filter(|c| !is_category(c) && !c.is_thread() && c.parent_id.filter(|id| category_exists(*id)) == parent)
 			.collect();
 		children.sort_by_key(|c| (c.is_voice(), c.position, c.id));
 		children
@@ -333,10 +349,11 @@ fn channel_row(view: &View, ui: &mut UiContext, channel: &Channel) -> WidgetReac
 	}
 
 	let is_open = view.chat.channel == Some(channel.id);
-	let is_unread = channel.is_text() && !is_open && view.store.is_unread(channel);
+	let is_unread = channel.has_messages() && !is_open && view.store.is_unread(channel);
+	let is_thread = channel.is_thread();
 	let row = (ui.btn_box(key, row_colors(view, is_open)))
-		.size_wh(FILL, fixed(34.0))
-		.pad_hv(SPACING_2, 0.0)
+		.size_wh(FILL, fixed(if is_thread { 30.0 } else { 34.0 }))
+		.pad_trbl(0.0, SPACING_2, 0.0, if is_thread { SPACING_8 } else { SPACING_2 })
 		.border_radius(Vec4::splat(RADIUS_MD))
 		.clip_content()
 		.build();
@@ -350,6 +367,7 @@ fn channel_row(view: &View, ui: &mut UiContext, channel: &Channel) -> WidgetReac
 			channel_type::GUILD_VOICE | channel_type::GUILD_STAGE_VOICE => PhosphorIcon::SpeakerHigh,
 			channel_type::GUILD_ANNOUNCEMENT => PhosphorIcon::Megaphone,
 			channel_type::GUILD_LINK => PhosphorIcon::Browser,
+			_ if is_thread || channel.is_forum() => PhosphorIcon::Chats,
 			_ => PhosphorIcon::Hash,
 		};
 
@@ -360,7 +378,11 @@ fn channel_row(view: &View, ui: &mut UiContext, channel: &Channel) -> WidgetReac
 			.center_left()
 			.build();
 		{
-			let icon = phosphor_icon(ui, wk!([key]), icon, 18.0, color).center().build();
+			let (icon_size, font_size) = match is_thread {
+				true => (15.0, FONT_SIZE_SM),
+				false => (18.0, FONT_SIZE_MD),
+			};
+			let icon = phosphor_icon(ui, wk!([key]), icon, icon_size, color).center().build();
 			ui.add_child(label, icon);
 
 			let weight = if is_unread {
@@ -368,7 +390,7 @@ fn channel_row(view: &View, ui: &mut UiContext, channel: &Channel) -> WidgetReac
 			} else {
 				FontWeight::MEDIUM
 			};
-			let tp = theme.tp_regular(FONT_SIZE_MD).color(color).font_weight(weight);
+			let tp = theme.tp_regular(font_size).color(color).font_weight(weight);
 			let text = ui.label(wk!([key]), &name, &tp).not_selectable().center().build();
 			ui.add_child(label, text);
 		}
@@ -383,7 +405,7 @@ fn channel_row(view: &View, ui: &mut UiContext, channel: &Channel) -> WidgetReac
 
 	if row.l_clicked() {
 		view.act(match channel.kind {
-			_ if channel.is_text() => Action::OpenChannel(channel.id),
+			_ if channel.is_text() || channel.is_forum() => Action::OpenChannel(channel.id),
 			// The first click joins, unless we're in another call. Then it only shows who is there.
 			channel_type::GUILD_VOICE => Action::OpenVoice(channel.id),
 			channel_type::GUILD_LINK if channel.url.is_some() => {

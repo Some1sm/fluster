@@ -94,9 +94,36 @@ chat:
     user_join: joined the community.
     channel_follow_add: followed a channel here.
     thread_created: started a thread.
+    thread_named: "started the thread “%{name}”."
+    thread_starter_gone: The message that this thread is about was deleted.
     stage: changed something about the stage.
     poll_result: "'s poll has ended."
     unknown: did something that Fluster doesn't know about yet.
+
+threads:
+  title: Threads
+  in: "in %{name}"
+  about: "About: %{text}"
+  name: Name of a new thread
+  create: Create
+  creating: Creating…
+  not_created: "Could not start the thread: %{error}"
+  join: Join
+  leave: Leave
+  active: Active
+  old: Older
+  nothing: Nobody started a thread here yet.
+  forum_nothing: There are no posts yet.
+  forum_hint: To write a new post, use the website for now.
+  no_messages: No messages yet
+  one_message: 1 message
+  messages: "%{count} messages"
+  joined: "joined"
+  more: Show older ones
+  loading: Loading older ones…
+  failed: "Could not load the older ones: %{error}"
+  archived: Nobody wrote here for a while. Writing something brings the thread back.
+  locked: This thread is closed. Only moderators can write in it.
 
 search:
   placeholder: Search

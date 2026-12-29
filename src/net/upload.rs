@@ -41,7 +41,7 @@ use tokio::{
 };
 
 use super::{
-	api::{Api, ApiError, check_scheme},
+	api::{Api, ApiError, FEATURES, FEATURES_HEADER, check_scheme},
 	types::Id,
 };
 
@@ -326,6 +326,7 @@ async fn send_with_message(
 	}
 
 	let request = (api.http.post(format!("{}/channels/{channel}/messages", api.base)))
+		.header(FEATURES_HEADER, FEATURES)
 		.header(header::AUTHORIZATION, api.token())
 		.timeout(TIMEOUT)
 		.multipart(form);
