@@ -19,13 +19,17 @@
 //! What the person chose on the settings page. It stays on this computer.
 
 use std::{
+	collections::BTreeMap,
 	fs, io,
 	path::{Path, PathBuf},
 };
 
 use serde::{Deserialize, Serialize};
 
-use crate::{bots::MusicBotSettings, voice::Wanted};
+use crate::{
+	bots::MusicBotSettings,
+	voice::{Wanted, Which},
+};
 
 /// In percent. The steps in between are up to the page.
 pub const MIN_ZOOM: u32 = 70;
@@ -50,8 +54,14 @@ pub struct Settings {
 	pub screen: ScreenSettings,
 	/// What the others hear while they see our screen.
 	pub shared_sound: SharedSound,
-	/// The names of the programs that were chosen for that. They stay here while something else is chosen.
+	/// What it was before it was turned off.
+	pub last_shared_sound: SharedSound,
+	/// The names of the programs that were ticked for that. They stay here while something else is chosen.
 	pub shared_programs: Vec<String>,
+	/// How loud everything is that the others hear, in percent.
+	pub shared_volume: u32,
+	/// The same for single programs. The others have 100.
+	pub shared_volumes: BTreeMap<String, u32>,
 	pub keys: KeySettings,
 	pub notifications: NotificationSettings,
 	pub music_bot: MusicBotSettings,
@@ -64,6 +74,8 @@ pub enum SharedSound {
 	/// Only some programs. Nobody hears anything by accident with this.
 	#[default]
 	Chosen,
+	/// All programs without the ticked ones, and never the call.
+	Except,
 	/// All programs, but not the call.
 	Everything,
 }
@@ -219,7 +231,10 @@ impl Default for Settings {
 			camera: None,
 			screen: ScreenSettings::default(),
 			shared_sound: SharedSound::default(),
+			last_shared_sound: SharedSound::default(),
 			shared_programs: Vec::new(),
+			shared_volume: 100,
+			shared_volumes: BTreeMap::new(),
 			keys: KeySettings::default(),
 			notifications: NotificationSettings::default(),
 			music_bot: MusicBotSettings::default(),
@@ -306,12 +321,19 @@ impl Settings {
 
 	/// Which programs others should hear with our screen, if any.
 	pub fn wanted_sound(&self) -> Option<Wanted> {
-		match self.shared_sound {
-			SharedSound::Nothing => None,
-			SharedSound::Chosen if self.shared_programs.is_empty() => None,
-			SharedSound::Chosen => Some(Wanted::Only(self.shared_programs.clone())),
-			SharedSound::Everything => Some(Wanted::Everything),
-		}
+		let programs = self.shared_programs.clone();
+		let which = match self.shared_sound {
+			SharedSound::Nothing => return None,
+			SharedSound::Chosen if programs.is_empty() => return None,
+			SharedSound::Chosen => Which::Only(programs),
+			SharedSound::Except => Which::Except(programs),
+			SharedSound::Everything => Which::Except(Vec::new()),
+		};
+		Some(Wanted {
+			which,
+			volume: self.shared_volume,
+			volumes: self.shared_volumes.clone(),
+		})
 	}
 
 	pub fn key(&self, action: KeyAction) -> Option<&str> {
@@ -361,6 +383,10 @@ fn load_from(path: &Path) -> Option<Settings> {
 	let sound = &mut settings.sound;
 	sound.microphone_volume = sound.microphone_volume.min(MAX_VOLUME);
 	sound.speaker_volume = sound.speaker_volume.min(MAX_VOLUME);
+	settings.shared_volume = settings.shared_volume.min(MAX_VOLUME);
+	for volume in settings.shared_volumes.values_mut() {
+		*volume = (*volume).min(MAX_VOLUME);
+	}
 	sound.noise_strength = sound.noise_strength.clamp(1, MAX_NOISE_STRENGTH);
 	sound.threshold = sound.threshold.min(100);
 	sound.ducking = sound.ducking.min(100);
@@ -422,6 +448,7 @@ mod tests {
 		assert!(settings.sound.noise_suppression && settings.notifications.messages);
 
 		assert!(settings.wanted_sound().is_none() && settings.keys.everywhere);
+		assert_eq!((settings.shared_volume, settings.shared_programs.len()), (100, 0));
 
 		// This was off by default once, and only a choice made since then counts.
 		fs::write(&path, r#"{"keys": {"everywhere": false}}"#).unwrap();

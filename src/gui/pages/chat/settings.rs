@@ -1157,6 +1157,8 @@ impl Content<'_> {
 		let about = match settings.shared_sound {
 			SharedSound::Everything => t!("settings.sound_everything"),
 			_ if settings.wanted_sound().is_none() => t!("settings.sound_nothing"),
+			SharedSound::Except if settings.shared_programs.is_empty() => t!("settings.sound_everything"),
+			SharedSound::Except => t!("settings.sound_except", names => settings.shared_programs.join(", ")),
 			_ => t!("settings.sound_chosen", names => settings.shared_programs.join(", ")),
 		};
 		self.note(ui, wk!(), &about, color);

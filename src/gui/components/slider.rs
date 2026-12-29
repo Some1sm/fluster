@@ -28,8 +28,8 @@ const THUMB_SIZE: f32 = 16.0;
 /// What the line shows, next to the knob.
 #[derive(Clone, Copy)]
 enum Line {
-	/// Everything up to the knob belongs to the number.
-	Number,
+	/// Everything up to the knob belongs to the number. Without a purpose right now, it has no color.
+	Number(bool),
 	/// How loud the microphone is, from 0 to 1, and whether the others hear it.
 	Loudness(f32, bool),
 }
@@ -44,7 +44,20 @@ pub fn slider(
 	range: (u32, u32),
 	step: u32,
 ) -> WidgetReaction {
-	line(ui, theme, key, width, Some(value), range, step, Line::Number)
+	line(ui, theme, key, width, Some(value), range, step, Line::Number(true))
+}
+
+/// The same for a number that doesn't matter right now. It can still be changed.
+pub fn idle_slider(
+	ui: &mut UiContext,
+	theme: &Theme,
+	key: WidgetKey,
+	width: f32,
+	value: &mut u32,
+	range: (u32, u32),
+	step: u32,
+) -> WidgetReaction {
+	line(ui, theme, key, width, Some(value), range, step, Line::Number(false))
 }
 
 /// Shows how loud something is. The number is how loud it has to be, in percent, if that matters.
@@ -96,7 +109,8 @@ fn line(
 	});
 
 	let (height, filled, color) = match line {
-		Line::Number => (TRACK_HEIGHT, knob.unwrap_or(0.0), theme.brand_primary),
+		Line::Number(true) => (TRACK_HEIGHT, knob.unwrap_or(0.0), theme.brand_primary),
+		Line::Number(false) => (TRACK_HEIGHT, knob.unwrap_or(0.0), theme.text_tertiary_muted),
 		Line::Loudness(level, true) => (METER_HEIGHT, place_of(level), theme.status_online),
 		Line::Loudness(level, false) => (METER_HEIGHT, place_of(level), theme.text_tertiary),
 	};
@@ -114,10 +128,14 @@ fn line(
 		ui.add_child(area, line);
 	}
 	if let Some(knob) = knob {
+		let color = match line {
+			Line::Number(false) => theme.text_tertiary,
+			_ => WHITE,
+		};
 		let knob = (ui.build_widget(wk!([key])))
 			.size_fixed(THUMB_SIZE, THUMB_SIZE)
 			.border_radius(Vec4::splat(THUMB_SIZE / 2.0))
-			.color(WHITE)
+			.color(color)
 			.center_left()
 			.pos((knob, 0.0).into())
 			.build();

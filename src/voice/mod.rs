@@ -64,7 +64,7 @@ pub use processing::{KeySource, TalkKey};
 use quality::Meter;
 pub use quality::{Quality, Rating, Route};
 use screen_sound::ScreenSound;
-pub use screen_sound::{Programs, Wanted};
+pub use screen_sound::{Programs, Wanted, Which};
 
 mod audio;
 mod camera;

@@ -252,6 +252,7 @@ settings:
   screen_sound: What the others hear
   sound_nothing: Only you hear your apps.
   sound_chosen: "The others hear these apps: %{names}."
+  sound_except: "The others hear all your apps, but not the call itself and not these: %{names}."
   sound_everything: The others hear all your apps, but not the call itself.
 
   busy: Your status is "Do not disturb", so there are no notifications right now.
@@ -300,14 +301,16 @@ connection:
 share:
   title: Share your screen
   title_sharing: What the others hear
-  about: Which apps should the others hear?
-  nothing: No sound
+  sound: Sound of apps
   nothing_about: The others only see your screen.
-  chosen: Only some apps
-  chosen_about: Apps show up here once they play something.
+  chosen: Selected apps
+  chosen_about: The others hear the apps with a tick. Apps show up here once they play something.
+  except: All except selected
+  except_about: The others hear everything without a tick, also other voice chats. The sound of this call is always left out.
   everything: All apps
   everything_about: Also other voice chats that you are in. Only the sound of this call is left out.
-  quiet: quiet right now
+  volume: Master volume
+  quiet: quiet
   change: Choose what they hear
   start: Choose a screen
   cancel: Cancel

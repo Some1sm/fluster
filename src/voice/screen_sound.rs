@@ -22,17 +22,45 @@
 //! programs one by one, never this one, and mixes them. Nothing changes for the programs, and they still play what they
 //! play.
 
+use std::collections::BTreeMap;
+
 use livekit::webrtc::audio_source::{AudioSourceOptions, native::NativeAudioSource};
 
-use super::audio::{RATE, VOICE_CHANNELS};
+use super::{
+	audio::{RATE, VOICE_CHANNELS},
+	processing::gain,
+};
 
-/// Which programs the others get to hear.
+/// What the others get to hear.
 #[derive(Debug, Clone, PartialEq)]
-pub enum Wanted {
-	/// All of them, but never the call itself.
-	Everything,
-	/// The ones with these names.
+pub struct Wanted {
+	pub which: Which,
+	/// Of everything together, in percent.
+	pub volume: u32,
+	/// Of single programs, in percent. The others have 100.
+	pub volumes: BTreeMap<String, u32>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Which {
+	/// The programs with these names.
 	Only(Vec<String>),
+	/// All programs without these, but never the call itself.
+	Except(Vec<String>),
+}
+
+impl Wanted {
+	pub fn is_heard(&self, name: &str) -> bool {
+		let is_named = |names: &[String]| names.iter().any(|other| other == name);
+		match &self.which {
+			Which::Only(names) => is_named(names),
+			Which::Except(names) => !is_named(names),
+		}
+	}
+
+	fn gain(&self, name: &str) -> f32 {
+		gain(self.volume) * gain(self.volumes.get(name).copied().unwrap_or(100))
+	}
 }
 
 /// Something for the sound of a screen. Like the one for the microphone, it doesn't wait for anything.
@@ -46,7 +74,7 @@ pub use linux::{Programs, ScreenSound};
 #[cfg(target_os = "linux")]
 mod linux {
 	use std::{
-		collections::{BTreeSet, HashMap},
+		collections::{BTreeMap, BTreeSet, HashMap},
 		ffi::{CStr, CString},
 		io::{BufReader, Read},
 		net::Shutdown,
@@ -245,6 +273,11 @@ mod linux {
 		}
 	}
 
+	struct Program {
+		name: String,
+		recording: Recording,
+	}
+
 	/// How far we are with recording a program.
 	enum Recording {
 		/// The question with this number was asked.
@@ -325,7 +358,7 @@ mod linux {
 		/// Whoever is connected to the sound server.
 		clients: HashMap<u32, ClientInfo>,
 		/// By the number that the server gave them. Programs that play several things have several.
-		programs: HashMap<u32, Recording>,
+		programs: HashMap<u32, Program>,
 		last_question: u32,
 	}
 
@@ -352,13 +385,14 @@ mod linux {
 		}
 
 		fn on_sound(&self, channel: u32, bytes: &[u8]) {
-			let voice = self.programs.values().find_map(|program| match program {
-				Recording::Running(theirs, voice) if *theirs == channel => Some(voice),
-				_ => None,
-			});
-			if let Some(voice) = voice {
-				let samples = bytes.as_chunks().0.iter().map(|sample| i16::from_le_bytes(*sample));
-				voice.play(&samples.collect::<Vec<_>>());
+			for Program { name, recording } in self.programs.values() {
+				if let Recording::Running(theirs, voice) = recording
+					&& *theirs == channel
+				{
+					let samples = bytes.as_chunks().0.iter().map(|sample| i16::from_le_bytes(*sample));
+					let gain = self.wanted.lock().unwrap().gain(name);
+					voice.play_at(&samples.collect::<Vec<_>>(), gain);
+				}
 			}
 		}
 
@@ -381,13 +415,15 @@ mod linux {
 				}
 				// The program may be gone already.
 				Command::Error(_) => {
-					self.programs
-						.retain(|_, program| !matches!(program, Recording::Asked(asked) if *asked == question));
+					self.programs.retain(
+						|_, program| !matches!(program.recording, Recording::Asked(asked) if asked == question),
+					);
 					Ok(())
 				}
 				Command::RecordStreamKilled(channel) => {
-					self.programs
-						.retain(|_, program| !matches!(program, Recording::Running(theirs, _) if *theirs == channel));
+					self.programs.retain(
+						|_, program| !matches!(program.recording, Recording::Running(theirs, _) if theirs == channel),
+					);
 					Ok(())
 				}
 				Command::SubscribeEvent(event) if event.event_type != SubscriptionEventType::Changed => {
@@ -401,27 +437,24 @@ mod linux {
 		fn on_list(&mut self, inputs: &[SinkInputInfo]) -> Result<(), ProtocolError> {
 			let us = std::process::id();
 			let wanted = self.wanted.lock().unwrap().clone();
-			let is_wanted = |input: &&SinkInputInfo| {
-				let name = name_of_program(input, &self.clients, us);
-				name.is_some_and(|name| match &wanted {
-					Wanted::Everything => true,
-					Wanted::Only(names) => names.contains(&name),
-				})
-			};
-			let wanted: Vec<u32> = (inputs.iter().filter(is_wanted)).map(|input| input.index).collect();
+			let wanted: BTreeMap<u32, String> = (inputs.iter())
+				.filter_map(|input| Some((input.index, name_of_program(input, &self.clients, us)?)))
+				.filter(|(_, name)| wanted.is_heard(name))
+				.collect();
 			let gone: Vec<u32> = (self.programs.keys().copied())
-				.filter(|index| !wanted.contains(index))
+				.filter(|index| !wanted.contains_key(index))
 				.collect();
 			for index in gone {
-				if let Some(Recording::Running(channel, _)) = self.programs.remove(&index) {
+				if let Some(Recording::Running(channel, _)) = self.programs.remove(&index).map(|p| p.recording) {
 					self.server
 						.send(DOES_NOT_MATTER, &Command::DeleteRecordStream(channel))?;
 				}
 			}
-			for index in wanted {
+			for (index, name) in wanted {
 				if !self.programs.contains_key(&index) {
 					self.last_question += 1;
-					self.programs.insert(index, Recording::Asked(self.last_question));
+					let recording = Recording::Asked(self.last_question);
+					self.programs.insert(index, Program { name, recording });
 					(self.server).send(self.last_question, &Command::CreateRecordStream(how_to_record(index)))?;
 				}
 			}
@@ -430,13 +463,13 @@ mod linux {
 
 		fn on_recording(&mut self, question: u32, stream: &CreateRecordStreamReply) -> Result<(), ProtocolError> {
 			let program = (self.programs.values_mut())
-				.find(|program| matches!(program, Recording::Asked(asked) if *asked == question));
+				.find(|program| matches!(program.recording, Recording::Asked(asked) if asked == question));
 			// Whatever a sound server does, this must never be a microphone.
 			let is_played = (stream.sink_name.as_ref()).is_none_or(|name| name.to_bytes().ends_with(b".monitor"));
 			match program {
 				Some(program) if is_played => {
 					let voice = Voice::new(Arc::clone(&self.mixer), false);
-					*program = Recording::Running(stream.channel, voice);
+					program.recording = Recording::Running(stream.channel, voice);
 					Ok(())
 				}
 				_ => self
@@ -538,7 +571,7 @@ mod linux {
 
 	#[cfg(test)]
 	mod tests {
-		use super::*;
+		use super::{super::Which, *};
 
 		fn props(all: &[(&CStr, &CStr)]) -> Props {
 			let mut props = Props::new();
@@ -562,6 +595,21 @@ mod linux {
 				..SinkInputInfo::default()
 			};
 			name_of_program(&input, &by_number(vec![client]), 12)
+		}
+
+		#[test]
+		fn what_is_heard() {
+			let names = || vec!["game".to_owned()];
+			let wanted = |which| Wanted {
+				which,
+				volume: 50,
+				volumes: [("game".to_owned(), 0)].into(),
+			};
+			let (only, except) = (wanted(Which::Only(names())), wanted(Which::Except(names())));
+			assert_eq!(["game", "music"].map(|name| only.is_heard(name)), [true, false]);
+			assert_eq!(["game", "music"].map(|name| except.is_heard(name)), [false, true]);
+			assert_eq!(only.gain("game"), 0.0);
+			assert!(only.gain("music") > 0.0 && only.gain("music") < 1.0);
 		}
 
 		const NAME: &CStr = c"application.name";
@@ -616,8 +664,13 @@ mod linux {
 		#[test]
 		#[ignore = "needs a sound server, and something that plays"]
 		fn everything_else() {
+			let everything = Wanted {
+				which: Which::Except(Vec::new()),
+				volume: 100,
+				volumes: BTreeMap::new(),
+			};
 			let loudest = Arc::new(Mutex::new(Vec::<[i16; 2]>::new()));
-			let sound = ScreenSound::start_with(Wanted::Everything, {
+			let sound = ScreenSound::start_with(everything, {
 				let loudest = Arc::clone(&loudest);
 				move |samples| {
 					let side = |side| samples.iter().skip(side).step_by(2).map(|s| s.saturating_abs()).max();

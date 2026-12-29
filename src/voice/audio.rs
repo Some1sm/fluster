@@ -230,10 +230,16 @@ impl Voice {
 
 	/// Samples for left and right take turns.
 	pub fn play(&self, samples: &[i16]) {
+		self.play_at(samples, 1.0);
+	}
+
+	/// Louder or quieter than it is.
+	pub fn play_at(&self, samples: &[i16], gain: f32) {
 		let mut mixer = self.mixer.lock().unwrap();
 		let queue = mixer.voices.entry(self.id).or_default();
 		let frames = samples.chunks_exact(usize::from(VOICE_CHANNELS));
-		(queue.frames).extend(frames.map(|frame| [frame[0].to_sample(), frame[1].to_sample()]));
+		let sample = |sample: i16| gain * sample.to_sample::<f32>();
+		(queue.frames).extend(frames.map(|frame| [sample(frame[0]), sample(frame[1])]));
 		if queue.frames.len() > TOO_MUCH {
 			let excess = queue.frames.len() - START_AT;
 			queue.frames.drain(..excess);

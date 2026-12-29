@@ -65,8 +65,9 @@ Calls:
   encryption of LiveKit's library.
 - On X11, screen sharing always shows the first screen. On Wayland, your desktop asks which screen or window you want
   to share.
-- Fluster asks which apps the others should hear, and shares no sound until you choose some. The call itself is never
-  part of it. This needs PipeWire or PulseAudio.
+- Fluster asks which apps the others should hear: the ones you select, all except those, or all of them, each with its
+  own volume. It shares no sound until you choose something, and the call itself is never part of it. This needs PipeWire
+  or PulseAudio.
 - H.264 is encoded by the graphics card if possible. On a Radeon RX 7900, that made the card's video unit hang in a test
   with nothing but noise at a very low bitrate, and Fluster crashed. If that happens to you, use another codec.
 
