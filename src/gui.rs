@@ -36,7 +36,7 @@ use crate::{
 	gui::{
 		images::Images,
 		pages::{
-			chat::{ChatState, Connection},
+			chat::{ChatState, Connection, zoom_in, zoom_out},
 			login::{LoginPhase, LoginState},
 		},
 		theme::{Theme, theme_dark},
@@ -44,6 +44,7 @@ use crate::{
 	},
 	net::{self, Event, NetHandle},
 	session,
+	settings::Settings,
 	store::{Page, Store},
 };
 pub use context::*;
@@ -65,6 +66,7 @@ mod components {
 	pub mod label;
 	pub mod login_card;
 	pub mod select;
+	pub mod slider;
 }
 
 mod pages {
@@ -159,7 +161,7 @@ impl MainScene {
 					server: Some(initial_server()),
 					..LoginState::default()
 				},
-				chat: ChatState::default(),
+				chat: ChatState::new(Settings::load()),
 			},
 		}
 	}
@@ -170,7 +172,7 @@ impl MainScene {
 			state.settle_frames = SETTLE_FRAMES;
 			state.on_event(event, ui, renderer);
 		}
-		(state.videos).start_frame(ui, renderer, state.chat.frames());
+		(state.videos).start_frame(ui, renderer, &state.chat.frames());
 		if state.settle_frames > 0 {
 			state.settle_frames -= 1;
 			ui.request_next_frame();
@@ -184,6 +186,10 @@ impl MainScene {
 }
 
 impl Scene for MainScene {
+	fn zoom(&self) -> f32 {
+		self.state.chat.settings.zoom as f32 / 100.0
+	}
+
 	fn on_dropped_file(&mut self, path: PathBuf) {
 		if let Some(channel) = self.state.chat.channel {
 			net::add_files(channel, &[path], &self.state.net.event_sender());
@@ -332,6 +338,26 @@ impl SceneState {
 		};
 		let is_enter = key_event.logical_key == Key::Named(NamedKey::Enter) && !ui.modifier_shift();
 
+		if ui.modifier_ctrl()
+			&& let Key::Character(key) = &key_event.logical_key
+		{
+			let zoom = self.chat.settings.zoom;
+			let zoom = match key.as_str() {
+				"+" | "=" => zoom_in(zoom),
+				"-" => zoom_out(zoom),
+				"0" => 100,
+				_ => zoom,
+			};
+			if zoom != self.chat.settings.zoom {
+				self.settle_frames = SETTLE_FRAMES;
+				self.chat.change_settings(Settings {
+					zoom,
+					..self.chat.settings.clone()
+				});
+				return true;
+			}
+		}
+
 		if self.page_id == PageId::Login {
 			if is_enter && ui.is_focus_text() {
 				self.login.submit = !key_event.repeat;
@@ -341,8 +367,13 @@ impl SceneState {
 		}
 
 		let chat = &mut self.chat;
+		if chat.settings_page.is_some() && key_event.logical_key == Key::Named(NamedKey::Escape) {
+			chat.close_settings();
+			return true;
+		}
 		if ui.modifier_ctrl() && key_event.logical_key == Key::Character("f".into()) {
 			if chat.channel.is_some() {
+				chat.close_settings();
 				chat.open_search();
 			}
 			return true;
@@ -425,7 +456,8 @@ impl SceneState {
 	fn sign_out(&mut self, ui: &mut UiContext) {
 		self.page_id = PageId::Login;
 		self.store = Store::default();
-		self.chat = ChatState::default();
+		self.chat.save_settings();
+		self.chat = ChatState::new(std::mem::take(&mut self.chat.settings));
 		ui.focus_on(None);
 	}
 
@@ -462,6 +494,13 @@ impl SceneState {
 			}
 			// The network thread turns this one into a SignedOut.
 			Event::SessionExpired => {}
+
+			Event::Devices(devices) => {
+				if let Some(page) = &mut self.chat.settings_page {
+					page.devices = Some(devices);
+				}
+			}
+			Event::CameraTestFailed(error) => self.chat.on_camera_test_failed(&error),
 
 			Event::Resumed => {
 				self.chat.connection = Connection::Online;

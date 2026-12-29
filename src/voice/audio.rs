@@ -27,12 +27,13 @@ use std::{
 	fmt::Display,
 	sync::{
 		Arc, Mutex,
-		atomic::{AtomicBool, AtomicU64, Ordering},
+		atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 	},
+	time::{Duration, Instant},
 };
 
 use cpal::{
-	BufferSize, FromSample, Sample, SampleFormat, SizedSample, Stream, StreamConfig, SupportedBufferSize,
+	BufferSize, Device, FromSample, Host, Sample, SampleFormat, SizedSample, Stream, StreamConfig, SupportedBufferSize,
 	SupportedStreamConfig, SupportedStreamConfigRange,
 	traits::{DeviceTrait, HostTrait, StreamTrait},
 };
@@ -42,6 +43,9 @@ use livekit::webrtc::{
 	audio_source::{AudioSourceOptions, native::NativeAudioSource},
 	native::apm::AudioProcessingModule,
 };
+
+use super::number_names;
+use crate::settings::SoundSettings;
 
 /// What WebRTC works with.
 pub const RATE: u32 = 48_000;
@@ -58,64 +62,136 @@ const TOO_MUCH: usize = 12 * BLOCK;
 /// Left and right.
 type Frame = [f32; 2];
 
+/// A function that gets what the microphone hears, one block after another.
+type Listener = Arc<Mutex<dyn FnMut(&mut [i16]) + Send>>;
+
 pub struct Audio {
-	/// What the microphone hears.
-	pub microphone: NativeAudioSource,
 	/// Devices that don't work. The rest does.
 	pub problems: Vec<String>,
+	settings: SoundSettings,
+	listener: Listener,
 	mixer: Arc<Mutex<Mixer>>,
-	is_muted: Arc<AtomicBool>,
-	is_deaf: Arc<AtomicBool>,
+	knobs: Arc<Knobs>,
 	streams: Vec<Stream>,
 }
 
+/// What can change without starting over.
+#[derive(Default)]
+struct Knobs {
+	is_muted: AtomicBool,
+	is_deaf: AtomicBool,
+	/// In percent.
+	microphone_volume: AtomicU32,
+	speaker_volume: AtomicU32,
+}
+
+impl Knobs {
+	fn set_volumes(&self, settings: &SoundSettings) {
+		(self.microphone_volume).store(settings.microphone_volume, Ordering::Relaxed);
+		(self.speaker_volume).store(settings.speaker_volume, Ordering::Relaxed);
+	}
+}
+
 impl Audio {
-	pub fn start(is_muted: bool, is_deaf: bool) -> Self {
+	/// The function gets what the microphone hears, except while it's muted.
+	fn start(settings: &SoundSettings, mixer: Arc<Mutex<Mixer>>, listener: Listener) -> Self {
 		let mut audio = Self {
-			// No buffer: the sound goes out the moment that a block is complete.
-			microphone: NativeAudioSource::new(AudioSourceOptions::default(), RATE, 1, 0),
 			problems: Vec::new(),
-			mixer: Arc::default(),
-			is_muted: Arc::new(is_muted.into()),
-			is_deaf: Arc::new(is_deaf.into()),
+			settings: settings.clone(),
+			listener,
+			mixer,
+			knobs: Arc::default(),
 			streams: Vec::new(),
 		};
-
-		let processor = Arc::new(Mutex::new(AudioProcessingModule::new(true, true, true, true)));
-		let streams = [audio.play_voices(Arc::clone(&processor)), audio.record(processor)];
-		for stream in streams {
-			match stream {
-				Ok(stream) => audio.streams.push(stream),
-				Err(e) => audio.problems.push(e),
-			}
-		}
+		audio.open_devices();
 		audio
 	}
 
+	/// The sound of a call. What the microphone hears goes to the source.
+	pub fn for_call(settings: &SoundSettings, source: NativeAudioSource) -> Self {
+		let send = move |block: &mut [i16]| {
+			let frame = AudioFrame {
+				data: (&*block).into(),
+				sample_rate: RATE,
+				num_channels: 1,
+				samples_per_channel: BLOCK as u32,
+			};
+			// Without a buffer this never waits.
+			let _ = source.capture_frame(&frame).now_or_never();
+		};
+		Self::start(settings, Arc::default(), Arc::new(Mutex::new(send)))
+	}
+
+	/// Something for the microphone of a call. It has no buffer, so the sound goes out the moment that a block is
+	/// complete.
+	pub fn new_source() -> NativeAudioSource {
+		NativeAudioSource::new(AudioSourceOptions::default(), RATE, 1, 0)
+	}
+
+	fn open_devices(&mut self) {
+		// The old ones have to be gone first, because some devices can't be used twice.
+		self.streams.clear();
+		self.problems.clear();
+		self.knobs.set_volumes(&self.settings);
+
+		let SoundSettings {
+			echo_cancellation,
+			automatic_gain,
+			noise_suppression,
+			..
+		} = self.settings;
+		let processor = AudioProcessingModule::new(echo_cancellation, automatic_gain, true, noise_suppression);
+		let processor = Arc::new(Mutex::new(processor));
+		for stream in [self.play_voices(Arc::clone(&processor)), self.record(processor)] {
+			match stream {
+				Ok(stream) => self.streams.push(stream),
+				Err(e) => self.problems.push(e),
+			}
+		}
+	}
+
+	/// Use other settings from now on. New problems are in [`Self::problems`].
+	pub fn change(&mut self, settings: &SoundSettings) {
+		let is_only_volume = self.settings
+			== SoundSettings {
+				microphone_volume: self.settings.microphone_volume,
+				speaker_volume: self.settings.speaker_volume,
+				..settings.clone()
+			};
+		self.settings = settings.clone();
+		match is_only_volume {
+			true => {
+				self.problems.clear();
+				self.knobs.set_volumes(settings);
+			}
+			false => self.open_devices(),
+		}
+	}
+
 	pub fn mute(&self, is_muted: bool) {
-		self.is_muted.store(is_muted, Ordering::Relaxed);
+		self.knobs.is_muted.store(is_muted, Ordering::Relaxed);
 	}
 
 	pub fn deafen(&self, is_deaf: bool) {
-		self.is_deaf.store(is_deaf, Ordering::Relaxed);
+		self.knobs.is_deaf.store(is_deaf, Ordering::Relaxed);
 	}
 
 	/// Someone else that can be heard, until the result is dropped.
 	pub fn add_voice(&self) -> Voice {
-		static COUNTER: AtomicU64 = AtomicU64::new(0);
-		Voice {
-			id: COUNTER.fetch_add(1, Ordering::Relaxed),
-			mixer: Arc::clone(&self.mixer),
-		}
+		Voice::new(Arc::clone(&self.mixer))
 	}
 
 	fn play_voices(&self, processor: Arc<Mutex<AudioProcessingModule>>) -> Result<Stream, String> {
-		let (mixer, is_deaf) = (Arc::clone(&self.mixer), Arc::clone(&self.is_deaf));
+		let (mixer, knobs) = (Arc::clone(&self.mixer), Arc::clone(&self.knobs));
 		let mut far_end = Vec::with_capacity(BLOCK);
-		play(move |block| {
+		play(self.settings.speakers.as_deref(), move |block| {
 			mixer.lock().unwrap().mix(block);
-			if is_deaf.load(Ordering::Relaxed) {
-				block.fill([0.0; 2]);
+			let volume = match knobs.is_deaf.load(Ordering::Relaxed) {
+				true => 0.0,
+				false => gain(knobs.speaker_volume.load(Ordering::Relaxed)),
+			};
+			for sample in block.as_flattened_mut() {
+				*sample = (*sample * volume).clamp(-1.0, 1.0);
 			}
 
 			far_end.clear();
@@ -125,22 +201,25 @@ impl Audio {
 	}
 
 	fn record(&self, processor: Arc<Mutex<AudioProcessingModule>>) -> Result<Stream, String> {
-		let (source, is_muted) = (self.microphone.clone(), Arc::clone(&self.is_muted));
-		record(move |block| {
-			if is_muted.load(Ordering::Relaxed) {
+		let (listener, knobs) = (Arc::clone(&self.listener), Arc::clone(&self.knobs));
+		record(self.settings.microphone.as_deref(), move |block| {
+			if knobs.is_muted.load(Ordering::Relaxed) {
 				return;
 			}
 			let _ = (processor.lock().unwrap()).process_stream(block, RATE as i32, 1);
-			let frame = AudioFrame {
-				data: (&*block).into(),
-				sample_rate: RATE,
-				num_channels: 1,
-				samples_per_channel: BLOCK as u32,
-			};
-			// Without a buffer this never waits.
-			let _ = source.capture_frame(&frame).now_or_never();
+			// After the automatic volume, which would work against it.
+			let volume = gain(knobs.microphone_volume.load(Ordering::Relaxed));
+			for sample in &mut *block {
+				*sample = (f32::from(*sample) * volume) as i16;
+			}
+			(listener.lock().unwrap())(block);
 		})
 	}
+}
+
+/// Ears don't notice much of a change at the upper end of a straight line.
+fn gain(percent: u32) -> f32 {
+	(percent as f32 / 100.0).powi(2)
 }
 
 /// Someone who can be heard.
@@ -150,6 +229,14 @@ pub struct Voice {
 }
 
 impl Voice {
+	fn new(mixer: Arc<Mutex<Mixer>>) -> Self {
+		static COUNTER: AtomicU64 = AtomicU64::new(0);
+		Self {
+			id: COUNTER.fetch_add(1, Ordering::Relaxed),
+			mixer,
+		}
+	}
+
 	/// Samples for left and right take turns.
 	pub fn play(&self, samples: &[i16]) {
 		let mut mixer = self.mixer.lock().unwrap();
@@ -204,22 +291,22 @@ pub struct Ringtone {
 }
 
 impl Ringtone {
-	pub fn start() -> Option<Self> {
+	/// How long it takes until it starts over.
+	const PERIOD: u32 = 3;
+	/// After this time, it was heard once.
+	pub const ONCE: Duration = Duration::from_millis(1500);
+
+	pub fn start(settings: &SoundSettings) -> Result<Self, String> {
 		let mut position = 0;
-		let stream = play(move |block| {
+		let volume = gain(settings.speaker_volume);
+		let stream = play(settings.speakers.as_deref(), move |block| {
 			for frame in block {
-				let sample = ring(position as f32 / RATE as f32);
-				position = (position + 1) % (3 * RATE);
+				let sample = volume * ring(position as f32 / RATE as f32);
+				position = (position + 1) % (Self::PERIOD * RATE);
 				*frame = [sample, sample];
 			}
-		});
-		match stream {
-			Ok(stream) => Some(Self { _stream: stream }),
-			Err(e) => {
-				tracing::warn!("Cannot ring: {e}");
-				None
-			}
-		}
+		})?;
+		Ok(Self { _stream: stream })
 	}
 }
 
@@ -236,9 +323,178 @@ fn ring(time: f32) -> f32 {
 	volume * (TAU * note * time).sin()
 }
 
+/// Says something into the microphone back to you, the way that others would hear it.
+///
+/// It listens first and plays it afterwards, because doing both at once makes speakers howl.
+pub struct SoundTest {
+	pub audio: Audio,
+	pub start: Instant,
+	state: Arc<Mutex<TestState>>,
+}
+
+struct TestState {
+	phase: TestPhase,
+	recording: VecDeque<i16>,
+	/// How loud it is right now, from 0 to 1.
+	level: f32,
+	loudest: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TestPhase {
+	Listening,
+	Playing,
+	Done,
+}
+
+impl SoundTest {
+	/// This is how long it listens.
+	pub const LENGTH: Duration = Duration::from_secs(4);
+	/// Below this, it was only noise.
+	pub const SILENCE: f32 = 0.01;
+
+	pub fn start(settings: &SoundSettings) -> Self {
+		let state = Arc::new(Mutex::new(TestState::new()));
+		let mixer = Arc::default();
+		let voice = Voice::new(Arc::clone(&mixer));
+		let listener = {
+			let state = Arc::clone(&state);
+			move |block: &mut [i16]| {
+				if let Some(block) = state.lock().unwrap().step(block) {
+					voice.play(&block);
+				}
+			}
+		};
+		Self {
+			audio: Audio::start(settings, mixer, Arc::new(Mutex::new(listener))),
+			start: Instant::now(),
+			state,
+		}
+	}
+
+	/// What it does, how loud it is, and how loud it was at most.
+	pub fn state(&self) -> (TestPhase, f32, f32) {
+		let state = self.state.lock().unwrap();
+		(state.phase, state.level, state.loudest)
+	}
+}
+
+impl TestState {
+	fn new() -> Self {
+		Self {
+			phase: TestPhase::Listening,
+			recording: VecDeque::new(),
+			level: 0.0,
+			loudest: 0.0,
+		}
+	}
+
+	/// Take what the microphone hears, and return what has to be played in the meantime.
+	fn step(&mut self, block: &[i16]) -> Option<Vec<i16>> {
+		let mut played = None;
+		let shown = match self.phase {
+			TestPhase::Listening => {
+				self.recording.extend(block);
+				if self.recording.len() >= SoundTest::LENGTH.as_secs() as usize * RATE as usize {
+					self.phase = TestPhase::Playing;
+				}
+				block
+			}
+			TestPhase::Playing => {
+				let count = self.recording.len().min(block.len());
+				if count == 0 {
+					self.phase = TestPhase::Done;
+				}
+				let both_sides: Vec<i16> = self.recording.drain(..count).flat_map(|sample| [sample; 2]).collect();
+				&*played.insert(both_sides)
+			}
+			TestPhase::Done => &[],
+		};
+
+		// It goes up at once and comes down slowly, or nobody could follow it.
+		let loudest = shown.iter().map(|sample| f32::from(sample.unsigned_abs()) / 32768.0);
+		self.level = loudest.fold(self.level * 0.93, f32::max);
+		if self.phase == TestPhase::Listening {
+			self.loudest = self.loudest.max(self.level);
+		}
+		played
+	}
+}
+
+/// Something that sound can come from or go to.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SoundDevice {
+	/// For the settings.
+	pub id: String,
+	/// For people.
+	pub name: String,
+}
+
+/// All microphones and all speakers. This asks the sound server, so it can take a moment.
+pub fn list_devices() -> (Vec<SoundDevice>, Vec<SoundDevice>) {
+	let Some(host) = host_with_names() else {
+		return Default::default();
+	};
+	let describe = |devices: Vec<Device>| {
+		let devices = devices.into_iter().filter_map(|device| {
+			let name = device.description().ok()?.name().to_owned();
+			let id = device.id().ok()?.id().to_owned();
+			// Everything that is played can be recorded too, but that isn't a microphone.
+			(!id.ends_with(".monitor")).then_some((name, id))
+		});
+		(number_names(devices.collect()).into_iter())
+			.map(|(name, id)| SoundDevice { id, name })
+			.collect()
+	};
+	(describe(microphones(&host)), describe(speakers(&host)))
+}
+
+fn microphones(host: &Host) -> Vec<Device> {
+	host.input_devices().map(Iterator::collect).unwrap_or_default()
+}
+
+fn speakers(host: &Host) -> Vec<Device> {
+	host.output_devices().map(Iterator::collect).unwrap_or_default()
+}
+
+/// The sound system that knows what devices are called. On Linux that's the sound server.
+fn host_with_names() -> Option<Host> {
+	#[cfg(target_os = "linux")]
+	return cpal::host_from_id(cpal::HostId::PulseAudio)
+		.inspect_err(|e| tracing::warn!("Sound: {e}"))
+		.ok();
+	#[cfg(not(target_os = "linux"))]
+	Some(cpal::default_host())
+}
+
+/// The sound system whose default device moves along when the person picks another one on the desktop. With the sound
+/// server, cpal would stay with the one that was the default at the start.
+fn host_with_default() -> Option<Host> {
+	#[cfg(target_os = "linux")]
+	return cpal::host_from_id(cpal::HostId::Alsa).ok();
+	#[cfg(not(target_os = "linux"))]
+	Some(cpal::default_host())
+}
+
+/// The device with this name. If it isn't there right now, or if there is no name, it's the default one.
+fn find_device(
+	id: Option<&str>,
+	list: impl FnOnce(&Host) -> Vec<Device>,
+	default: impl FnOnce(&Host) -> Option<Device>,
+) -> Option<Device> {
+	let is_it = |device: &Device| device.id().is_ok_and(|found| Some(found.id()) == id);
+	let chosen = id.and_then(|_| list(&host_with_names()?).into_iter().find(is_it));
+	if chosen.is_none()
+		&& let Some(id) = id
+	{
+		tracing::info!("Sound: {id} is not there, so it's the default device");
+	}
+	chosen.or_else(|| default(&host_with_default()?))
+}
+
 /// Play what the function makes, one block after another.
-fn play(mut make: impl FnMut(&mut [Frame]) + Send + 'static) -> Result<Stream, String> {
-	let device = cpal::default_host().default_output_device();
+fn play(id: Option<&str>, mut make: impl FnMut(&mut [Frame]) + Send + 'static) -> Result<Stream, String> {
+	let device = find_device(id, speakers, Host::default_output_device);
 	let device = device.ok_or("there are no speakers")?;
 	let ranges = device.supported_output_configs().map_err(|e| e.to_string())?.collect();
 	let config = choose_config(ranges, 2, || device.default_output_config())?;
@@ -281,16 +537,20 @@ fn play(mut make: impl FnMut(&mut [Frame]) + Send + 'static) -> Result<Stream, S
 	open(&config, |config, format| {
 		let next = Arc::clone(&next);
 		match format {
-			SampleFormat::F32 => device.build_output_stream(config, callback::<f32>(channels, next), log_error, None),
-			SampleFormat::I32 => device.build_output_stream(config, callback::<i32>(channels, next), log_error, None),
-			_ => device.build_output_stream(config, callback::<i16>(channels, next), log_error, None),
+			SampleFormat::F32 => {
+				device.build_output_stream(config, callback::<f32>(channels, next), log_errors(), None)
+			}
+			SampleFormat::I32 => {
+				device.build_output_stream(config, callback::<i32>(channels, next), log_errors(), None)
+			}
+			_ => device.build_output_stream(config, callback::<i16>(channels, next), log_errors(), None),
 		}
 	})
 }
 
 /// Give what the microphone hears to the function, one block after another.
-fn record(mut take: impl FnMut(&mut [i16]) + Send + 'static) -> Result<Stream, String> {
-	let device = cpal::default_host().default_input_device();
+fn record(id: Option<&str>, mut take: impl FnMut(&mut [i16]) + Send + 'static) -> Result<Stream, String> {
+	let device = find_device(id, microphones, Host::default_input_device);
 	let device = device.ok_or("there is no microphone")?;
 	let ranges = device.supported_input_configs().map_err(|e| e.to_string())?.collect();
 	let config = choose_config(ranges, 1, || device.default_input_config())?;
@@ -327,31 +587,39 @@ fn record(mut take: impl FnMut(&mut [i16]) + Send + 'static) -> Result<Stream, S
 	open(&config, |config, format| {
 		let put = Arc::clone(&put);
 		match format {
-			SampleFormat::F32 => device.build_input_stream(config, callback::<f32>(channels, put), log_error, None),
-			SampleFormat::I32 => device.build_input_stream(config, callback::<i32>(channels, put), log_error, None),
-			_ => device.build_input_stream(config, callback::<i16>(channels, put), log_error, None),
+			SampleFormat::F32 => device.build_input_stream(config, callback::<f32>(channels, put), log_errors(), None),
+			SampleFormat::I32 => device.build_input_stream(config, callback::<i32>(channels, put), log_errors(), None),
+			_ => device.build_input_stream(config, callback::<i16>(channels, put), log_errors(), None),
 		}
 	})
 }
 
-fn log_error(error: cpal::StreamError) {
-	tracing::warn!("Sound: {error}");
+/// Says it once when the same thing goes wrong many times in a row, as it does until a new stream is ready.
+fn log_errors() -> impl FnMut(cpal::Error) {
+	let mut last = String::new();
+	move |error| {
+		let error = error.to_string();
+		if error != last {
+			tracing::warn!("Sound: {error}");
+			last = error;
+		}
+	}
 }
 
 /// Start with a small delay, or with the one that the device wants if that doesn't work.
 fn open<E: Display>(
 	supported: &SupportedStreamConfig,
-	mut build: impl FnMut(&StreamConfig, SampleFormat) -> Result<Stream, E>,
+	mut build: impl FnMut(StreamConfig, SampleFormat) -> Result<Stream, E>,
 ) -> Result<Stream, String> {
 	let mut config = supported.config();
 	if let SupportedBufferSize::Range { min, max } = *supported.buffer_size() {
 		config.buffer_size = BufferSize::Fixed((supported.sample_rate() / 100).clamp(min, max.max(min)));
 	}
 
-	let stream = build(&config, supported.sample_format()).or_else(|e| {
+	let stream = build(config, supported.sample_format()).or_else(|e| {
 		tracing::info!("Sound: trying the default buffer, because of this: {e}");
 		config.buffer_size = BufferSize::Default;
-		build(&config, supported.sample_format())
+		build(config, supported.sample_format())
 	});
 	let stream = stream.map_err(|e| e.to_string())?;
 	stream.play().map_err(|e| e.to_string())?;
@@ -487,5 +755,37 @@ mod tests {
 		assert!(loudest(0.0, 0.2) > 0.05);
 		assert!(loudest(0.0, 0.88) < 0.2);
 		assert_eq!(loudest(0.9, 3.0), 0.0);
+	}
+
+	#[test]
+	fn hearing_yourself() {
+		let mut test = TestState::new();
+		let mut played = Vec::new();
+		let mut blocks = 0;
+		while test.phase != TestPhase::Done {
+			// Loud at first, then almost nothing. What it hears while it plays doesn't matter.
+			let sample = match test.phase {
+				TestPhase::Listening if blocks < 100 => 16384,
+				TestPhase::Listening => 1,
+				_ => i16::MIN,
+			};
+			played.extend(test.step(&[sample; BLOCK]).unwrap_or_default());
+			blocks += 1;
+			if blocks == 50 {
+				assert_eq!((test.level, played.len()), (0.5, 0));
+			}
+			if blocks == 350 {
+				assert!(test.level < 0.01, "{}", test.level);
+			}
+		}
+		assert_eq!(blocks, 801);
+		assert_eq!(played.len(), 2 * 4 * RATE as usize);
+		assert_eq!((played[0], played[played.len() - 1]), (16384, 1));
+		assert_eq!(test.loudest, 0.5);
+	}
+
+	#[test]
+	fn volumes() {
+		assert_eq!((gain(0), gain(100), gain(200)), (0.0, 1.0, 4.0));
 	}
 }

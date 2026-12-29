@@ -38,12 +38,12 @@ use tokio::{
 use crate::{
 	session::{self, Session},
 	store::Page,
-	voice::VoiceEvent,
+	voice::{Devices, VoiceEvent},
 };
 use api::{Api, ApiError, LoginOutcome, SearchQuery, SearchResults};
 use desktop::{Desktop, Notification, NotificationAction};
 use gateway::{GatewayCommand, OwnVoiceState};
-use types::{Channel, Emoji, Id, Message, Update};
+use types::{Channel, Emoji, Id, Message, Status, Update};
 
 pub mod altcha;
 pub mod api;
@@ -117,6 +117,7 @@ pub enum Command {
 		channel: Id,
 		message: Id,
 	},
+	SetStatus(Status),
 	OpenDm(Id),
 	AcceptInvite(String),
 
@@ -166,6 +167,10 @@ pub enum Event {
 	},
 	/// The token stopped working. Only used on the way from the gateway to [`Net`].
 	SessionExpired,
+
+	/// What the settings page asked for.
+	Devices(Devices),
+	CameraTestFailed(String),
 
 	Resumed,
 	Disconnected {
@@ -715,6 +720,12 @@ impl Online {
 					tracing::warn!("Could not mark a channel as read: {e}");
 				}
 			})),
+			Command::SetStatus(status) => drop(tokio::spawn(async move {
+				// The new one comes back with an update.
+				if let Err(e) = api.set_status(status).await {
+					report(&events, "Could not change your status", e);
+				}
+			})),
 			Command::OpenDm(user) => drop(tokio::spawn(async move {
 				match api.open_dm(user).await {
 					Ok(channel) => events.send(Event::DmOpened(channel)),
@@ -1104,7 +1115,14 @@ mod live_tests {
 						}
 						Effect::Send(_) => {}
 						Effect::Connect(session, grant) => {
-							self.engine = Some(Engine::start(session, grant, false, false, self.sender.clone()));
+							self.engine = Some(Engine::start(
+								session,
+								grant,
+								false,
+								false,
+								Default::default(),
+								self.sender.clone(),
+							));
 						}
 						Effect::HangUp => self.engine = None,
 						Effect::Engine(command) => self.engine.as_ref().unwrap().send(command),

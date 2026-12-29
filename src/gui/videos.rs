@@ -50,20 +50,24 @@ impl Videos {
 	}
 
 	/// Call once per frame, before anything is drawn.
-	pub fn start_frame(&mut self, ui: &mut UiContext, renderer: &mut Renderer, frames: Option<&Frames>) {
+	pub fn start_frame(&mut self, ui: &mut UiContext, renderer: &mut Renderer, sources: &[&Frames]) {
 		let wanted = self.wanted.take();
 		self.pictures.retain(|id, picture| {
-			let is_wanted = frames.is_some() && wanted.contains_key(id);
+			let is_wanted = !sources.is_empty() && wanted.contains_key(id);
 			if !is_wanted {
 				ui.delete_image(renderer, picture.texture);
 			}
 			is_wanted
 		});
 
-		let Some(frames) = frames else { return };
-		frames.set_shown(wanted.keys().cloned());
+		for frames in sources {
+			frames.set_shown(wanted.keys().cloned());
+		}
 		for (id, (max_width, max_height)) in wanted {
-			let Some(image) = frames.take(&id, max_width, max_height) else {
+			let mut images = sources
+				.iter()
+				.filter_map(|frames| frames.take(&id, max_width, max_height));
+			let Some(image) = images.next() else {
 				continue;
 			};
 			let raw = RawImage {

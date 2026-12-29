@@ -113,6 +113,7 @@ search:
   message_gone: The message isn't there anymore.
 
 notification:
+  new_message: New message
   open: Open
 
 call:
@@ -142,3 +143,60 @@ call:
     age: This channel is only for adults.
     no_server: This server isn't set up for calls, or its voice server doesn't answer.
     other: "The server didn't let you in (%{code})."
+
+settings:
+  title: Settings
+  account: Account
+  voice: Voice and video
+  notifications: Notifications
+  appearance: Appearance
+
+  status: Your status
+  online: Online
+  idle: Idle
+  do_not_disturb: Do not disturb
+  invisible: Invisible
+  busy_about: You get no notifications and nothing rings.
+  website: Open the website
+  website_about: Your name, picture, password and everything else about your account can be changed on the website.
+
+  default_device: Same as the desktop
+  default_camera: The first one that works
+  device_missing: Not connected. Using the default until it's back
+  microphone: Microphone
+  microphone_volume: Microphone volume
+  test_microphone: Test the microphone
+  test_microphone_about: Say something for a few seconds, and hear it the way others would.
+  say_something: "Say something… %{seconds}"
+  hear_yourself: This is how others hear you.
+  microphone_silent: It was silent. Is this the right microphone, and is it turned on?
+  sound_problem: "That didn't work: %{error}"
+  stop: Stop
+  speakers: Speakers or headphones
+  speaker_volume: Volume
+  test_speakers: Play a sound
+  camera: Camera
+  test_camera: Show the camera
+
+  processing: Microphone extras
+  noise: Remove noise
+  noise_about: Takes out fans, keyboards and other sounds that aren't you.
+  echo: Remove echo
+  echo_about: Keeps others from hearing themselves when you use speakers.
+  gain: Adjust the volume automatically
+  gain_about: Makes you louder when you speak softly, and the other way around.
+
+  busy: Your status is "Do not disturb", so there are no notifications right now.
+  messages: Show new messages
+  messages_about: Only while you aren't looking at the conversation. Muted channels stay quiet.
+  message_sound: Play a sound with them
+  show_text: Show what's in the message
+  show_text_about: Without this, they only say who wrote.
+  ringtone: Ring when someone calls
+  ringtone_about: The notification about the call is there either way.
+  test_notification: Show one now
+  test_title: Fluster
+  test_body: Notifications work!
+
+  zoom: Zoom
+  zoom_about: Ctrl and +, − or 0 work everywhere in Fluster.

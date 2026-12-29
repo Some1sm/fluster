@@ -21,7 +21,11 @@ use std::sync::Arc;
 
 use dioxus_devtools::subsecond;
 use image::ImageFormat;
-use tracing_subscriber::filter::LevelFilter;
+use tracing_subscriber::{
+	filter::{LevelFilter, Targets},
+	layer::SubscriberExt,
+	util::SubscriberInitExt,
+};
 use uing::glam::Vec2;
 use winit::{
 	dpi::LogicalSize,
@@ -35,6 +39,7 @@ mod call;
 mod gui;
 mod net;
 mod session;
+mod settings;
 mod store;
 mod voice;
 
@@ -43,19 +48,21 @@ rust_i18n::i18n!("locales", fallback = "en");
 const FLUSTER_LOGO_64X64: &[u8] = include_bytes!("../assets/images/fluster-logo-64x64.png");
 
 fn main() {
-	tracing_subscriber::fmt()
-		.event_format(
-			tracing_subscriber::fmt::format()
-				.with_ansi(true)
-				.with_file(false)
-				.with_level(true)
-				.with_source_location(false)
-				.with_line_number(false)
-				.with_thread_names(true)
-				.compact(),
-		)
-		.with_max_level(LevelFilter::INFO)
-		.init();
+	let format = tracing_subscriber::fmt::layer().event_format(
+		tracing_subscriber::fmt::format()
+			.with_ansi(true)
+			.with_file(false)
+			.with_level(true)
+			.with_source_location(false)
+			.with_line_number(false)
+			.with_thread_names(true)
+			.compact(),
+	);
+	// The last one complains whenever we're done with a device.
+	let filter = Targets::new()
+		.with_default(LevelFilter::INFO)
+		.with_target("pulseaudio", LevelFilter::OFF);
+	tracing_subscriber::registry().with(format).with(filter).init();
 
 	#[cfg(debug_assertions)]
 	dioxus_devtools::connect_subsecond();

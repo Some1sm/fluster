@@ -31,7 +31,8 @@ use crate::net::{
 	api::PAGE_SIZE,
 	types::{
 		Call, Channel, Emoji, GuildReady, GuildSettings, Id, Member, Message, NotificationLevel, RELATIONSHIP_FRIEND,
-		Reaction, Ready, Relationship, Role, Update, User, UserSettings, VoiceState, channel_type, notify_about,
+		Reaction, Ready, Relationship, Role, Status, Update, User, UserSettings, VoiceState, channel_type,
+		notify_about,
 	},
 	upload::Upload,
 };
@@ -125,8 +126,8 @@ pub struct Store {
 	/// Only for the channel that is on the screen.
 	pub context: Option<Context>,
 	guild_settings: HashMap<Option<Id>, GuildSettings>,
-	/// "Do not disturb".
-	do_not_disturb: bool,
+	/// What we want others to see.
+	pub status: Status,
 	/// Everyone in a voice channel or a call, by connection.
 	voice_states: HashMap<String, VoiceState>,
 	/// The calls that are going on in private conversations, with the people whose devices ring.
@@ -304,7 +305,7 @@ impl Store {
 		let Some(channel) = self.channel(message.channel_id) else {
 			return false;
 		};
-		if message.author.id == self.me.id || self.do_not_disturb {
+		if message.author.id == self.me.id || self.is_busy() {
 			return false;
 		}
 
@@ -335,7 +336,7 @@ impl Store {
 
 	/// Whether the person doesn't want to be disturbed.
 	pub fn is_busy(&self) -> bool {
-		self.do_not_disturb
+		self.status == Status::DoNotDisturb
 	}
 
 	/// Whether there are people to talk with in the call of this conversation. We could still be in there ourselves for
@@ -758,7 +759,7 @@ impl Store {
 	}
 
 	fn set_settings(&mut self, settings: UserSettings) {
-		self.do_not_disturb = settings.status.as_deref() == Some("dnd");
+		self.status = (settings.status.as_deref().and_then(Status::from_name)).unwrap_or_default();
 		self.guild_order = (settings.guild_folders.into_iter())
 			.flat_map(|folder| folder.guild_ids)
 			.collect();

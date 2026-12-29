@@ -54,40 +54,77 @@ pub enum CaptureEvent {
 	},
 }
 
+/// Where pictures come from.
+pub enum Source {
+	/// The one with this name, or the first one that works.
+	Camera(Option<String>),
+	Screen,
+}
+
 pub struct Capture {
 	pub id: u64,
 	is_stopped: Arc<AtomicBool>,
 }
 
 impl Capture {
+	/// Start to send pictures.
 	pub fn start(
-		is_screen: bool,
+		from: Source,
 		events: UnboundedSender<CaptureEvent>,
 		preview: impl Fn(BoxVideoFrame) + Send + 'static,
 	) -> Self {
+		// Sources for pictures start a task of their own.
+		let runtime = Handle::current();
+		let on_event = move |event| {
+			let _ = events.send(event);
+		};
+		Self::start_with(from, Some(runtime), on_event, preview)
+	}
+
+	/// Only look at the pictures. The function learns when it's over.
+	pub fn preview(
+		from: Source,
+		on_stop: impl Fn(Option<String>) + Send + Sync + 'static,
+		preview: impl Fn(BoxVideoFrame) + Send + 'static,
+	) -> Self {
+		let on_event = move |event| {
+			if let CaptureEvent::Stopped { error, .. } = event {
+				on_stop(error);
+			}
+		};
+		Self::start_with(from, None, on_event, preview)
+	}
+
+	fn start_with(
+		from: Source,
+		runtime: Option<Handle>,
+		on_event: impl Fn(CaptureEvent) + Send + Sync + 'static,
+		preview: impl Fn(BoxVideoFrame) + Send + 'static,
+	) -> Self {
+		let is_screen = matches!(from, Source::Screen);
 		static COUNTER: AtomicU64 = AtomicU64::new(0);
 		let id = COUNTER.fetch_add(1, Ordering::Relaxed);
 		let is_stopped = Arc::new(AtomicBool::new(false));
 
+		let on_event: Arc<OnEvent> = Arc::new(on_event);
 		let mut sink = Sink {
 			id,
 			is_screen,
+			is_sending: runtime.is_some(),
 			is_stopped: Arc::clone(&is_stopped),
-			events: events.clone(),
+			on_event: Arc::clone(&on_event),
 			preview: Box::new(preview),
 			source: None,
 			start: Instant::now(),
 			last: None,
 		};
-		let runtime = Handle::current();
 		let run = move || {
-			// Sources for pictures start a task of their own.
-			let _guard = runtime.enter();
-			let result = match is_screen {
-				true => screen::capture(&mut sink),
-				false => camera::capture(&mut sink),
+			let _guard = runtime.as_ref().map(Handle::enter);
+			let result = match from {
+				Source::Screen => screen::capture(&mut sink),
+				Source::Camera(name) => camera::capture(&mut sink, name.as_deref()),
 			};
-			let _ = events.send(CaptureEvent::Stopped {
+			on_event(CaptureEvent::Stopped {
 				id,
 				is_screen,
 				error: result.err(),
@@ -106,12 +143,16 @@ impl Drop for Capture {
 	}
 }
 
+type OnEvent = dyn Fn(CaptureEvent) + Send + Sync;
+
 /// Where the pictures go.
 pub struct Sink {
 	id: u64,
 	is_screen: bool,
+	/// Without this, it's only a preview.
+	is_sending: bool,
 	is_stopped: Arc<AtomicBool>,
-	events: UnboundedSender<CaptureEvent>,
+	on_event: Arc<OnEvent>,
 	preview: Box<dyn Fn(BoxVideoFrame) + Send>,
 	source: Option<NativeVideoSource>,
 	start: Instant,
@@ -124,13 +165,21 @@ impl Sink {
 	}
 
 	pub fn put(&mut self, buffer: I420Buffer) {
+		if !self.is_sending {
+			return (self.preview)(VideoFrame {
+				rotation: VideoRotation::VideoRotation0,
+				timestamp_us: 0,
+				buffer: Box::new(buffer),
+			});
+		}
+
 		let source = self.source.get_or_insert_with(|| {
 			let resolution = VideoResolution {
 				width: buffer.width(),
 				height: buffer.height(),
 			};
 			let source = NativeVideoSource::new(resolution, self.is_screen);
-			let _ = self.events.send(CaptureEvent::Started {
+			(self.on_event)(CaptureEvent::Started {
 				id: self.id,
 				is_screen: self.is_screen,
 				source: source.clone(),

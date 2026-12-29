@@ -13,7 +13,7 @@ Native, lightweight desktop client for [Fluxer](https://fluxer.app).
 
 This is a fork of [Speykious/fluster](https://github.com/Speykious/fluster). Speykious made the look, the
 login screen, the widgets and [uing](https://git.speykious.dev/Speykious/uing), the GUI framework that it all
-runs on. This fork adds what was missing to use it as a chat client.
+runs on. A copy of uing with a small change is in [vendor/uing](vendor/uing/Readme.md). This fork adds what was missing to use it as a chat client.
 
 > [!IMPORTANT]
 > The original is made by a human, without any AI. **This fork is not**: the networking, the chat screens and
@@ -33,6 +33,8 @@ runs on. This fork adds what was missing to use it as a chat client.
 - **Desktop notifications** for messages and calls. They follow the notification settings of your account, and
   you can answer or decline a call right there.
 - **Search**, in one channel or in a whole community, and jumping to what you found.
+- **Settings**, behind the gear at the bottom left: your status, which microphone, speakers and camera to use and
+  how loud, noise and echo removal, what notifications show, and the zoom.
 - Pictures, embeds, links, mentions, code blocks and spoilers.
 - Joining a community with an invite link.
 - Reconnecting by itself.
@@ -41,14 +43,14 @@ runs on. This fork adds what was missing to use it as a chat client.
 
 - Threads, forums and stages.
 - Bold, italics and other inline formatting is shown as it was typed. Custom emoji are shown by their name.
-- Making an account and changing settings happen on the website.
+- Making an account, and changing your name, picture, password or what a community notifies you about, happen on
+  the website.
 
 Calls:
 
 - They need a server that uses LiveKit. Fluxer's newer voice server and calls directly between two devices
   aren't supported. Fluster tells you when a channel needs the official app.
-- The microphone and the speakers are the default ones of your system, and there are no volume controls for
-  single people.
+- There are no volume controls for single people.
 - Screen sharing has no sound. On X11 it's always the first screen. On Wayland, your desktop asks which screen
   or window you want to share.
 
@@ -60,7 +62,19 @@ Files and notifications:
 
 It is young, so expect bugs, and keep the official app around for the rest.
 
-The session token is saved in `~/.config/fluster/session.json`, which only your user can read.
+The session token is saved in `~/.config/fluster/session.json`, which only your user can read. The settings are
+in `settings.json` next to it.
+
+## Trying it without a second person
+
+In the settings, below *Voice and video*:
+
+- **Test the microphone** listens for a few seconds and then plays back what others would hear.
+- **Play a sound** uses the speakers that you picked, at the volume that you picked.
+- **Show the camera** shows its picture to you only.
+
+*Notifications* has a button that shows one. All of these stay on your computer, and you can change devices in the
+middle of a call.
 
 ## Running it
 
@@ -88,8 +102,7 @@ Outside of Nix, the build downloads a WebRTC library from LiveKit, and needs the
 The login page has a field for the server. `fluster https://chat.example` and the `FLUSTER_SERVER` variable
 fill it in.
 
-If you have more than one camera, `FLUSTER_CAMERA=/dev/video2` picks one. `FLUSTER_CAMERA=test` sends a moving
-test picture, without touching a real camera.
+`FLUSTER_CAMERA=test` sends a moving test picture, without touching a real camera.
 
 ## Keys
 
@@ -100,7 +113,8 @@ test picture, without touching a real camera.
 | <kbd>↑</kbd> in an empty box | Edit your last message |
 | <kbd>Ctrl</kbd>+<kbd>V</kbd> | Paste text, files or a picture |
 | <kbd>Ctrl</kbd>+<kbd>F</kbd> | Search |
-| <kbd>Esc</kbd> | Cancel a reply or an edit, or close the search |
+| <kbd>Ctrl</kbd>+<kbd>+</kbd>, <kbd>−</kbd> or <kbd>0</kbd> | Zoom in, out, or back to 100 % |
+| <kbd>Esc</kbd> | Cancel a reply or an edit, or close the search or the settings |
 
 ## Searching
 

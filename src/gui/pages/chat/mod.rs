@@ -42,7 +42,6 @@ use crate::{
 	gui::{
 		SceneState,
 		images::Images,
-		set_text_input,
 		text::{self, StoreNames},
 		theme::{FONT_SIZE_SM, SPACING_1_5, SPACING_4, Theme},
 		videos::Videos,
@@ -52,11 +51,12 @@ use crate::{
 		api::SearchResults,
 		desktop::{Notification, NotificationAction},
 		new_nonce, open_in_browser,
-		types::{Emoji, Id, Message, Update, channel_type, message_type},
+		types::{Emoji, Id, Message, Status, Update, channel_type, message_type},
 		upload::{MAX_FILES, Upload},
 	},
+	settings::Settings,
 	store::{Page, Pending, Store},
-	voice::{Engine, Ringtone, StreamId, VoiceEvent},
+	voice::{CameraTest, Engine, Frames, Ringtone, SoundTest, StreamId, VoiceCommand, VoiceEvent, list_devices},
 };
 
 mod composer;
@@ -65,6 +65,8 @@ pub use home::invite_key;
 mod messages;
 mod search;
 pub use search::search_key;
+mod settings;
+pub use settings::{Section, SettingsPage, zoom_in, zoom_out};
 mod sidebar;
 mod voice;
 
@@ -92,6 +94,16 @@ pub enum Action {
 	AcceptInvite,
 	AskToSignOut,
 	SignOut,
+
+	OpenSettings(Section),
+	CloseSettings,
+	ChangeSettings(Box<Settings>),
+	OpenPicker(Option<settings::Picker>),
+	SetStatus(Status),
+	TestMicrophone(bool),
+	TestSpeakers,
+	TestCamera(bool),
+	TestNotification,
 
 	OpenSearch,
 	CloseSearch,
@@ -174,6 +186,11 @@ pub struct ChatState {
 	last_search: u64,
 	focus_search: bool,
 
+	pub settings: Settings,
+	/// They are written to the disk once the mouse button is up, and not for every step of a slider.
+	are_settings_unsaved: bool,
+	pub settings_page: Option<SettingsPage>,
+
 	pub calls: Calls,
 	engine: Option<Engine>,
 	focused_tile: Option<StreamId>,
@@ -224,7 +241,7 @@ impl<'a> View<'a> {
 }
 
 pub fn chat(state: &mut SceneState, ui: &mut UiContext) -> WidgetReaction {
-	state.chat.start_frame(&state.store);
+	state.chat.start_frame(&state.store, ui);
 
 	let view = View {
 		theme: &state.theme,
@@ -246,7 +263,11 @@ pub fn chat(state: &mut SceneState, ui: &mut UiContext) -> WidgetReaction {
 	{
 		let guilds = sidebar::guild_list(&view, ui);
 		ui.add_child(window_frame, guilds);
-
+	}
+	if let Some(page) = &view.chat.settings_page {
+		let settings = settings::settings(&view, ui, page);
+		ui.add_child(window_frame, settings);
+	} else {
 		let channels = sidebar::channel_list(&view, ui);
 		ui.add_child(window_frame, channels);
 
@@ -306,13 +327,15 @@ pub fn chat(state: &mut SceneState, ui: &mut UiContext) -> WidgetReaction {
 	chat.edit_last = false;
 	chat.typed = false;
 	chat.composer_key = composer.map(|(key, _)| key.hash());
-	if let (Some((key, id)), Some(text)) = (composer, &chat.compose) {
-		set_text_input(ui, key, "");
+	if let (Some((_, id)), Some(text)) = (composer, &chat.compose) {
 		ui.focus_on(Some(id));
-		if !text.is_empty() {
-			// Like typing it, so that the cursor ends up behind it.
-			ui.on_text_input_action(TextInputAction::Commit, false, text, None);
-		}
+		// Like typing it, so that the cursor ends up behind it. The cursor can still be somewhere in the old text, so
+		// just putting another one there isn't enough.
+		ui.on_text_input_action(TextInputAction::SelectAll, false, "", None);
+		match text.is_empty() {
+			true => ui.on_text_input_action(TextInputAction::DeleteLeftChar, false, "", None),
+			false => ui.on_text_input_action(TextInputAction::Commit, false, text, None),
+		};
 		chat.compose = None;
 	}
 	if chat.focus_search && search_input.is_some() {
@@ -372,8 +395,22 @@ fn banners(view: &View, ui: &mut UiContext, main: WidgetId) {
 }
 
 impl ChatState {
+	pub fn new(settings: Settings) -> Self {
+		Self {
+			settings,
+			..Self::default()
+		}
+	}
+
 	/// Leave places that are gone, for example after being removed from a community.
-	fn start_frame(&mut self, store: &Store) {
+	fn start_frame(&mut self, store: &Store, ui: &UiContext) {
+		if self.are_settings_unsaved && !ui.mouse().l_pressed.0 {
+			self.save_settings();
+		}
+		if let Some(page) = &mut self.settings_page {
+			page.start_frame();
+		}
+
 		if self.guild.is_some_and(|id| store.guild(id).is_none()) {
 			self.guild = None;
 			self.channel = None;
@@ -383,9 +420,33 @@ impl ChatState {
 		}
 	}
 
-	/// What the current call shows.
-	pub fn frames(&self) -> Option<&crate::voice::Frames> {
-		self.engine.as_ref().map(|engine| &engine.frames)
+	/// Where moving pictures come from: the current call, and the settings page.
+	pub fn frames(&self) -> Vec<&Frames> {
+		let call = self.engine.as_ref().map(|engine| &engine.frames);
+		let test = (self.settings_page.as_ref())
+			.and_then(|page| page.camera_test.as_ref())
+			.map(|test| &test.frames);
+		call.into_iter().chain(test).collect()
+	}
+
+	pub fn change_settings(&mut self, settings: Settings) {
+		let is_for_calls = settings.sound != self.settings.sound || settings.camera != self.settings.camera;
+		if is_for_calls && let Some(engine) = &self.engine {
+			engine.send(VoiceCommand::Change(Box::new(settings.clone())));
+		}
+		if let Some(page) = &mut self.settings_page
+			&& let Some(test) = &mut page.microphone_test
+		{
+			test.audio.change(&settings.sound);
+		}
+		self.settings = settings;
+		self.are_settings_unsaved = true;
+	}
+
+	pub fn save_settings(&mut self) {
+		if std::mem::take(&mut self.are_settings_unsaved) {
+			self.settings.save();
+		}
 	}
 
 	fn carry_out(&mut self, effects: Vec<Effect>, net: &NetHandle) {
@@ -393,8 +454,14 @@ impl ChatState {
 			match effect {
 				Effect::Send(command) => net.send(command),
 				Effect::Connect(session, grant) => {
+					// The camera can only be used once.
+					if let Some(page) = &mut self.settings_page {
+						page.camera_test = None;
+					}
 					let (is_muted, is_deaf) = (self.calls.is_muted(), self.calls.is_deaf());
-					self.engine = Some(Engine::start(session, grant, is_muted, is_deaf, net.event_sender()));
+					let (settings, events) = (self.settings.clone(), net.event_sender());
+					let engine = Engine::start(session, grant, is_muted, is_deaf, settings, events);
+					self.engine = Some(engine);
 				}
 				Effect::HangUp => {
 					self.engine = None;
@@ -432,6 +499,7 @@ impl ChatState {
 
 	/// The window is about to close.
 	pub fn quit(&mut self, store: &Store, net: &NetHandle) {
+		self.save_settings();
 		if self.calls.current.is_some() {
 			self.leave_call(store, net);
 			// Say goodbye before everything stops. The others would see us in there for a while otherwise.
@@ -452,12 +520,18 @@ impl ChatState {
 		if let Some(channel) = ringing.and_then(|id| store.channel(id))
 			&& !store.is_busy()
 		{
-			self.ringtone = Ringtone::start();
+			if self.settings.notifications.ringtone {
+				self.ringtone = (Ringtone::start(&self.settings.sound))
+					.inspect_err(|e| tracing::warn!("Cannot ring: {e}"))
+					.ok();
+			}
 			net.send(Command::Notify(Notification {
 				channel: channel.id,
 				title: store.channel_name(channel),
 				body: t!("call.calls_you").into_owned(),
 				is_call: true,
+				// That's the ringtone.
+				has_sound: false,
 			}));
 		}
 		self.ringing = ringing;
@@ -465,10 +539,12 @@ impl ChatState {
 
 	/// Tell the desktop about a new message, unless the person is looking at it already.
 	pub fn notify(&mut self, message: &Message, store: &Store, net: &NetHandle, is_window_focused: bool) {
-		let is_seen = is_window_focused && self.channel == Some(message.channel_id) && store.context.is_none();
+		let is_shown = self.settings_page.is_none() && self.channel == Some(message.channel_id);
+		let is_seen = is_window_focused && is_shown && store.context.is_none();
 		// A call that rings has its own notification.
 		let is_ringing = message.kind == message_type::CALL && self.ringing == Some(message.channel_id);
-		if is_seen || is_ringing || !store.should_notify(message) {
+		let wanted = &self.settings.notifications;
+		if is_seen || is_ringing || !wanted.messages || !store.should_notify(message) {
 			return;
 		}
 		let Some(channel) = store.channel(message.channel_id) else {
@@ -493,10 +569,12 @@ impl ChatState {
 			channel: channel.id,
 			title: place.map_or_else(|| author.to_owned(), |place| format!("{author} ({place})")),
 			body: match messages::is_written(message) {
+				_ if !wanted.show_text => t!("notification.new_message").into_owned(),
 				true => text::describe(message, &names),
 				false => messages::system_text(message, author),
 			},
 			is_call: false,
+			has_sound: wanted.sound,
 		}));
 	}
 
@@ -632,6 +710,7 @@ impl ChatState {
 	}
 
 	pub fn open_channel(&mut self, channel: Id, store: &mut Store, ui: &UiContext) {
+		self.close_settings();
 		if self.channel == Some(channel) || store.channel(channel).is_none() {
 			return;
 		}
@@ -647,11 +726,48 @@ impl ChatState {
 		self.compose = Some(self.drafts.remove(&channel).unwrap_or_default());
 	}
 
+	pub fn open_settings(&mut self, section: Section, net: &NetHandle, ui: &UiContext) {
+		if self.settings_page.is_none() {
+			// The composer goes away, and what was typed with it.
+			self.compose = self.composer_text(ui).map(str::to_owned);
+		}
+		let page = self.settings_page.get_or_insert_default();
+		page.section = section;
+		page.open_picker = None;
+		page.stop_tests();
+		if section == Section::Voice {
+			// Something could have been plugged in since the last time.
+			list_devices(net.event_sender());
+		}
+	}
+
+	pub fn close_settings(&mut self) {
+		self.settings_page = None;
+	}
+
+	fn test_camera(&mut self, net: &NetHandle) {
+		let camera = self.settings.camera.clone();
+		if let Some(page) = &mut self.settings_page {
+			page.camera_problem = None;
+			// The old one has to let go of the camera first.
+			page.camera_test = None;
+			page.camera_test = Some(CameraTest::start(camera, net.event_sender()));
+		}
+	}
+
+	pub fn on_camera_test_failed(&mut self, error: &str) {
+		if let Some(page) = &mut self.settings_page {
+			page.camera_test = None;
+			page.camera_problem = Some(t!("call.camera_failed", error => error).into_owned());
+		}
+	}
+
 	fn leave_channel(&mut self, store: &mut Store, ui: &UiContext) {
 		let Some(channel) = self.channel.take() else { return };
 		// The text of an edit makes no sense as a draft.
 		if self.editing.is_none()
-			&& let Some(text) = self.composer_text(ui)
+			// While the settings are open, the text waits to be put back.
+			&& let Some(text) = self.composer_text(ui).or(self.compose.as_deref())
 			&& !text.trim().is_empty()
 		{
 			self.drafts.insert(channel, text.to_owned());
@@ -709,6 +825,7 @@ impl ChatState {
 
 		match action {
 			Action::OpenGuild(guild) => {
+				self.close_settings();
 				self.leave_channel(store, ui);
 				self.guild = guild;
 				if let Some(guild) = guild {
@@ -744,6 +861,65 @@ impl ChatState {
 			}
 			Action::AskToSignOut => self.confirm_sign_out = true,
 			Action::SignOut => net.send(Command::Logout),
+
+			Action::OpenSettings(section) => self.open_settings(section, net, ui),
+			Action::CloseSettings => self.close_settings(),
+			Action::ChangeSettings(settings) => {
+				let is_new_camera = settings.camera != self.settings.camera;
+				self.change_settings(*settings);
+				if is_new_camera
+					&& self
+						.settings_page
+						.as_ref()
+						.is_some_and(|page| page.camera_test.is_some())
+				{
+					self.test_camera(net);
+				}
+			}
+			Action::OpenPicker(picker) => {
+				if let Some(page) = &mut self.settings_page {
+					page.open_picker = picker;
+					if picker.is_some() {
+						list_devices(net.event_sender());
+					}
+				}
+			}
+			Action::SetStatus(status) => net.send(Command::SetStatus(status)),
+			Action::TestMicrophone(is_on) => {
+				if let Some(page) = &mut self.settings_page {
+					page.microphone_verdict = None;
+					page.microphone_test = is_on.then(|| SoundTest::start(&self.settings.sound));
+				}
+			}
+			Action::TestSpeakers => {
+				if let Some(page) = &mut self.settings_page {
+					page.speaker_problem = None;
+					page.speaker_test = None;
+					match Ringtone::start(&self.settings.sound) {
+						Ok(ringtone) => {
+							page.speaker_test = Some((ringtone, Instant::now()));
+							net.send(Command::TickIn(Ringtone::ONCE));
+						}
+						Err(e) => {
+							page.speaker_problem = Some(t!("settings.sound_problem", error => e).into_owned());
+						}
+					}
+				}
+			}
+			Action::TestCamera(true) => self.test_camera(net),
+			Action::TestCamera(false) => {
+				if let Some(page) = &mut self.settings_page {
+					page.camera_test = None;
+				}
+			}
+			Action::TestNotification => net.send(Command::Notify(Notification {
+				// No channel has this number, so clicking on it only brings the window to the front.
+				channel: Id(0),
+				title: t!("settings.test_title").into_owned(),
+				body: t!("settings.test_body").into_owned(),
+				is_call: false,
+				has_sound: self.settings.notifications.sound,
+			})),
 
 			Action::OpenSearch => self.open_search(),
 			Action::CloseSearch => self.close_search(net),
@@ -818,6 +994,10 @@ impl ChatState {
 				self.carry_out(effects, net);
 			}
 			Action::ToggleCamera => {
+				// Only one of them can have the camera.
+				if let Some(page) = &mut self.settings_page {
+					page.camera_test = None;
+				}
 				let effects = self.calls.toggle_camera();
 				self.carry_out(effects, net);
 			}

@@ -53,10 +53,13 @@ use tokio::{
 	time::timeout,
 };
 
-use crate::net::{Event, Events, Image};
+use crate::{
+	net::{Event, Events, Image},
+	settings::Settings,
+};
 use audio::Audio;
-pub use audio::Ringtone;
-use capture::{Capture, CaptureEvent};
+pub use audio::{Ringtone, SoundDevice, SoundTest, TestPhase};
+use capture::{Capture, CaptureEvent, Source};
 
 mod audio;
 mod camera;
@@ -95,6 +98,8 @@ pub enum VoiceCommand {
 	Screen(bool),
 	/// Screens are only received while someone looks at them.
 	Watch(StreamId, bool),
+	/// Go on with these.
+	Change(Box<Settings>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -219,6 +224,77 @@ fn rotate(image: Image, rotation: VideoRotation) -> Image {
 	}
 }
 
+/// The devices that the person can choose from.
+#[derive(Debug, Default)]
+pub struct Devices {
+	pub microphones: Vec<SoundDevice>,
+	pub speakers: Vec<SoundDevice>,
+	pub cameras: Vec<String>,
+}
+
+/// The same model twice needs different names.
+fn number_names<T>(devices: Vec<(String, T)>) -> Vec<(String, T)> {
+	let mut named: Vec<(String, T)> = Vec::new();
+	for (name, device) in devices {
+		let is_new = |name: &String| named.iter().all(|(other, _)| other != name);
+		let numbered = (2..).map(|number| format!("{name} ({number})"));
+		let name = std::iter::once(name.clone()).chain(numbered).find(is_new);
+		named.push((name.unwrap_or_default(), device));
+	}
+	named
+}
+
+/// Find out which devices there are. They come as an event, because that can take a moment.
+pub fn list_devices(events: Events) {
+	let run = move || {
+		let (microphones, speakers) = audio::list_devices();
+		events.send(Event::Devices(Devices {
+			microphones,
+			speakers,
+			cameras: camera::list(),
+		}));
+	};
+	(std::thread::Builder::new().name("devices".into()).spawn(run)).expect("cannot start a thread for the devices");
+}
+
+/// Shows what the camera sees, without sending it anywhere. Dropping it turns the camera off.
+pub struct CameraTest {
+	pub frames: Frames,
+	_capture: Capture,
+}
+
+impl CameraTest {
+	/// Under this name, the picture is in the frames.
+	pub fn stream() -> StreamId {
+		StreamId {
+			connection: "camera test".into(),
+			is_screen: false,
+		}
+	}
+
+	pub fn start(camera: Option<String>, events: Events) -> Self {
+		let frames = Frames::default();
+		let show = {
+			let (frames, events) = (frames.clone(), events.clone());
+			let stream = Self::stream();
+			move |frame| {
+				if frames.put(&stream, frame) {
+					events.wake();
+				}
+			}
+		};
+		let on_stop = move |error| {
+			if let Some(error) = error {
+				events.send(Event::CameraTestFailed(error));
+			}
+		};
+		Self {
+			frames,
+			_capture: Capture::preview(Source::Camera(camera), on_stop, show),
+		}
+	}
+}
+
 /// A connection to a voice server. Dropping it hangs up.
 pub struct Engine {
 	commands: UnboundedSender<VoiceCommand>,
@@ -257,7 +333,14 @@ impl Output {
 impl Engine {
 	/// The events come with the number of the session, because an old one can still say something after the next
 	/// one was started.
-	pub fn start(session: u64, grant: Grant, is_muted: bool, is_deaf: bool, events: Events) -> Self {
+	pub fn start(
+		session: u64,
+		grant: Grant,
+		is_muted: bool,
+		is_deaf: bool,
+		settings: Settings,
+		events: Events,
+	) -> Self {
 		let (commands, receiver) = unbounded_channel();
 		let frames = Frames::default();
 		let output = Output {
@@ -274,7 +357,7 @@ impl Engine {
 				.enable_all()
 				.build();
 			match runtime {
-				Ok(runtime) => runtime.block_on(run(grant, is_muted, is_deaf, receiver, output)),
+				Ok(runtime) => runtime.block_on(run(grant, is_muted, is_deaf, settings, receiver, output)),
 				Err(e) => output.send(VoiceEvent::Ended(e.to_string())),
 			}
 		};
@@ -292,6 +375,7 @@ async fn run(
 	grant: Grant,
 	is_muted: bool,
 	is_deaf: bool,
+	settings: Settings,
 	mut commands: UnboundedReceiver<VoiceCommand>,
 	output: Output,
 ) {
@@ -333,6 +417,7 @@ async fn run(
 		audio: None,
 		microphone: None,
 		is_muted,
+		settings,
 		captures: [None, None],
 		captured,
 		watching: HashSet::new(),
@@ -375,6 +460,7 @@ struct Call {
 	audio: Option<Audio>,
 	microphone: Option<LocalAudioTrack>,
 	is_muted: bool,
+	settings: Settings,
 
 	/// The camera and the screen.
 	captures: [Option<Sending>; 2],
@@ -394,13 +480,12 @@ struct Sending {
 
 impl Call {
 	async fn start_audio(&mut self, is_deaf: bool) {
-		let audio = Audio::start(self.is_muted, is_deaf);
-		for problem in &audio.problems {
-			self.output
-				.problem("Something is wrong with your sound devices", problem);
-		}
-
-		let track = LocalAudioTrack::create_audio_track("microphone", RtcAudioSource::Native(audio.microphone.clone()));
+		let source = Audio::new_source();
+		let track = LocalAudioTrack::create_audio_track("microphone", RtcAudioSource::Native(source.clone()));
+		let audio = Audio::for_call(&self.settings.sound, source);
+		audio.mute(self.is_muted);
+		audio.deafen(is_deaf);
+		self.report_problems(&audio);
 		self.audio = Some(audio);
 		if self.is_muted {
 			track.mute();
@@ -413,6 +498,26 @@ impl Call {
 		match us.publish_track(LocalTrack::Audio(track.clone()), options).await {
 			Ok(_) => self.microphone = Some(track),
 			Err(e) => self.output.problem("The others can't hear you", e),
+		}
+	}
+
+	fn report_problems(&self, audio: &Audio) {
+		for problem in &audio.problems {
+			self.output
+				.problem("Something is wrong with your sound devices", problem);
+		}
+	}
+
+	async fn change(&mut self, settings: Settings) {
+		let is_new_camera = settings.camera != self.settings.camera;
+		self.settings = settings;
+		if let Some(mut audio) = self.audio.take() {
+			audio.change(&self.settings.sound);
+			self.report_problems(&audio);
+			self.audio = Some(audio);
+		}
+		if is_new_camera && self.captures[0].is_some() {
+			self.set_capture(false, true).await;
 		}
 	}
 
@@ -444,6 +549,7 @@ impl Call {
 				};
 				self.subscribe();
 			}
+			VoiceCommand::Change(settings) => self.change(*settings).await,
 		}
 	}
 
@@ -467,7 +573,11 @@ impl Call {
 			let (output, stream) = (self.output.clone(), self.own_stream(is_screen));
 			move |frame| output.show(&stream, frame)
 		};
-		let capture = Capture::start(is_screen, self.captured.clone(), preview);
+		let from = match is_screen {
+			true => Source::Screen,
+			false => Source::Camera(self.settings.camera.clone()),
+		};
+		let capture = Capture::start(from, self.captured.clone(), preview);
 		self.captures[slot] = Some(Sending { capture, track: None });
 	}
 
@@ -632,7 +742,10 @@ impl Call {
 	fn stop_receiving(&mut self, sid: &TrackSid) {
 		if let Some((task, stream)) = self.receiving.remove(sid) {
 			task.abort();
-			if let Some(stream) = stream {
+			// When someone switches to another camera, that one can be here before the old one is gone.
+			let is_replaced =
+				|stream: &StreamId| self.receiving.values().any(|(_, other)| other.as_ref() == Some(stream));
+			if let Some(stream) = stream.filter(|stream| !is_replaced(stream)) {
 				self.output.frames.remove(&stream);
 				self.output.announce_streams();
 			}
@@ -667,6 +780,13 @@ mod tests {
 		let connection = |identity: &str| connection_of(&identity.to_owned().into());
 		assert_eq!(connection("user_123_ab_c-d"), "ab_c-d");
 		assert_eq!(connection("someone"), "someone");
+	}
+
+	#[test]
+	fn names() {
+		let devices = ["Webcam", "Other", "Webcam", "Webcam"].map(|name| (name.to_owned(), ()));
+		let names: Vec<_> = number_names(devices.into()).into_iter().map(|(name, _)| name).collect();
+		assert_eq!(names, ["Webcam", "Other", "Webcam (2)", "Webcam (3)"]);
 	}
 
 	#[test]

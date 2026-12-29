@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 
 use super::{
 	altcha::{self, AltchaError},
-	types::{Channel, Discovery, Id, Message, parse_list},
+	types::{Channel, Discovery, Id, Message, Status, parse_list},
 	upload::{self, Progress, Upload},
 };
 use crate::store::Page;
@@ -460,6 +460,12 @@ impl Api {
 	pub async fn ack(&self, channel: Id, message: Id) -> Result<(), ApiError> {
 		let path = format!("/channels/{channel}/messages/{message}/ack");
 		self.request(Method::POST, &path, Some(&json!({})), None).await?;
+		Ok(())
+	}
+
+	pub async fn set_status(&self, status: Status) -> Result<(), ApiError> {
+		let body = json!({"status": status.name(), "status_resets_at": null, "status_resets_to": null});
+		(self.request(Method::PATCH, "/users/@me/settings", Some(&body), None)).await?;
 		Ok(())
 	}
 

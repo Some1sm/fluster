@@ -32,15 +32,11 @@ rustPlatform.buildRustPackage {
       ../assets/fluster-logo-square.svg
       ../locales
       ../src
+      ../vendor
     ];
   };
 
-  cargoLock = {
-    lockFile = ../Cargo.lock;
-    outputHashes = {
-      "uing-0.1.0" = "sha256-vyMKOOO0STZER8yO4Y2IbCDZhi6hwd1fdyohm3Xo008=";
-    };
-  };
+  cargoLock.lockFile = ../Cargo.lock;
 
   # Calls use the WebRTC library from nixpkgs. Otherwise the build would download one.
   inherit (callPackage ./webrtc.nix { }) env;

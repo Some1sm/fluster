@@ -38,15 +38,37 @@ use winit::{
 pub trait Scene: UingApp<KeyEvent> {
 	/// Someone dragged a file onto the window. Several files come one after another.
 	fn on_dropped_file(&mut self, path: PathBuf);
+	/// How much bigger everything is than the desktop asks for.
+	fn zoom(&self) -> f32;
 	/// The last chance to do something.
 	fn on_close(&mut self);
 }
 
 pub struct WinitUingAppState {
 	window: Arc<Window>,
+	/// What the desktop asks for.
+	window_scale: f32,
+	/// What is used, which includes the zoom.
 	scale_factor: f32,
+	/// Where the mouse is, in pixels.
+	cursor: Vec2,
 	renderer: Renderer,
 	uing_app: Box<dyn Scene>,
+}
+
+impl WinitUingAppState {
+	/// Use the scale that the desktop and the person want.
+	fn update_scale(&mut self, viewport: UVec2) {
+		let scale_factor = self.window_scale * self.uing_app.zoom();
+		if scale_factor != self.scale_factor {
+			self.scale_factor = scale_factor;
+			self.uing_app.ui_mut().set_scale_factor(scale_factor);
+			(self.renderer).resize(viewport.x as i32, viewport.y as i32, scale_factor);
+			// The mouse is still at the same pixel, but that's another place now.
+			self.uing_app.on_cursor_moved(self.cursor / scale_factor);
+			self.window.request_redraw();
+		}
+	}
 }
 
 pub struct FlusterApp {
@@ -106,12 +128,16 @@ impl ApplicationHandler for FlusterApp {
 
 		window.request_redraw();
 
-		self.state = Some(WinitUingAppState {
+		let mut state = WinitUingAppState {
 			window,
+			window_scale: scale_factor,
 			scale_factor,
+			cursor: Vec2::ZERO,
 			renderer,
 			uing_app: scene,
-		});
+		};
+		state.update_scale(self.viewport);
+		self.state = Some(state);
 	}
 
 	fn window_event(
@@ -133,7 +159,8 @@ impl ApplicationHandler for FlusterApp {
 			WindowEvent::CursorMoved { position, .. } => {
 				if let Some(state) = self.state.as_mut() {
 					state.window.request_redraw();
-					(state.uing_app).on_cursor_moved(vec2(position.x as f32, position.y as f32) / state.scale_factor);
+					state.cursor = vec2(position.x as f32, position.y as f32);
+					(state.uing_app).on_cursor_moved(state.cursor / state.scale_factor);
 				}
 			}
 
@@ -183,10 +210,8 @@ impl ApplicationHandler for FlusterApp {
 			// On Wayland, the real scale is only known after the window is shown.
 			WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
 				if let Some(state) = self.state.as_mut() {
-					state.scale_factor = scale_factor as f32;
-					state.uing_app.ui_mut().set_scale_factor(state.scale_factor);
-					(state.renderer).resize(self.viewport.x as i32, self.viewport.y as i32, state.scale_factor);
-					state.window.request_redraw();
+					state.window_scale = scale_factor as f32;
+					state.update_scale(self.viewport);
 				}
 			}
 
@@ -254,6 +279,7 @@ impl ApplicationHandler for FlusterApp {
 						state.uing_app.ui_mut().request_next_frame();
 					});
 
+					state.update_scale(self.viewport);
 					let scale_factor = state.scale_factor;
 
 					let viewport = self.viewport.as_vec2() / scale_factor;

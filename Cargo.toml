@@ -3,7 +3,7 @@ name = "fluster"
 description = "A native desktop client for Fluxer."
 authors = ["Speykious", "Some1sm"]
 license = "AGPL-3.0"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 repository = "https://github.com/Some1sm/fluster"
 
@@ -37,7 +37,8 @@ tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt", "rt
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-native-roots"] }
 
 # Voice and video. LiveKit is what Fluxer servers use for calls.
-cpal = "0.17"
+# The pulseaudio feature is only used on Linux, and works with PipeWire too.
+cpal = { version = "0.18", features = ["pulseaudio"] }
 livekit = { version = "=0.7.32", features = ["rustls-tls-native-roots"] }
 # These have to be the ones that belong together, and that match the WebRTC library in nixpkgs. Newer ones are
 # allowed by the requirements of livekit, but do not compile with it.
@@ -53,7 +54,8 @@ winit = "0.30.13"
 # UI
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 rust-i18n = "4.0"
-uing = { git = "https://git.speykious.dev/Speykious/uing.git", rev = "772b859", features = [
+# A copy with a fix for text inputs, see its readme.
+uing = { path = "vendor/uing", features = [
 	"inspector",
 	"image",
 	"winit",

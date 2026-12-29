@@ -37,6 +37,7 @@ pub struct Notification {
 	pub title: String,
 	pub body: String,
 	pub is_call: bool,
+	pub has_sound: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -186,6 +187,7 @@ mod linux {
 				title,
 				body,
 				is_call,
+				has_sound,
 			} = notification;
 			let server = self.server.get_or_try_init(|| self.connect()).await?;
 
@@ -210,12 +212,13 @@ mod linux {
 				),
 			]);
 			if is_call {
-				// It stays there while it rings. We make the sound ourselves.
+				// It stays there while it rings.
 				hints.insert("urgency", Value::from(2_u8));
-				hints.insert("suppress-sound", Value::from(true));
-			} else {
-				hints.insert("sound-name", Value::from("message-new-instant"));
 			}
+			match has_sound {
+				true => hints.insert("sound-name", Value::from("message-new-instant")),
+				false => hints.insert("suppress-sound", Value::from(true)),
+			};
 
 			let previous = self.shown.lock().unwrap().get(&channel).copied().unwrap_or(0);
 			let timeout = if is_call { 0 } else { -1 };

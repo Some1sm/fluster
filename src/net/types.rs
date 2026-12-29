@@ -295,6 +295,34 @@ pub struct Ready {
 	pub user_guild_settings: Vec<GuildSettings>,
 }
 
+/// What the others see next to the name.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+	#[default]
+	Online,
+	Idle,
+	DoNotDisturb,
+	Invisible,
+}
+
+impl Status {
+	pub const ALL: [Self; 4] = [Self::Online, Self::Idle, Self::DoNotDisturb, Self::Invisible];
+
+	/// How the server calls it.
+	pub fn name(self) -> &'static str {
+		match self {
+			Self::Online => "online",
+			Self::Idle => "idle",
+			Self::DoNotDisturb => "dnd",
+			Self::Invisible => "invisible",
+		}
+	}
+
+	pub fn from_name(name: &str) -> Option<Self> {
+		Self::ALL.into_iter().find(|status| status.name() == name)
+	}
+}
+
 /// The settings of the account that are used here.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct UserSettings {

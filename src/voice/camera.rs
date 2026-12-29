@@ -18,8 +18,8 @@
  */
 //! Pictures of the camera.
 //!
-//! It's the first camera that works. The environment variable `FLUSTER_CAMERA` can name another one, or `test` for
-//! a picture that is made up.
+//! It's the one from the settings, or the first one that works. The environment variable `FLUSTER_CAMERA` can name
+//! the file of another one, or `test` for a picture that is made up.
 
 use std::time::Instant;
 
@@ -27,19 +27,36 @@ use livekit::webrtc::video_frame::I420Buffer;
 
 use super::capture::{Sink, wait_for_next};
 
-pub fn capture(sink: &mut Sink) -> Result<(), String> {
+const TEST: &str = "test";
+
+/// The names of all cameras.
+pub fn list() -> Vec<String> {
 	match std::env::var("FLUSTER_CAMERA") {
-		Ok(name) if name == "test" => {
-			capture_test_picture(sink);
+		Ok(name) if name == TEST => vec!["Stripes".into(), "Other stripes".into()],
+		Ok(name) => vec![name],
+		Err(_) => device::list().into_iter().map(|(name, _)| name).collect(),
+	}
+}
+
+pub fn capture(sink: &mut Sink, name: Option<&str>) -> Result<(), String> {
+	match std::env::var("FLUSTER_CAMERA") {
+		Ok(camera) if camera == TEST => {
+			capture_test_picture(sink, name == Some("Other stripes"));
 			Ok(())
 		}
-		Ok(name) => device::capture(sink, &[name.into()]),
-		Err(_) => device::capture(sink, &device::list()),
+		Ok(path) => device::capture(sink, &[path.into()]),
+		Err(_) => {
+			let mut cameras = device::list();
+			// The one that was chosen comes first. If it isn't there, any other one is better than none.
+			cameras.sort_by_key(|(found, _)| Some(found.as_str()) != name);
+			let paths: Vec<_> = cameras.into_iter().map(|(_, path)| path).collect();
+			device::capture(sink, &paths)
+		}
 	}
 }
 
 /// Colorful stripes that move.
-fn capture_test_picture(sink: &mut Sink) {
+fn capture_test_picture(sink: &mut Sink, is_other: bool) {
 	let mut last = Instant::now();
 	let mut offset = 0;
 	while !sink.is_stopped() {
@@ -51,6 +68,7 @@ fn capture_test_picture(sink: &mut Sink) {
 				for (column, value) in line.iter_mut().enumerate() {
 					let (column, row) = (column << shift, row << shift);
 					*value = match shift {
+						0 if is_other => 60 + ((row + offset) / 8 % 128) as u8,
 						0 => 60 + ((column + offset) / 8 % 128) as u8,
 						_ if stride_u == stride => (column / 5) as u8,
 						_ => (row / 3) as u8,
@@ -70,7 +88,7 @@ mod device {
 
 	use super::Sink;
 
-	pub fn list() -> Vec<PathBuf> {
+	pub fn list() -> Vec<(String, PathBuf)> {
 		Vec::new()
 	}
 
@@ -81,21 +99,28 @@ mod device {
 
 #[cfg(target_os = "linux")]
 mod device {
-	use std::{io, path::PathBuf, time::Duration};
+	use std::{
+		io,
+		path::PathBuf,
+		time::{Duration, Instant},
+	};
 
 	use v4l::{
 		Device, Format, FourCC,
 		buffer::Type,
+		capability::Flags,
 		io::{mmap::Stream, traits::CaptureStream},
 		video::{Capture, capture::Parameters},
 	};
 
 	use super::{super::capture::FRAMES_PER_SECOND, Sink, jpeg_to_i420, yuyv_to_i420};
+	use crate::voice::number_names;
 
 	const JPEG: FourCC = FourCC { repr: *b"MJPG" };
 	const YUYV: FourCC = FourCC { repr: *b"YUYV" };
 
-	pub fn list() -> Vec<PathBuf> {
+	/// The name and the file of each camera. Asking for the name doesn't turn them on.
+	pub fn list() -> Vec<(String, PathBuf)> {
 		let Ok(devices) = std::fs::read_dir("/dev") else {
 			return Vec::new();
 		};
@@ -105,29 +130,56 @@ mod device {
 			.filter(|path| number(path).is_some())
 			.collect();
 		paths.sort_by_key(number);
-		paths
+
+		let cameras = paths.into_iter().filter_map(|path| {
+			let device = Device::with_path(&path).ok()?;
+			let about = device.query_caps().ok()?;
+			// Most cameras have a second file, which has no pictures.
+			let has_pictures = about.capabilities.contains(Flags::VIDEO_CAPTURE);
+			let has_formats = has_pictures && device.enum_formats().is_ok_and(|formats| !formats.is_empty());
+			has_formats.then(|| (about.card.trim().to_owned(), path))
+		});
+		number_names(cameras.collect())
 	}
+
+	/// Someone else uses it.
+	const BUSY: i32 = 16;
+	/// How long to wait for that to change. The preview needs a moment to stop when a call takes over.
+	const PATIENCE: Duration = Duration::from_millis(1500);
 
 	pub fn capture(sink: &mut Sink, paths: &[PathBuf]) -> Result<(), String> {
 		let mut error = "there is no camera".to_owned();
+		let start = Instant::now();
 		for path in paths {
-			let (device, format) = match open(path) {
+			let opened = loop {
+				let opened = open(path);
+				let is_busy = opened.as_ref().is_err_and(|e| e.raw_os_error() == Some(BUSY));
+				if !is_busy || start.elapsed() > PATIENCE || sink.is_stopped() {
+					break opened;
+				}
+				std::thread::sleep(Duration::from_millis(100));
+			};
+			let (device, format) = match opened {
 				Ok(opened) => opened,
 				Err(e) => {
 					tracing::info!("Camera {}: {e}", path.display());
 					// The first one is the most likely one to be meant.
 					if error == "there is no camera" {
-						error = e.to_string();
+						error = explain(&e);
 					}
 					continue;
 				}
 			};
-			return read(sink, &device, &format).map_err(|e| match e.raw_os_error() {
-				Some(16) => "another program is using the camera".to_owned(),
-				_ => e.to_string(),
-			});
+			return read(sink, &device, &format).map_err(|e| explain(&e));
 		}
 		Err(error)
+	}
+
+	fn explain(error: &io::Error) -> String {
+		match error.raw_os_error() {
+			Some(BUSY) => "another program is using the camera".to_owned(),
+			_ => error.to_string(),
+		}
 	}
 
 	fn open(path: &PathBuf) -> io::Result<(Device, Format)> {

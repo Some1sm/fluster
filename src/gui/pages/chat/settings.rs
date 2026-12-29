@@ -1,0 +1,848 @@
+/*
+ * Copyright (C) 2026 Some1sm
+ *
+ * This file is part of Fluster.
+ *
+ * Fluster is free software: you can redistribute it and/or modify it under the
+ * terms of the GNU Affero General Public License as published by the Free
+ * Software Foundation, either version 3 of the License, or (at your option) any
+ * later version.
+ *
+ * Fluster is distributed in the hope that it will be useful, but WITHOUT ANY
+ * WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR
+ * A PARTICULAR PURPOSE. See the GNU Affero General Public License for more
+ * details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with Fluster. If not, see <https://www.gnu.org/licenses/>.
+ */
+//! The settings page. It covers everything next to the list of communities.
+
+use std::time::Instant;
+
+use rust_i18n::t;
+use uing::{
+	Anchor, UiContext, WidgetId, WidgetKey, WidgetReaction,
+	components::{ButtonColors, ToggleSwitchColors},
+	glam::Vec4,
+	parley::FontWeight,
+	prelude::{FILL, HUG_ROUND, fixed},
+	wk,
+};
+use winit::window::CursorIcon;
+
+use super::{Action, View, sidebar, voice};
+use crate::{
+	gui::{
+		components::{
+			button::{ButtonBuilder, ButtonSize, ButtonStyle},
+			icon::{PhosphorIcon, phosphor_icon, phosphor_icon_bold},
+			label::Label,
+			slider::slider,
+		},
+		theme::*,
+	},
+	net::types::Status,
+	settings::{MAX_VOLUME, MAX_ZOOM, MIN_ZOOM, Settings},
+	voice::{CameraTest, Devices, Ringtone, SoundTest, StreamId, TestPhase},
+};
+
+const NAVIGATION_WIDTH: f32 = 240.0;
+const MAX_CONTENT_WIDTH: f32 = 640.0;
+const ZOOM_STEP: u32 = 10;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub enum Section {
+	#[default]
+	Account,
+	Voice,
+	Notifications,
+	Appearance,
+}
+
+/// A list that can be opened to pick a device.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Picker {
+	Microphone,
+	Speakers,
+	Camera,
+}
+
+/// Everything here stops when the page is closed.
+#[derive(Default)]
+pub struct SettingsPage {
+	pub section: Section,
+	/// Unknown until the answer is there.
+	pub devices: Option<Devices>,
+	pub open_picker: Option<Picker>,
+	pub microphone_test: Option<SoundTest>,
+	/// What came out of the last test, if that's something to talk about.
+	pub microphone_verdict: Option<String>,
+	pub speaker_test: Option<(Ringtone, Instant)>,
+	pub speaker_problem: Option<String>,
+	pub camera_test: Option<CameraTest>,
+	pub camera_problem: Option<String>,
+}
+
+impl SettingsPage {
+	/// Turn off everything that listens, looks or makes noise.
+	pub fn stop_tests(&mut self) {
+		self.microphone_test = None;
+		self.microphone_verdict = None;
+		self.speaker_test = None;
+		self.speaker_problem = None;
+		self.camera_test = None;
+		self.camera_problem = None;
+	}
+
+	/// End the tests that are over.
+	pub fn start_frame(&mut self) {
+		if let Some(test) = &self.microphone_test {
+			let (phase, _, loudest) = test.state();
+			// If nothing arrives at all, there will never be an end.
+			let is_stuck = phase == TestPhase::Listening && test.start.elapsed() > 2 * SoundTest::LENGTH;
+			let is_silent = phase != TestPhase::Listening && loudest < SoundTest::SILENCE;
+			if let Some(problem) = test.audio.problems.first() {
+				self.microphone_verdict = Some(t!("settings.sound_problem", error => problem).into_owned());
+				self.microphone_test = None;
+			} else if is_stuck || is_silent {
+				self.microphone_verdict = Some(t!("settings.microphone_silent").into_owned());
+				self.microphone_test = None;
+			} else if phase == TestPhase::Done {
+				self.microphone_test = None;
+			}
+		}
+		if (self.speaker_test.as_ref()).is_some_and(|(_, start)| start.elapsed() >= Ringtone::ONCE) {
+			self.speaker_test = None;
+		}
+	}
+}
+
+pub fn settings(view: &View, ui: &mut UiContext, page: &SettingsPage) -> WidgetReaction {
+	let theme = view.theme;
+	let frame = (ui.build_widget(wk!())).size_fill().flex_row(0.0).build();
+
+	let navigation = (ui.build_widget(wk!()))
+		.size_wh(fixed(NAVIGATION_WIDTH), FILL)
+		.flex_col(SPACING_1)
+		.pad_all(SPACING_3)
+		.build();
+	{
+		let tp = theme.tp_regular(FONT_SIZE_MD).font_weight(FontWeight::SEMI_BOLD);
+		let title = ui.build_widget(wk!()).size_hug_round().pad_all(SPACING_2_5).build();
+		let text = ui.label(wk!(), &t!("settings.title"), &tp).build();
+		ui.add_child(title, text);
+		ui.add_child(navigation, title);
+
+		let sections = [
+			(Section::Account, PhosphorIcon::User, t!("settings.account")),
+			(Section::Voice, PhosphorIcon::Microphone, t!("settings.voice")),
+			(Section::Notifications, PhosphorIcon::Bell, t!("settings.notifications")),
+			(Section::Appearance, PhosphorIcon::Palette, t!("settings.appearance")),
+		];
+		for (i, (section, icon, name)) in sections.into_iter().enumerate() {
+			let is_open = page.section == section;
+			let row = choice_row(view, ui, wk!(i), Mark::Icon(icon), &name, is_open);
+			if row.l_clicked() && !is_open {
+				view.act(Action::OpenSettings(section));
+			}
+			ui.add_child(navigation, row);
+		}
+
+		let version = concat!("Fluster ", env!("CARGO_PKG_VERSION"));
+		let tp = theme.tp_regular(FONT_SIZE_XS).color(theme.text_tertiary);
+		let holder = ui.build_widget(wk!()).size_hug_round().pad_all(SPACING_2_5).build();
+		let version = ui.label(wk!(), version, &tp).build();
+		ui.add_child(holder, version);
+		ui.add_child(navigation, holder);
+
+		if let Some(panel) = voice::panel(view, ui) {
+			let space = ui.build_widget(wk!()).size_fill().build();
+			ui.add_child(navigation, space);
+			ui.add_child(navigation, panel);
+		}
+	}
+	ui.add_child(frame, navigation);
+
+	let main = (ui.build_widget(wk!()))
+		.color(theme.background_secondary_lighter)
+		.size_fill()
+		.flex_col(0.0)
+		.clip_content()
+		.build();
+	{
+		super::banners(view, ui, main.id());
+		if let Some(incoming) = voice::incoming(view, ui) {
+			ui.add_child(main, incoming);
+		}
+
+		// Each section has a place of its own, so that it starts at its top.
+		let key = wk!(page.section as usize);
+		let width = (ui.widgets.get_from_key_hash(key.hash())).map(|widget| widget.solved_rect().size.x);
+		let area = (ui.build_widget(key))
+			.size_fill()
+			.pad_hv(SPACING_8, SPACING_6)
+			.clip_content()
+			.scrollable()
+			.build();
+		match width.filter(|width| *width > 0.0) {
+			Some(width) => {
+				let width = (width - 2.0 * SPACING_8 - SPACING_10).clamp(200.0, MAX_CONTENT_WIDTH);
+				let column = (ui.build_widget(wk!(page.section as usize)))
+					.size_wh(fixed(width), HUG_ROUND)
+					.flex_col(SPACING_4)
+					.build();
+				let content = Content {
+					view,
+					page,
+					width,
+					column: column.id(),
+				};
+				match page.section {
+					Section::Account => content.account(ui),
+					Section::Voice => content.voice(ui),
+					Section::Notifications => content.notifications(ui),
+					Section::Appearance => content.appearance(ui),
+				}
+				ui.add_child(area, column);
+			}
+			// It's known in the next frame.
+			None => ui.request_next_frame(),
+		}
+
+		// It stays in the corner while the rest scrolls.
+		let holder = ui.build_widget(wk!()).size_fill().build();
+		ui.add_child(holder, area);
+		let corner = (ui.build_widget(wk!()))
+			.size_hug_round()
+			.pad_all(SPACING_4)
+			.anchorigin(Anchor::TOP_RIGHT)
+			.build();
+		let close = (ButtonBuilder::new())
+			.style(ButtonStyle::GhostMuted)
+			.size(ButtonSize::Small)
+			.icon_start(Some(PhosphorIcon::X))
+			.build(ui, theme, wk!());
+		if close.l_clicked() {
+			view.act(Action::CloseSettings);
+		}
+		ui.add_child(corner, close);
+		ui.add_child(holder, corner);
+		ui.add_child(main, holder);
+	}
+	ui.add_child(frame, main);
+	frame
+}
+
+/// What is in front of a line.
+enum Mark {
+	None,
+	Icon(PhosphorIcon),
+	Dot(u32),
+}
+
+/// A line that can be picked.
+fn choice_row(
+	view: &View,
+	ui: &mut UiContext,
+	key: WidgetKey,
+	mark: Mark,
+	name: &str,
+	is_chosen: bool,
+) -> WidgetReaction {
+	let theme = view.theme;
+	let regular = match is_chosen {
+		true => theme.background_modifier_selected,
+		false => TRANSPARENT_BLACK,
+	};
+	let colors = ButtonColors {
+		regular: (regular, TRANSPARENT_BLACK),
+		hovered: (theme.background_modifier_hover, TRANSPARENT_BLACK),
+		pressed: (theme.background_modifier_selected, TRANSPARENT_BLACK),
+	};
+	let row = (ui.btn_box(key, colors))
+		.size_wh(FILL, HUG_ROUND)
+		.pad_hv(SPACING_2_5, SPACING_2)
+		.border_radius(Vec4::splat(RADIUS_MD))
+		.flex_row(SPACING_2_5)
+		.clip_content()
+		.focusable()
+		.build();
+	let color = match is_chosen {
+		true => theme.text_primary,
+		false => theme.text_secondary,
+	};
+	match mark {
+		Mark::None => {}
+		Mark::Icon(icon) => {
+			let icon = phosphor_icon(ui, wk!([key]), icon, 18.0, color).center().build();
+			ui.add_child(row, icon);
+		}
+		Mark::Dot(color) => {
+			let dot = (ui.build_widget(wk!([key])))
+				.size_fixed(10.0, 10.0)
+				.border_radius(Vec4::splat(5.0))
+				.color(color)
+				.center()
+				.build();
+			ui.add_child(row, dot);
+		}
+	}
+	let name = (ui.label(wk!([key]), name, &theme.tp_regular(FONT_SIZE_SM).color(color)))
+		.not_selectable()
+		.center()
+		.build();
+	ui.add_child(row, name);
+	row
+}
+
+/// The right side of the page, from top to bottom.
+struct Content<'a> {
+	view: &'a View<'a>,
+	page: &'a SettingsPage,
+	width: f32,
+	column: WidgetId,
+}
+
+impl Content<'_> {
+	fn theme(&self) -> &Theme {
+		self.view.theme
+	}
+
+	fn settings(&self) -> &Settings {
+		&self.view.chat.settings
+	}
+
+	/// Apply a change. It's ignored if it doesn't change anything.
+	fn change(&self, change: impl FnOnce(&mut Settings)) {
+		let mut settings = self.settings().clone();
+		change(&mut settings);
+		if settings != *self.settings() {
+			self.view.act(Action::ChangeSettings(Box::new(settings)));
+		}
+	}
+
+	fn title(&self, ui: &mut UiContext, key: WidgetKey, text: &str) {
+		let tp = (self.theme().tp_regular(20.0)).font_weight(FontWeight::SEMI_BOLD);
+		let text = ui.label(key, text, &tp).build();
+		ui.add_child(self.column, text);
+	}
+
+	fn heading(&self, ui: &mut UiContext, key: WidgetKey, text: &str) {
+		let tp = (self.theme().tp_regular(FONT_SIZE_SM)).font_weight(FontWeight::SEMI_BOLD);
+		let text = ui.label(key, text, &tp).build();
+		ui.add_child(self.column, text);
+	}
+
+	fn note(&self, ui: &mut UiContext, key: WidgetKey, text: &str, color: u32) {
+		let tp = self.theme().tp_regular(FONT_SIZE_SM).color(color).multiline();
+		let text = ui.label(key, text, &tp).size_wh(FILL, HUG_ROUND).build();
+		ui.add_child(self.column, text);
+	}
+
+	/// A line between two groups.
+	fn divider(&self, ui: &mut UiContext, key: WidgetKey) {
+		let line = (ui.build_widget(key))
+			.size_wh(FILL, fixed(1.0))
+			.color(self.theme().background_modifier_accent)
+			.build();
+		ui.add_child(self.column, line);
+	}
+
+	/// Something that is on or off. Clicking anywhere on it switches it.
+	fn switch(&self, ui: &mut UiContext, key: WidgetKey, name: &str, about: &str, is_on: bool) -> bool {
+		let theme = self.theme();
+		let row = (ui.build_widget(key))
+			.size_wh(FILL, HUG_ROUND)
+			.cursor_icons(CursorIcon::Pointer, CursorIcon::Pointer)
+			.clickable()
+			.build();
+		let labels = (ui.build_widget(wk!([key])))
+			.size_wh(fixed(self.width - 60.0), HUG_ROUND)
+			.flex_col(SPACING_1)
+			.build();
+		let name = (ui.label(wk!([key]), name, &theme.tp_regular(FONT_SIZE_SM)))
+			.not_selectable()
+			.build();
+		ui.add_child(labels, name);
+		if !about.is_empty() {
+			let tp = (theme.tp_regular(FONT_SIZE_XS)).color(theme.text_tertiary).multiline();
+			let about = (ui.label(wk!([key]), about, &tp))
+				.not_selectable()
+				.size_wh(FILL, HUG_ROUND)
+				.build();
+			ui.add_child(labels, about);
+		}
+		ui.add_child(row, labels);
+
+		let background = match is_on {
+			true => theme.brand_primary,
+			false => theme.background_tertiary_hover,
+		};
+		let colors = ToggleSwitchColors {
+			border: background,
+			bg: background,
+			off: theme.text_tertiary,
+			on: WHITE,
+		};
+		let mut is_on = is_on;
+		let holder = (ui.build_widget(wk!([key])))
+			.size_fixed(32.0, 16.0)
+			.anchorigin(Anchor::CENTER_RIGHT)
+			.build();
+		let switch = ui.toggle_switch(wk!([key]), colors, &mut is_on);
+		ui.add_child(holder, switch);
+		ui.add_child(row, holder);
+		ui.add_child(self.column, row);
+		is_on != (row.l_clicked() && !switch.l_clicked())
+	}
+
+	/// A number in percent that can be dragged.
+	fn volume(&self, ui: &mut UiContext, key: WidgetKey, name: &str, value: u32) -> u32 {
+		let theme = self.theme();
+		let mut value = value;
+		let group = (ui.build_widget(key))
+			.size_wh(FILL, HUG_ROUND)
+			.flex_col(SPACING_1)
+			.build();
+		let slider = slider(ui, theme, wk!([key]), self.width, &mut value, (0, MAX_VOLUME), 5);
+		let labels = ui.build_widget(wk!([key])).size_wh(FILL, HUG_ROUND).build();
+		let tp = theme.tp_regular(FONT_SIZE_SM);
+		let name = ui.label(wk!([key]), name, &tp).build();
+		ui.add_child(labels, name);
+		let number = (ui.label(wk!([key]), &format!("{value} %"), &tp.color(theme.text_tertiary)))
+			.anchorigin(Anchor::CENTER_RIGHT)
+			.build();
+		ui.add_child(labels, number);
+		ui.add_child(group, labels);
+		ui.add_child(group, slider);
+		ui.add_child(self.column, group);
+		value
+	}
+
+	/// A list with the chosen one on top. The choices show up below it. Returns the one that was picked.
+	///
+	/// The first choice always is to leave it to the computer, which is `None`.
+	fn picker(
+		&self,
+		ui: &mut UiContext,
+		key: WidgetKey,
+		picker: Picker,
+		automatic: &str,
+		choices: &[(&str, &str)],
+		chosen: Option<&str>,
+	) -> Option<Option<String>> {
+		let theme = self.theme();
+		let is_open = self.page.open_picker == Some(picker);
+		let group = (ui.build_widget(key))
+			.size_wh(FILL, HUG_ROUND)
+			.flex_col(0.0)
+			.color(theme.form_surface_background)
+			.border(
+				theme.background_modifier_accent,
+				Vec4::splat(1.0),
+				Vec4::splat(RADIUS_LG),
+			)
+			.build();
+
+		let found = choices.iter().find(|(id, _)| Some(*id) == chosen);
+		let missing = t!("settings.device_missing");
+		let shown = match (chosen, found) {
+			(None, _) => automatic,
+			(_, Some((_, name))) => name,
+			// Until the list is there, nobody knows.
+			_ if self.page.devices.is_none() => "…",
+			_ => &missing,
+		};
+		let colors = ButtonColors {
+			regular: (TRANSPARENT_BLACK, TRANSPARENT_BLACK),
+			hovered: (theme.background_modifier_hover, TRANSPARENT_BLACK),
+			pressed: (theme.background_modifier_hover, TRANSPARENT_BLACK),
+		};
+		let head = (ui.btn_box(wk!([key]), colors))
+			.size_wh(FILL, HUG_ROUND)
+			.pad_hv(SPACING_4, SPACING_2_5)
+			.border_radius(Vec4::splat(RADIUS_LG))
+			.clip_content()
+			.focusable()
+			.build();
+		let name = (ui.label(wk!([key]), shown, &theme.tp_regular(FONT_SIZE_SM)))
+			.not_selectable()
+			.center_left()
+			.build();
+		ui.add_child(head, name);
+		let caret = (phosphor_icon(ui, wk!([key]), PhosphorIcon::CaretDown, 14.0, theme.text_tertiary))
+			.anchorigin(Anchor::CENTER_RIGHT)
+			.build();
+		ui.add_child(head, caret);
+		if head.l_clicked() {
+			self.view.act(Action::OpenPicker((!is_open).then_some(picker)));
+		}
+		ui.add_child(group, head);
+		ui.add_child(self.column, group);
+		if !is_open {
+			return None;
+		}
+
+		let mut picked = None;
+		let list = (ui.build_widget(wk!([key])))
+			.size_wh(FILL, HUG_ROUND)
+			.flex_col(0.0)
+			.pad_all(SPACING_1)
+			.build();
+		let all = std::iter::once((None, automatic)).chain(choices.iter().map(|(id, name)| (Some(*id), *name)));
+		for (i, (id, name)) in all.enumerate() {
+			let row = choice_row(self.view, ui, wk!([key], i), Mark::None, name, id == chosen);
+			if id == chosen {
+				let check = (phosphor_icon_bold(ui, wk!([key], i), PhosphorIcon::Check, 16.0, theme.text_primary))
+					.center()
+					.build();
+				ui.add_child(row, check);
+			}
+			if row.l_clicked() {
+				picked = Some(id.map(str::to_owned));
+				self.view.act(Action::OpenPicker(None));
+			}
+			ui.add_child(list, row);
+		}
+		ui.add_child(group, list);
+		picked
+	}
+
+	fn button(&self, ui: &mut UiContext, key: WidgetKey, icon: PhosphorIcon, label: &str, action: Action) {
+		let button = (ButtonBuilder::new())
+			.style(ButtonStyle::Secondary)
+			.size(ButtonSize::Small)
+			.icon_start(Some(icon))
+			.label(Some(label))
+			.build(ui, self.theme(), key);
+		if button.l_clicked() {
+			self.view.act(action);
+		}
+		ui.add_child(self.column, button);
+	}
+
+	fn account(&self, ui: &mut UiContext) {
+		let (view, theme) = (self.view, self.theme());
+		let me = &view.store.me;
+		self.title(ui, wk!(), &t!("settings.account"));
+
+		let person = ui.build_widget(wk!()).size_hug_round().flex_row(SPACING_4).build();
+		{
+			let picture = sidebar::user_avatar(view, ui, wk!(), me.id, me.display_name(), 64.0);
+			ui.add_child(person, picture);
+			let labels = ui.build_widget(wk!()).size_hug_round().flex_col(0.0).center().build();
+			let tp = theme.tp_regular(18.0).font_weight(FontWeight::SEMI_BOLD);
+			let name = ui.label(wk!(), me.display_name(), &tp).build();
+			ui.add_child(labels, name);
+			let tp = theme.tp_regular(FONT_SIZE_SM).color(theme.text_tertiary);
+			let username = ui.label(wk!(), &me.username, &tp).build();
+			ui.add_child(labels, username);
+			ui.add_child(person, labels);
+		}
+		ui.add_child(self.column, person);
+
+		self.divider(ui, wk!());
+		self.heading(ui, wk!(), &t!("settings.status"));
+		let list = (ui.build_widget(wk!()))
+			.size_wh(FILL, HUG_ROUND)
+			.flex_col(SPACING_1)
+			.build();
+		for (i, status) in Status::ALL.into_iter().enumerate() {
+			let is_chosen = view.store.status == status;
+			let mark = Mark::Dot(status_color(theme, status));
+			let row = choice_row(view, ui, wk!(i), mark, &status_name(status), is_chosen);
+			if row.l_clicked() && !is_chosen {
+				view.act(Action::SetStatus(status));
+			}
+			ui.add_child(list, row);
+		}
+		ui.add_child(self.column, list);
+		if view.store.status == Status::DoNotDisturb {
+			self.note(ui, wk!(), &t!("settings.busy_about"), theme.text_tertiary);
+		}
+
+		self.divider(ui, wk!());
+		self.note(ui, wk!(), &t!("settings.website_about"), theme.text_tertiary);
+		let (label, url) = (t!("settings.website"), view.chat.webapp.clone());
+		self.button(ui, wk!(), PhosphorIcon::Browser, &label, Action::OpenUrl(url));
+
+		self.divider(ui, wk!());
+		// The first click only asks.
+		let (label, action) = match view.chat.confirm_sign_out {
+			true => (t!("chat.sign_out_confirm"), Action::SignOut),
+			false => (t!("chat.sign_out"), Action::AskToSignOut),
+		};
+		self.button(ui, wk!(), PhosphorIcon::SignOut, &label, action);
+	}
+
+	fn voice(&self, ui: &mut UiContext) {
+		let theme = self.theme();
+		let sound = &self.settings().sound;
+		let nothing = Devices::default();
+		let devices = self.page.devices.as_ref().unwrap_or(&nothing);
+		self.title(ui, wk!(), &t!("settings.voice"));
+
+		self.heading(ui, wk!(), &t!("settings.microphone"));
+		let choices: Vec<_> = (devices.microphones.iter())
+			.map(|device| (device.id.as_str(), device.name.as_str()))
+			.collect();
+		let (automatic, chosen) = (t!("settings.default_device"), sound.microphone.as_deref());
+		if let Some(id) = self.picker(ui, wk!(), Picker::Microphone, &automatic, &choices, chosen) {
+			self.change(|settings| settings.sound.microphone = id);
+		}
+		let label = t!("settings.microphone_volume");
+		let volume = self.volume(ui, wk!(), &label, sound.microphone_volume);
+		self.change(|settings| settings.sound.microphone_volume = volume);
+		self.microphone_test(ui);
+
+		self.divider(ui, wk!());
+		self.heading(ui, wk!(), &t!("settings.speakers"));
+		let choices: Vec<_> = (devices.speakers.iter())
+			.map(|device| (device.id.as_str(), device.name.as_str()))
+			.collect();
+		let chosen = sound.speakers.as_deref();
+		if let Some(id) = self.picker(ui, wk!(), Picker::Speakers, &automatic, &choices, chosen) {
+			self.change(|settings| settings.sound.speakers = id);
+		}
+		let volume = self.volume(ui, wk!(), &t!("settings.speaker_volume"), sound.speaker_volume);
+		self.change(|settings| settings.sound.speaker_volume = volume);
+		let label = t!("settings.test_speakers");
+		self.button(ui, wk!(), PhosphorIcon::SpeakerHigh, &label, Action::TestSpeakers);
+		if let Some(problem) = &self.page.speaker_problem {
+			self.note(ui, wk!(), problem, theme.status_danger);
+		}
+
+		self.divider(ui, wk!());
+		self.heading(ui, wk!(), &t!("settings.camera"));
+		let choices: Vec<_> = devices
+			.cameras
+			.iter()
+			.map(|name| (name.as_str(), name.as_str()))
+			.collect();
+		let chosen = self.settings().camera.as_deref();
+		let automatic = t!("settings.default_camera");
+		if let Some(name) = self.picker(ui, wk!(), Picker::Camera, &automatic, &choices, chosen) {
+			self.change(|settings| settings.camera = name);
+		}
+		self.camera_test(ui);
+
+		self.divider(ui, wk!());
+		self.heading(ui, wk!(), &t!("settings.processing"));
+		let (name, about) = (t!("settings.noise"), t!("settings.noise_about"));
+		let is_on = self.switch(ui, wk!(), &name, &about, sound.noise_suppression);
+		self.change(|settings| settings.sound.noise_suppression = is_on);
+		let (name, about) = (t!("settings.echo"), t!("settings.echo_about"));
+		let is_on = self.switch(ui, wk!(), &name, &about, sound.echo_cancellation);
+		self.change(|settings| settings.sound.echo_cancellation = is_on);
+		let (name, about) = (t!("settings.gain"), t!("settings.gain_about"));
+		let is_on = self.switch(ui, wk!(), &name, &about, sound.automatic_gain);
+		self.change(|settings| settings.sound.automatic_gain = is_on);
+	}
+
+	fn microphone_test(&self, ui: &mut UiContext) {
+		let theme = self.theme();
+		let Some(test) = &self.page.microphone_test else {
+			let label = t!("settings.test_microphone");
+			let action = Action::TestMicrophone(true);
+			self.button(ui, wk!(), PhosphorIcon::Microphone, &label, action);
+			let (text, color) = match &self.page.microphone_verdict {
+				Some(verdict) => (verdict.as_str(), theme.text_warning),
+				None => (&*t!("settings.test_microphone_about"), theme.text_tertiary),
+			};
+			return self.note(ui, wk!(), text, color);
+		};
+
+		// The bar has to move.
+		ui.request_next_frame();
+		let (phase, level, _) = test.state();
+		self.button(
+			ui,
+			wk!(),
+			PhosphorIcon::Stop,
+			&t!("settings.stop"),
+			Action::TestMicrophone(false),
+		);
+		let bar = (ui.build_widget(wk!()))
+			.size_wh(FILL, fixed(10.0))
+			.color(theme.background_tertiary_hover)
+			.border_radius(Vec4::splat(5.0))
+			.build();
+		let filled = (ui.build_widget(wk!()))
+			.size_wh(fixed(self.width * loudness(level)), fixed(10.0))
+			.color(theme.status_online)
+			.border_radius(Vec4::splat(5.0))
+			.build();
+		ui.add_child(bar, filled);
+		ui.add_child(self.column, bar);
+
+		let text = match phase {
+			TestPhase::Listening => {
+				let left = SoundTest::LENGTH.saturating_sub(test.start.elapsed());
+				t!("settings.say_something", seconds => left.as_secs() + 1)
+			}
+			_ => t!("settings.hear_yourself"),
+		};
+		self.note(ui, wk!(), &text, theme.text_primary);
+	}
+
+	fn camera_test(&self, ui: &mut UiContext) {
+		let (view, theme) = (self.view, self.theme());
+		let call = view.chat.calls.current.as_ref();
+		// Only one program can use the camera, and that includes us.
+		let in_call = (call.filter(|call| call.camera)).and_then(|call| {
+			let connection = call.connection.clone()?;
+			Some(StreamId {
+				connection,
+				is_screen: false,
+			})
+		});
+		let stream = match (in_call, &self.page.camera_test) {
+			(Some(stream), _) => Some(stream),
+			(None, Some(_)) => {
+				let label = t!("settings.stop");
+				self.button(ui, wk!(), PhosphorIcon::Stop, &label, Action::TestCamera(false));
+				Some(CameraTest::stream())
+			}
+			(None, None) => {
+				let label = t!("settings.test_camera");
+				self.button(ui, wk!(), PhosphorIcon::VideoCamera, &label, Action::TestCamera(true));
+				None
+			}
+		};
+		if let Some(problem) = &self.page.camera_problem {
+			self.note(ui, wk!(), problem, theme.status_danger);
+		}
+
+		let Some(stream) = stream else { return };
+		let (max_width, max_height) = (self.width.min(480.0), 270.0);
+		let area = (ui.build_widget(wk!()))
+			.size_fixed(max_width, max_height)
+			.color(theme.background_primary)
+			.border_radius(Vec4::splat(RADIUS_LG))
+			.clip_content()
+			.build();
+		let scale = ui.scale_factor();
+		match view.videos.get(&stream, max_width * scale, max_height * scale) {
+			Some(picture) => {
+				let (width, height) = (picture.width as f32, picture.height as f32);
+				let factor = (max_width / width).min(max_height / height);
+				let picture = (ui.build_widget(wk!()))
+					.size_fixed((width * factor).round(), (height * factor).round())
+					.image(picture.texture)
+					.border_radius(Vec4::splat(RADIUS_LG))
+					.center()
+					.build();
+				ui.add_child(area, picture);
+			}
+			None => {
+				let tp = theme.tp_regular(FONT_SIZE_SM).color(theme.text_tertiary);
+				let text = ui.label(wk!(), &t!("chat.loading"), &tp).center().build();
+				ui.add_child(area, text);
+			}
+		}
+		ui.add_child(self.column, area);
+	}
+
+	fn notifications(&self, ui: &mut UiContext) {
+		let chosen = &self.settings().notifications;
+		self.title(ui, wk!(), &t!("settings.notifications"));
+		if self.view.store.is_busy() {
+			let color = self.theme().text_warning;
+			self.note(ui, wk!(), &t!("settings.busy"), color);
+		}
+
+		let (name, about) = (t!("settings.messages"), t!("settings.messages_about"));
+		let is_on = self.switch(ui, wk!(), &name, &about, chosen.messages);
+		self.change(|settings| settings.notifications.messages = is_on);
+		if chosen.messages {
+			let is_on = self.switch(ui, wk!(), &t!("settings.message_sound"), "", chosen.sound);
+			self.change(|settings| settings.notifications.sound = is_on);
+			let (name, about) = (t!("settings.show_text"), t!("settings.show_text_about"));
+			let is_on = self.switch(ui, wk!(), &name, &about, chosen.show_text);
+			self.change(|settings| settings.notifications.show_text = is_on);
+		}
+		self.divider(ui, wk!());
+		let (name, about) = (t!("settings.ringtone"), t!("settings.ringtone_about"));
+		let is_on = self.switch(ui, wk!(), &name, &about, chosen.ringtone);
+		self.change(|settings| settings.notifications.ringtone = is_on);
+		self.divider(ui, wk!());
+		let label = t!("settings.test_notification");
+		self.button(ui, wk!(), PhosphorIcon::Bell, &label, Action::TestNotification);
+	}
+
+	fn appearance(&self, ui: &mut UiContext) {
+		let theme = self.theme();
+		let zoom = self.settings().zoom;
+		self.title(ui, wk!(), &t!("settings.appearance"));
+		self.heading(ui, wk!(), &t!("settings.zoom"));
+		let row = ui.build_widget(wk!()).size_hug_round().flex_row(SPACING_3).build();
+		let steps = [("−", zoom_out(zoom)), ("100 %", 100), ("+", zoom_in(zoom))];
+		for (i, (label, to)) in steps.into_iter().enumerate() {
+			let current = format!("{zoom} %");
+			let label = if i == 1 { &current } else { label };
+			let button = (ButtonBuilder::new())
+				.style(ButtonStyle::Secondary)
+				.size(ButtonSize::Small)
+				.width(fixed(if i == 1 { 80.0 } else { 40.0 }))
+				.label(Some(label))
+				.build(ui, theme, wk!(i));
+			if button.l_clicked() {
+				self.change(|settings| settings.zoom = to);
+			}
+			ui.add_child(row, button);
+		}
+		ui.add_child(self.column, row);
+		self.note(ui, wk!(), &t!("settings.zoom_about"), theme.text_tertiary);
+	}
+}
+
+pub fn zoom_in(zoom: u32) -> u32 {
+	(zoom + ZOOM_STEP).min(MAX_ZOOM)
+}
+
+pub fn zoom_out(zoom: u32) -> u32 {
+	(zoom - ZOOM_STEP.min(zoom)).max(MIN_ZOOM)
+}
+
+/// How much of the bar is filled. Ears work in decibels, and speech is between -50 and 0 of them.
+fn loudness(level: f32) -> f32 {
+	const RANGE: f32 = 55.0;
+	(1.0 + 20.0 * level.max(1e-6).log10() / RANGE).clamp(0.0, 1.0)
+}
+
+pub fn status_name(status: Status) -> String {
+	match status {
+		Status::Online => t!("settings.online"),
+		Status::Idle => t!("settings.idle"),
+		Status::DoNotDisturb => t!("settings.do_not_disturb"),
+		Status::Invisible => t!("settings.invisible"),
+	}
+	.into_owned()
+}
+
+pub fn status_color(theme: &Theme, status: Status) -> u32 {
+	match status {
+		Status::Online => theme.status_online,
+		Status::Idle => theme.status_idle,
+		Status::DoNotDisturb => theme.status_dnd,
+		Status::Invisible => theme.status_offline,
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn zooming() {
+		assert_eq!((zoom_in(100), zoom_out(100)), (110, 90));
+		assert_eq!((zoom_in(MAX_ZOOM), zoom_out(MIN_ZOOM)), (MAX_ZOOM, MIN_ZOOM));
+	}
+
+	#[test]
+	fn meter() {
+		assert_eq!((loudness(0.0), loudness(1.0)), (0.0, 1.0));
+		assert!(loudness(0.1) > 0.5 && loudness(0.001) < 0.1);
+	}
+}

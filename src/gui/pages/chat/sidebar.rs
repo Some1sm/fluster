@@ -30,7 +30,11 @@ use uing::{
 };
 use winit::window::CursorIcon;
 
-use super::{Action, Connection, View, voice};
+use super::{
+	Action, Connection, Section, View,
+	settings::{status_color, status_name},
+	voice,
+};
 use crate::gui::components::label::Label;
 use crate::{
 	gui::{
@@ -493,7 +497,10 @@ fn user_area(view: &View, ui: &mut UiContext) -> WidgetReaction {
 				}
 				let (status, color) = match view.chat.connection {
 					Connection::Connecting => (t!("chat.connecting"), theme.text_tertiary),
-					Connection::Online => (t!("chat.connected"), theme.status_online),
+					Connection::Online => {
+						let status = view.store.status;
+						(status_name(status).into(), status_color(theme, status))
+					}
 					Connection::Reconnecting => (t!("chat.connecting"), theme.status_warning),
 					Connection::Offline => (t!("chat.offline"), theme.status_danger),
 				};
@@ -506,22 +513,14 @@ fn user_area(view: &View, ui: &mut UiContext) -> WidgetReaction {
 		}
 		ui.add_child(area, person);
 
-		// The first click only asks.
-		let confirm = t!("chat.sign_out_confirm");
-		let button = match view.chat.confirm_sign_out {
-			true => ButtonBuilder::new().label(Some(&confirm)),
-			false => (ButtonBuilder::new())
-				.style(ButtonStyle::GhostMuted)
-				.icon_start(Some(PhosphorIcon::SignOut)),
-		};
-		let button = (button.size(ButtonSize::Small))
+		let button = (ButtonBuilder::new())
+			.style(ButtonStyle::GhostMuted)
+			.icon_start(Some(PhosphorIcon::GearSix))
+			.size(ButtonSize::Small)
 			.anchorigin(Anchor::CENTER_RIGHT)
 			.build(ui, theme, wk!());
 		if button.l_clicked() {
-			view.act(match view.chat.confirm_sign_out {
-				true => Action::SignOut,
-				false => Action::AskToSignOut,
-			});
+			view.act(Action::OpenSettings(Section::Account));
 		}
 		ui.add_child(area, button);
 	}
