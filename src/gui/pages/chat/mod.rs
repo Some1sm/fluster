@@ -217,6 +217,8 @@ pub struct ChatState {
 	show_connection: bool,
 	/// What the server keeps us up to date about.
 	watched_members: Option<WatchedMembers>,
+	/// Whether files are above the window, that could be dropped.
+	pub is_dragging: bool,
 	/// Whether the buttons for bold text and so on are shown all the time.
 	show_formats: bool,
 	/// A key for one of them was pressed.

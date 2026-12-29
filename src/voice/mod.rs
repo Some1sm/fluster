@@ -22,7 +22,7 @@
 //! whether they are muted, comes from the gateway and isn't known here.
 
 use std::{
-	collections::{BTreeMap, HashMap, HashSet},
+	collections::{BTreeMap, BTreeSet, HashMap, HashSet},
 	sync::{Arc, Mutex},
 	time::{Duration, Instant},
 };
@@ -60,6 +60,7 @@ use crate::{
 use audio::{Audio, Chime};
 pub use audio::{Ringtone, SoundDevice, SoundTest, TestPhase};
 use capture::{Capture, CaptureEvent, Source};
+use processing::Listener;
 pub use processing::{KeySource, TalkKey};
 use quality::Meter;
 pub use quality::{Quality, Rating, Route};
@@ -75,6 +76,8 @@ mod screen;
 mod screen_sound;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+/// Sound normally comes every 10 ms.
+const SILENCE: Duration = Duration::from_millis(300);
 
 /// A picture that someone sends.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -334,6 +337,60 @@ impl Output {
 	}
 }
 
+/// Who can be heard right now.
+#[derive(Clone)]
+struct Speakers {
+	connections: Arc<Mutex<BTreeSet<String>>>,
+	output: Output,
+}
+
+impl Speakers {
+	fn new(output: Output) -> Self {
+		Self {
+			connections: Arc::default(),
+			output,
+		}
+	}
+
+	/// The interface only hears about changes.
+	fn set(&self, connection: &str, is_talking: bool) {
+		let mut connections = self.connections.lock().unwrap();
+		let is_new = match is_talking {
+			true => !connections.contains(connection) && connections.insert(connection.to_owned()),
+			false => connections.remove(connection),
+		};
+		if is_new {
+			tracing::debug!("Voice: {connection} {}", if is_talking { "talks" } else { "is silent" });
+			(self.output).send(VoiceEvent::Speaking(connections.iter().cloned().collect()));
+		}
+	}
+}
+
+/// One of the others. Nobody talks anymore after their sound is gone.
+struct RemoteSpeaker {
+	speakers: Speakers,
+	connection: String,
+	listener: Listener,
+}
+
+impl RemoteSpeaker {
+	fn hear(&mut self, block: &[i16]) {
+		let is_talking = self.listener.hear(block);
+		self.speakers.set(&self.connection, is_talking);
+	}
+
+	fn go_silent(&mut self) {
+		self.listener = Listener::default();
+		self.speakers.set(&self.connection, false);
+	}
+}
+
+impl Drop for RemoteSpeaker {
+	fn drop(&mut self) {
+		self.speakers.set(&self.connection, false);
+	}
+}
+
 impl Engine {
 	/// The events come with the number of the session, because an old one can still say something after the next
 	/// one was started.
@@ -419,6 +476,7 @@ async fn run(
 	let people = Arc::new(Mutex::new(settings.people.clone()));
 	let mut call = Call {
 		room,
+		speakers: Speakers::new(output.clone()),
 		output,
 		connection: grant.connection,
 		audio: None,
@@ -467,6 +525,7 @@ async fn run(
 struct Call {
 	room: Room,
 	output: Output,
+	speakers: Speakers,
 	connection: String,
 
 	audio: Option<Audio>,
@@ -499,7 +558,9 @@ impl Call {
 	async fn start_audio(&mut self, is_deaf: bool, talk_key: TalkKey) {
 		let source = Audio::new_source();
 		let track = LocalAudioTrack::create_audio_track("microphone", RtcAudioSource::Native(source.clone()));
-		let audio = Audio::new(&self.settings.sound, source, talk_key);
+		let (speakers, connection) = (self.speakers.clone(), self.connection.clone());
+		let on_talking = Box::new(move |is_talking| speakers.set(&connection, is_talking));
+		let audio = Audio::new(&self.settings.sound, source, talk_key, on_talking);
 		audio.mute(self.is_muted);
 		audio.deafen(is_deaf);
 		self.report_problems(&audio);
@@ -800,10 +861,6 @@ impl Call {
 			RoomEvent::TrackSubscriptionFailed { error, .. } => {
 				tracing::warn!("Voice: could not receive something: {error}");
 			}
-			RoomEvent::ActiveSpeakersChanged { speakers } => {
-				let speakers = speakers.iter().map(|p| connection_of(&p.identity())).collect();
-				self.output.send(VoiceEvent::Speaking(speakers));
-			}
 			RoomEvent::ConnectionStateChanged(ConnectionState::Reconnecting) => {
 				self.output.send(VoiceEvent::Reconnecting);
 			}
@@ -841,8 +898,25 @@ impl Call {
 				let mut frames =
 					NativeAudioStream::new(track.rtc_track(), audio::RATE as i32, i32::from(audio::VOICE_CHANNELS));
 				let (user, people) = (user_of(&participant.identity()), Arc::clone(&self.people));
+				// What a computer plays isn't someone who talks.
+				let mut person = is_person.then(|| RemoteSpeaker {
+					speakers: self.speakers.clone(),
+					connection: connection_of(&participant.identity()),
+					listener: Listener::default(),
+				});
 				let task = async move {
-					while let Some(frame) = frames.next().await {
+					loop {
+						let Ok(frame) = timeout(SILENCE, frames.next()).await else {
+							// While someone is muted, nothing arrives at all.
+							if let Some(person) = &mut person {
+								person.go_silent();
+							}
+							continue;
+						};
+						let Some(frame) = frame else { break };
+						if let Some(person) = &mut person {
+							person.hear(&frame.data);
+						}
 						let sound = user.and_then(|user| people.lock().unwrap().get(&user).copied());
 						let volume = match (sound.unwrap_or_default(), is_person) {
 							(sound, true) if sound.is_muted => 0,

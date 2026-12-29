@@ -45,7 +45,7 @@ use livekit::webrtc::{
 
 use super::{
 	number_names,
-	processing::{Chain, ComfortNoise, Ducker, Heard, Leveler, Meter, TalkKey, WebRtc, gain},
+	processing::{Chain, ComfortNoise, Ducker, Heard, Leveler, Listener, Meter, TalkKey, WebRtc, gain},
 };
 use crate::settings::SoundSettings;
 
@@ -82,7 +82,11 @@ struct Knobs {
 	talk_key: TalkKey,
 	meter: Meter,
 	chimes: Mutex<Chimes>,
+	/// Is told whether the others can hear us, after every block.
+	on_talking: OnTalking,
 }
+
+type OnTalking = Box<dyn Fn(bool) + Send + Sync>;
 
 impl Knobs {
 	fn settings(&self) -> Arc<SoundSettings> {
@@ -92,7 +96,7 @@ impl Knobs {
 
 impl Audio {
 	/// What the microphone hears goes to the source, except while it's muted.
-	pub fn new(settings: &SoundSettings, source: NativeAudioSource, talk_key: TalkKey) -> Self {
+	pub fn new(settings: &SoundSettings, source: NativeAudioSource, talk_key: TalkKey, on_talking: OnTalking) -> Self {
 		let mut audio = Self {
 			problems: Vec::new(),
 			source,
@@ -104,6 +108,7 @@ impl Audio {
 				talk_key,
 				meter: Meter::default(),
 				chimes: Mutex::default(),
+				on_talking,
 			}),
 			streams: Vec::new(),
 		};
@@ -188,15 +193,17 @@ impl Audio {
 
 	fn record(&self, processor: Arc<Mutex<WebRtc>>) -> Result<Stream, String> {
 		let (source, knobs) = (self.source.clone(), Arc::clone(&self.knobs));
-		let mut chain = Chain::default();
+		let (mut chain, mut listener) = (Chain::default(), Listener::default());
 		record(knobs.settings().microphone.as_deref(), move |block| {
 			if knobs.is_muted.load(Ordering::Relaxed) {
 				knobs.meter.set(Default::default());
+				(knobs.on_talking)(false);
 				return;
 			}
 			let settings = knobs.settings();
 			processor.lock().unwrap().process(block, &settings);
 			(knobs.meter).set(chain.process(block, &settings, knobs.talk_key.is_held()));
+			(knobs.on_talking)(listener.hear(block));
 
 			let frame = AudioFrame {
 				data: (&*block).into(),

@@ -67,6 +67,7 @@ chat:
   sending: Sending…
   uploading: "Sending… %{percent} % of %{total}"
   pick_files: Choose files to send
+  drop_files: Let go to add it to your message.
   file_too_big: "%{name} is too big. This server takes files up to %{max}."
   too_many_files: A message can have %{max} files at most.
   show_newer: Show newer messages

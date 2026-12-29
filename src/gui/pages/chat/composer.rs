@@ -123,12 +123,16 @@ pub fn composer(view: &View, ui: &mut UiContext, channel: &Channel) -> (WidgetRe
 		view.act(Action::ToggleFormats);
 	}
 	ui.add_child(row, formats);
+	let border = match view.chat.is_dragging {
+		true => theme.brand_primary,
+		false => theme.background_modifier_accent,
+	};
 	let input = ui.text_input(
 		key,
 		|b| {
 			b.pad_hv(SPACING_4, SPACING_3)
 				.color(theme.background_textarea)
-				.border(theme.background_modifier_accent, Vec4::ONE, Vec4::splat(RADIUS_LG))
+				.border(border, Vec4::ONE, Vec4::splat(RADIUS_LG))
 				.flex_row(0.0)
 				.size_wh(FILL, fixed(height))
 		},
@@ -160,7 +164,10 @@ pub fn composer(view: &View, ui: &mut UiContext, channel: &Channel) -> (WidgetRe
 	}
 
 	let typing = ui.build_widget(wk!()).size_wh(FILL, fixed(24.0)).clip_content().build();
-	let hint = view.chat.is_writing_code(ui).then(|| t!("format.in_code").into_owned());
+	let hint = match () {
+		_ if view.chat.is_dragging => Some(t!("chat.drop_files").into_owned()),
+		_ => view.chat.is_writing_code(ui).then(|| t!("format.in_code").into_owned()),
+	};
 	if let Some(who) = hint.or_else(|| typing_text(view, channel)) {
 		let tp = theme.tp_regular(FONT_SIZE_XS).color(theme.text_tertiary);
 		let who = ui.label(wk!(), &who, &tp).center_left().build();

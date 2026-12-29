@@ -39,6 +39,8 @@ use winit::{
 pub trait Scene: UingApp<KeyEvent> {
 	/// Someone dragged a file onto the window. Several files come one after another.
 	fn on_dropped_file(&mut self, path: PathBuf);
+	/// Files are above the window, or not anymore.
+	fn on_dragged_file(&mut self, is_there: bool);
 	/// How much bigger everything is than the desktop asks for.
 	fn zoom(&self) -> f32;
 	/// The keyboard goes to this window from now on, or to another one.
@@ -247,6 +249,13 @@ impl ApplicationHandler for FlusterApp {
 					state.uing_app.on_close();
 				}
 				event_loop.exit();
+			}
+
+			WindowEvent::HoveredFile(_) | WindowEvent::HoveredFileCancelled => {
+				if let Some(state) = self.state.as_mut() {
+					state.window.request_redraw();
+					(state.uing_app).on_dragged_file(matches!(event, WindowEvent::HoveredFile(_)));
+				}
 			}
 
 			WindowEvent::DroppedFile(path) => {

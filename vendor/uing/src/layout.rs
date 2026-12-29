@@ -326,6 +326,7 @@ impl UiContext {
 		padding_sum: f32,
 		axis: Axis,
 		layout: WidgetLayout,
+		solved_size: Vec2,
 	) -> f32 {
 		if let Some(child) = first_child {
 			let mut child = &self.widgets[child];
@@ -339,6 +340,27 @@ impl UiContext {
 						child = &self.widgets[next_child];
 						min_sz = min_sz.max(padding_sum + axis.vec2(&child.solved_min_size));
 					}
+				}
+				// The widths are solved before the heights, so by now it's known what fits on a line.
+				WidgetLayout::Flex {
+					direction: FlexDirection::Horizontal,
+					gap,
+					wrap: true,
+				} if axis == Axis::Y => {
+					let mut line_width = child.solved_rect.size.x + gap;
+					let mut line_height = child.solved_min_size.y;
+					min_sz = padding_sum;
+					while let Some(next_child) = child.next {
+						child = &self.widgets[next_child];
+						if line_width + child.solved_rect.size.x > solved_size.x {
+							min_sz += line_height + gap;
+							line_width = 0.0;
+							line_height = 0.0;
+						}
+						line_width += child.solved_rect.size.x + gap;
+						line_height = line_height.max(child.solved_min_size.y);
+					}
+					min_sz += line_height;
 				}
 				WidgetLayout::Flex { direction, gap, .. } => {
 					if direction == axis.as_flex_direction() {
@@ -410,11 +432,19 @@ impl UiContext {
 	}
 
 	fn solve_min_sides_rec(&mut self, wid: WidgetId, scale_factor: f32, axis: Axis) {
-		let (children_count, first_child, dim, padding_sum, layout) = {
+		let (children_count, first_child, dim, padding_sum, layout, solved_size) = {
 			let w = &self.widgets[wid];
 			let dim = axis.widget_size(&w.props.size);
 			let padding_sum = axis.padding_side_sum(&w.props.padding);
-			(w.children_count, w.first_child, dim, padding_sum, w.props.layout)
+			let solved_size = w.solved_rect.size - w.props.padding.sum_hv();
+			(
+				w.children_count,
+				w.first_child,
+				dim,
+				padding_sum,
+				w.props.layout,
+				solved_size,
+			)
 		};
 
 		{
@@ -429,9 +459,9 @@ impl UiContext {
 		let widget_size_dim = dim;
 		let mut solved_min_size = match widget_size_dim {
 			WidgetDim::Fixed(width) => width,
-			WidgetDim::Hug { round } => self.hug_size(round, children_count, first_child, padding_sum, axis, layout),
+			WidgetDim::Hug { round } => self.hug_size(round, children_count, first_child, padding_sum, axis, layout, solved_size),
 			WidgetDim::Fill { respect_hug: true, .. } => {
-				self.hug_size(true, children_count, first_child, padding_sum, axis, layout)
+				self.hug_size(true, children_count, first_child, padding_sum, axis, layout, solved_size)
 			}
 			WidgetDim::Fill { respect_hug: false, .. } => 0.0,
 		};
@@ -1145,6 +1175,7 @@ mod tests {
 	use frienderer::glam::vec2;
 
 	use crate::EmptyPlatformInteractions;
+	use crate::prelude::{FILL, HUG_ROUND};
 	use crate::wk;
 	use crate::{UiContext, WidgetRect};
 
@@ -1230,5 +1261,38 @@ mod tests {
 		assert_eq!(container_sr, WidgetRect::xywh(0.0, 0.0, 90.0, 60.0));
 		assert_eq!(child_a_sr, WidgetRect::xywh(20.0, 20.0, 20.0, 20.0));
 		assert_eq!(child_b_sr, WidgetRect::xywh(50.0, 20.0, 20.0, 20.0));
+	}
+
+	#[test]
+	fn ui_layout_wrapped_rows_hug_every_line() {
+		let mut ui = UiContext::new(Box::new(EmptyPlatformInteractions), 1.0, vec2(100.0, 300.0));
+		ui.start_frame();
+
+		let column = ui.build_widget(wk!()).size_fill().flex_col(0.0).build();
+		let row = (ui.build_widget(wk!()))
+			.size_wh(FILL, HUG_ROUND)
+			.pad_all(5.0)
+			.flex_row_wrap(10.0)
+			.build();
+		for i in 0..5 {
+			let child = ui.build_widget(wk!(i)).size_fixed(40.0, 20.0).build();
+			ui.add_child(row, child);
+		}
+		ui.add_child(column, row);
+		let below = ui.build_widget(wk!()).size_fixed(10.0, 10.0).build();
+		ui.add_child(column, below);
+
+		ui.solve_layout(1.0);
+		ui.end_frame();
+
+		// Two fit next to each other, so there are three lines.
+		assert_eq!(
+			ui.widgets[row.id()].solved_rect(),
+			WidgetRect::xywh(0.0, 0.0, 100.0, 90.0)
+		);
+		assert_eq!(
+			ui.widgets[below.id()].solved_rect(),
+			WidgetRect::xywh(0.0, 90.0, 10.0, 10.0)
+		);
 	}
 }

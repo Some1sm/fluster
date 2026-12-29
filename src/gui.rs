@@ -54,6 +54,8 @@ use crate::{
 pub use context::*;
 
 mod context;
+#[cfg(target_os = "linux")]
+mod file_drop;
 mod format;
 mod images;
 mod keys;
@@ -136,6 +138,9 @@ impl MainScene {
 				let _ = wake.send_event(());
 			}
 		});
+
+		#[cfg(target_os = "linux")]
+		file_drop::watch(&window, net.event_sender());
 
 		let mut ui = UiContext::new(
 			Box::new(WinitPlatformInteractions::new(Arc::clone(&window))),
@@ -222,9 +227,11 @@ impl Scene for MainScene {
 	}
 
 	fn on_dropped_file(&mut self, path: PathBuf) {
-		if let Some(channel) = self.state.chat.channel {
-			net::add_files(channel, &[path], &self.state.net.event_sender());
-		}
+		self.state.drop_files(&[path]);
+	}
+
+	fn on_dragged_file(&mut self, is_there: bool) {
+		self.state.chat.is_dragging = is_there;
 	}
 
 	fn on_focus(&mut self, is_focused: bool) {
@@ -681,6 +688,16 @@ impl SceneState {
 		ui.focus_on(None);
 	}
 
+	/// Put them into the message that is being written.
+	fn drop_files(&mut self, paths: &[PathBuf]) {
+		self.chat.is_dragging = false;
+		if let Some(channel) = self.chat.channel {
+			// Next to a call, they would be nowhere to be seen without it.
+			self.chat.settings.show_voice_chat = true;
+			net::add_files(channel, paths, &self.net.event_sender());
+		}
+	}
+
 	fn on_event(&mut self, event: Event, ui: &mut UiContext, renderer: &mut Renderer) {
 		match event {
 			Event::SignedOut { error } => {
@@ -776,6 +793,8 @@ impl SceneState {
 				}
 				self.chat.on_search_results(id, result);
 			}
+			Event::Dragging(is_there) => self.chat.is_dragging = is_there,
+			Event::Dropped(paths) => self.drop_files(&paths),
 			Event::Files { channel, files } => self.chat.add_files(channel, files, &self.net),
 			Event::NotificationUsed { channel, action } => {
 				(self.chat).on_notification(channel, action, &mut self.store, &self.net, ui);

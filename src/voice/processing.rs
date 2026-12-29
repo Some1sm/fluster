@@ -318,6 +318,55 @@ impl Gate {
 	}
 }
 
+/// Tells whether someone can be heard right now, from the sound that goes out or comes in.
+///
+/// The voice server also says who speaks, but only a few times per second, and from an average. So words were over
+/// before the name lit up, it stayed lit in pauses, and quiet people never did.
+pub struct Listener {
+	/// How loud it is while nobody speaks, in decibels. A fan shouldn't count as talking all the time.
+	floor: f32,
+	/// How many blocks it still counts.
+	left: u32,
+}
+
+impl Default for Listener {
+	fn default() -> Self {
+		Self {
+			floor: Self::LOUDEST_FLOOR,
+			left: 0,
+		}
+	}
+}
+
+impl Listener {
+	/// Pauses between syllables are shorter than this.
+	const HOLD: u32 = 20;
+	/// Music never pauses, but it's not a noise in the background either. Anything well above this always counts.
+	const LOUDEST_FLOOR: f32 = -42.0;
+	const QUIETEST_FLOOR: f32 = -62.0;
+	/// How far something has to stand out from the background, to start and to go on.
+	const START: f32 = 12.0;
+	const GO_ON: f32 = 8.0;
+	/// Decibels per block. The background can get louder, but words shouldn't become a part of it.
+	const RISE: f32 = 0.02;
+
+	/// Takes the next block, with any number of channels.
+	pub fn hear(&mut self, block: &[i16]) -> bool {
+		let power = block.iter().map(|s| (f32::from(*s) / 32768.0).powi(2)).sum::<f32>();
+		let level = 10.0 * (power / block.len().max(1) as f32).max(1e-10).log10();
+
+		let needed = if self.left > 0 { Self::GO_ON } else { Self::START };
+		self.left = match level > self.floor + needed {
+			true => Self::HOLD,
+			false => self.left.saturating_sub(1),
+		};
+		self.floor = (self.floor + Self::RISE)
+			.min(level)
+			.clamp(Self::QUIETEST_FLOOR, Self::LOUDEST_FLOOR);
+		self.left > 0
+	}
+}
+
 /// Notices keys that are hit: a bang that is over at once, while nobody speaks.
 ///
 /// The network is no help here. After a few keys in a row, it takes them for a voice.
@@ -547,6 +596,29 @@ mod tests {
 		(0..blocks * BLOCK)
 			.map(|_| (next() * volume * 32768.0) as i16)
 			.collect()
+	}
+
+	#[test]
+	fn listening_to_someone() {
+		let mut listener = Listener::default();
+		let mut count = |sound: &[i16]| sound.chunks(BLOCK).filter(|block| listener.hear(block)).count();
+		let quieter = |sound: Vec<i16>, by: i16| sound.into_iter().map(|s| s / by).collect::<Vec<_>>();
+
+		assert_eq!(count(&vec![0; 100 * BLOCK]), 0);
+		// It lights up with the first word, and goes out shortly after the last one.
+		assert!(count(&voice(100)) >= 97);
+		assert!(count(&vec![0; 100 * BLOCK]) <= Listener::HOLD as usize);
+		// Someone far away from the microphone.
+		assert!(count(&quieter(voice(200), 12)) >= 180);
+		assert!(count(&vec![0; 100 * BLOCK]) <= Listener::HOLD as usize);
+
+		// A fan isn't talking, but someone next to it is.
+		count(&noise(1000, 0.01));
+		assert_eq!(count(&noise(300, 0.01)), 0);
+		assert!(count(&add(&voice(200), &noise(200, 0.01))) >= 190);
+		// Music goes on for hours.
+		count(&quieter(noise(10_000, 1.0), 10));
+		assert_eq!(count(&quieter(noise(100, 1.0), 10)), 100);
 	}
 
 	fn add(a: &[i16], b: &[i16]) -> Vec<i16> {

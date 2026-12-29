@@ -8,8 +8,7 @@
   rustPlatform,
   pkg-config,
   makeWrapper,
-  copyDesktopItems,
-  makeDesktopItem,
+  librsvg,
   xdg-utils,
   zstd,
   server ? null,
@@ -30,6 +29,7 @@ rustPlatform.buildRustPackage {
       ../assets/fonts
       ../assets/images
       ../assets/fluster-logo-square.svg
+      ../assets/fluster.desktop
       ../locales
       ../src
       ../vendor
@@ -45,29 +45,20 @@ rustPlatform.buildRustPackage {
     pkg-config
     rustPlatform.bindgenHook
     makeWrapper
-    copyDesktopItems
+    librsvg
   ];
   # The build script of `webrtc-sys` unpacks archives, and nixpkgs tells its zstd to look for the system's one.
   buildInputs = libraries ++ [ zstd ];
 
-  desktopItems = [
-    (makeDesktopItem {
-      name = "fluster";
-      desktopName = "Fluster";
-      genericName = "Fluxer client";
-      comment = "Lightweight chat client for Fluxer";
-      exec = "fluster";
-      icon = "fluster";
-      categories = [
-        "Network"
-        "InstantMessaging"
-      ];
-      startupWMClass = "fluster";
-    })
-  ];
-
   postInstall = ''
+    install -Dm644 assets/fluster.desktop -t $out/share/applications
     install -Dm644 assets/fluster-logo-square.svg $out/share/icons/hicolor/scalable/apps/fluster.svg
+    # Not every desktop draws SVGs, and some only look for these.
+    for size in 16 24 32 48 64 128 256 512; do
+      folder=$out/share/icons/hicolor/''${size}x$size/apps
+      mkdir -p $folder
+      rsvg-convert --width $size --height $size assets/fluster-logo-square.svg --output $folder/fluster.png
+    done
   '';
 
   # Many of the libraries are loaded while it runs, so nothing in the binary refers to them. Links open with xdg-open.

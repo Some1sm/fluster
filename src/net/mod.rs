@@ -256,6 +256,9 @@ pub enum Event {
 		id: u64,
 		result: Result<SearchResults, String>,
 	},
+	/// Whether files are above the window right now, while someone drags them.
+	Dragging(bool),
+	Dropped(Vec<std::path::PathBuf>),
 	/// Files that were picked to be sent.
 	Files {
 		channel: Id,

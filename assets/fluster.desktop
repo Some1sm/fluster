@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=Fluster
+GenericName=Fluxer client
+Comment=Lightweight chat client for Fluxer
+Exec=fluster
+Icon=fluster
+Terminal=false
+Categories=Network;InstantMessaging;
+Keywords=chat;voice;call;messages;fluxer;
+StartupWMClass=fluster
+StartupNotify=true

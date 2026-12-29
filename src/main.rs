@@ -60,8 +60,13 @@ fn main() {
 			.compact(),
 	);
 	// The last one complains whenever we're done with a device.
+	let level = match std::env::var("FLUSTER_LOG").as_deref() {
+		Ok("debug") => LevelFilter::DEBUG,
+		_ => LevelFilter::INFO,
+	};
 	let filter = Targets::new()
 		.with_default(LevelFilter::INFO)
+		.with_target("fluster", level)
 		.with_target("pulseaudio", LevelFilter::OFF);
 	tracing_subscriber::registry().with(format).with(filter).init();
 
