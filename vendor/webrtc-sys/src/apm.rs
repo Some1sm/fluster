@@ -43,6 +43,14 @@ pub mod ffi {
 
         fn set_stream_delay_ms(self: Pin<&mut AudioProcessingModule>, delay: i32) -> i32;
 
+        fn configure(
+            self: Pin<&mut AudioProcessingModule>,
+            echo_canceller_enabled: bool,
+            gain_controller_enabled: bool,
+            high_pass_filter_enabled: bool,
+            noise_suppression_level: i32,
+        );
+
         fn create_apm(
             echo_canceller_enabled: bool,
             gain_controller_enabled: bool,

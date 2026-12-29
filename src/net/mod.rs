@@ -42,7 +42,7 @@ use crate::{
 	voice::{Devices, VoiceEvent},
 };
 use api::{Api, ApiError, LoginOutcome, ResetError, SearchQuery, SearchResults};
-use desktop::{Desktop, Notification, NotificationAction};
+use desktop::{Desktop, ListenForKey, Notification, NotificationAction, TalkShortcut};
 use gateway::{GatewayCommand, OwnVoiceState};
 use types::{Channel, Emoji, Id, Message, Status, Update};
 
@@ -144,6 +144,10 @@ pub enum Command {
 	},
 	Notify(Notification),
 	CloseNotification(Id),
+	/// Ask the desktop for a key that works in all windows, or give it back.
+	ListenForKey(Option<ListenForKey>),
+	/// Let the person choose another one.
+	ChangeKey,
 
 	Voice(OwnVoiceState),
 	Ring(Id),
@@ -185,6 +189,7 @@ pub enum Event {
 	/// What the settings page asked for.
 	Devices(Devices),
 	CameraTestFailed(String),
+	TalkShortcut(TalkShortcut),
 	Bots(BotAnswer),
 
 	Resumed,
@@ -360,6 +365,8 @@ struct Net {
 	online: Option<Online>,
 	fetching: HashSet<String>,
 	desktop: Desktop,
+	/// The task that watches the key for push to talk, and the way to change that key.
+	key_task: Option<(JoinHandle<()>, UnboundedSender<()>)>,
 }
 
 /// What only exists while signed in.
@@ -377,6 +384,7 @@ async fn run(mut commands: UnboundedReceiver<Command>, mut expired: UnboundedRec
 	let mut net = Net {
 		http: Api::new_http_client().expect("cannot start the HTTP client"),
 		desktop: Desktop::new(events.clone()),
+		key_task: None,
 		events,
 		session: session::load(),
 		login_steps: login_sender,
@@ -602,6 +610,22 @@ impl Net {
 			Command::CloseNotification(channel) => {
 				let desktop = self.desktop.clone();
 				tokio::spawn(async move { desktop.close(channel).await });
+			}
+			Command::ListenForKey(wanted) => {
+				if let Some((task, _)) = self.key_task.take() {
+					task.abort();
+				}
+				if let Some(wanted) = wanted {
+					let (sender, change) = unbounded_channel();
+					self.events.send(Event::TalkShortcut(TalkShortcut::Waiting));
+					let task = tokio::spawn(desktop::listen_for_key(wanted, change, events));
+					self.key_task = Some((task, sender));
+				}
+			}
+			Command::ChangeKey => {
+				if let Some((_, change)) = &self.key_task {
+					let _ = change.send(());
+				}
 			}
 			Command::PickFiles(channel) => drop(tokio::spawn(async move {
 				let title = rust_i18n::t!("chat.pick_files");
@@ -1259,6 +1283,7 @@ mod live_tests {
 								grant,
 								false,
 								false,
+								Default::default(),
 								Default::default(),
 								self.sender.clone(),
 							));

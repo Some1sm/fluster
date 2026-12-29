@@ -60,10 +60,12 @@ use crate::{
 use audio::Audio;
 pub use audio::{Ringtone, SoundDevice, SoundTest, TestPhase};
 use capture::{Capture, CaptureEvent, Source};
+pub use processing::{KeySource, TalkKey};
 
 mod audio;
 mod camera;
 mod capture;
+mod processing;
 mod screen;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -334,6 +336,7 @@ impl Engine {
 		is_muted: bool,
 		is_deaf: bool,
 		settings: Settings,
+		talk_key: TalkKey,
 		events: Events,
 	) -> Self {
 		let (commands, receiver) = unbounded_channel();
@@ -352,7 +355,7 @@ impl Engine {
 				.enable_all()
 				.build();
 			match runtime {
-				Ok(runtime) => runtime.block_on(run(grant, is_muted, is_deaf, settings, receiver, output)),
+				Ok(runtime) => runtime.block_on(run(grant, is_muted, is_deaf, settings, talk_key, receiver, output)),
 				Err(e) => output.send(VoiceEvent::Ended(e.to_string())),
 			}
 		};
@@ -371,6 +374,7 @@ async fn run(
 	is_muted: bool,
 	is_deaf: bool,
 	settings: Settings,
+	talk_key: TalkKey,
 	mut commands: UnboundedReceiver<VoiceCommand>,
 	output: Output,
 ) {
@@ -418,7 +422,7 @@ async fn run(
 		watching: HashSet::new(),
 		receiving: HashMap::new(),
 	};
-	call.start_audio(is_deaf).await;
+	call.start_audio(is_deaf, talk_key).await;
 	call.subscribe();
 	call.output.send(VoiceEvent::Connected);
 	for command in early_commands {
@@ -474,10 +478,10 @@ struct Sending {
 }
 
 impl Call {
-	async fn start_audio(&mut self, is_deaf: bool) {
+	async fn start_audio(&mut self, is_deaf: bool, talk_key: TalkKey) {
 		let source = Audio::new_source();
 		let track = LocalAudioTrack::create_audio_track("microphone", RtcAudioSource::Native(source.clone()));
-		let audio = Audio::for_call(&self.settings.sound, source);
+		let audio = Audio::new(&self.settings.sound, source, talk_key);
 		audio.mute(self.is_muted);
 		audio.deafen(is_deaf);
 		self.report_problems(&audio);
@@ -724,7 +728,8 @@ impl Call {
 
 		let received = match track {
 			RemoteTrack::Audio(track) => {
-				let Some(speaker) = self.audio.as_ref().map(|audio| audio.add_voice()) else {
+				let is_person = publication.source() == TrackSource::Microphone;
+				let Some(speaker) = self.audio.as_ref().map(|audio| audio.add_voice(is_person)) else {
 					return;
 				};
 				let mut frames =

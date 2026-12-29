@@ -190,6 +190,18 @@ pub fn panel(view: &View, ui: &mut UiContext) -> Option<WidgetReaction> {
 			let tp = theme.tp_regular(FONT_SIZE_XS).color(theme.text_tertiary);
 			let name = ui.label(wk!(), &name, &tp).not_selectable().build();
 			ui.add_child(place, name);
+
+			let sound = &view.chat.settings.sound;
+			if sound.push_to_talk && !view.chat.calls.is_muted() {
+				let (text, color) = match (view.chat.talk_key.is_held(), view.chat.talk_key_name()) {
+					(true, _) => (t!("call.key_held"), theme.status_online),
+					(false, Some(key)) => (t!("call.hold_key", key => key), theme.text_tertiary),
+					(false, None) => (t!("call.no_key"), theme.text_tertiary),
+				};
+				let tp = theme.tp_regular(FONT_SIZE_XS).color(color);
+				let text = ui.label(wk!(), &text, &tp).not_selectable().build();
+				ui.add_child(place, text);
+			}
 		}
 		if place.l_clicked() {
 			view.act(Action::OpenChannel(call.channel));

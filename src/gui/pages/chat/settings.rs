@@ -18,7 +18,7 @@
  */
 //! The settings page. It covers everything next to the list of communities.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rust_i18n::t;
 use uing::{
@@ -38,12 +38,16 @@ use crate::{
 			button::{ButtonBuilder, ButtonSize, ButtonStyle},
 			icon::{PhosphorIcon, phosphor_icon, phosphor_icon_bold},
 			label::Label,
-			slider::slider,
+			slider::{loudness, slider},
 		},
+		keys,
 		theme::*,
 	},
-	net::types::Status,
-	settings::{Codec, MAX_BITRATE, MAX_VOLUME, MAX_ZOOM, MIN_BITRATE, MIN_ZOOM, Settings},
+	net::{desktop::TalkShortcut, types::Status},
+	settings::{
+		Codec, MAX_BITRATE, MAX_NOISE_STRENGTH, MAX_VOLUME, MAX_ZOOM, MIN_BITRATE, MIN_ZOOM, NoiseFilter, Settings,
+		SoundSettings, VoiceMode,
+	},
 	voice::{CameraTest, Devices, Ringtone, SoundTest, StreamId, TestPhase},
 };
 
@@ -89,9 +93,9 @@ pub struct SettingsPage {
 	/// Unknown until the answer is there.
 	pub devices: Option<Devices>,
 	pub open_picker: Option<Picker>,
-	pub microphone_test: Option<SoundTest>,
-	/// What came out of the last test, if that's something to talk about.
-	pub microphone_verdict: Option<String>,
+	pub sound_test: SoundTest,
+	/// The next key is the one for push to talk.
+	pub is_choosing_key: bool,
 	pub speaker_test: Option<(Ringtone, Instant)>,
 	pub speaker_problem: Option<String>,
 	pub camera_test: Option<CameraTest>,
@@ -101,30 +105,18 @@ pub struct SettingsPage {
 impl SettingsPage {
 	/// Turn off everything that listens, looks or makes noise.
 	pub fn stop_tests(&mut self) {
-		self.microphone_test = None;
-		self.microphone_verdict = None;
+		self.sound_test = SoundTest::default();
+		self.is_choosing_key = false;
 		self.speaker_test = None;
 		self.speaker_problem = None;
 		self.camera_test = None;
 		self.camera_problem = None;
 	}
 
-	/// End the tests that are over.
-	pub fn start_frame(&mut self) {
-		if let Some(test) = &self.microphone_test {
-			let (phase, _, loudest) = test.state();
-			// If nothing arrives at all, there will never be an end.
-			let is_stuck = phase == TestPhase::Listening && test.start.elapsed() > 2 * SoundTest::LENGTH;
-			let is_silent = phase != TestPhase::Listening && loudest < SoundTest::SILENCE;
-			if let Some(problem) = test.audio.problems.first() {
-				self.microphone_verdict = Some(t!("settings.sound_problem", error => problem).into_owned());
-				self.microphone_test = None;
-			} else if is_stuck || is_silent {
-				self.microphone_verdict = Some(t!("settings.microphone_silent").into_owned());
-				self.microphone_test = None;
-			} else if phase == TestPhase::Done {
-				self.microphone_test = None;
-			}
+	/// Go on with the tests, and end the ones that are over.
+	pub fn start_frame(&mut self, settings: &Settings) {
+		if self.section == Section::Voice {
+			self.sound_test.update(&settings.sound);
 		}
 		if (self.speaker_test.as_ref()).is_some_and(|(_, start)| start.elapsed() >= Ringtone::ONCE) {
 			self.speaker_test = None;
@@ -668,7 +660,9 @@ impl Content<'_> {
 		let label = t!("settings.microphone_volume");
 		let volume = self.volume(ui, wk!(), &label, sound.microphone_volume);
 		self.change(|settings| settings.sound.microphone_volume = volume);
-		self.microphone_test(ui);
+
+		self.activation(ui, sound);
+		self.sound_test(ui);
 
 		self.divider(ui, wk!());
 		self.heading(ui, wk!(), &t!("settings.speakers"));
@@ -687,6 +681,33 @@ impl Content<'_> {
 			self.note(ui, wk!(), problem, theme.status_danger);
 		}
 
+		let (name, about) = (t!("settings.level_others"), t!("settings.level_others_about"));
+		let is_on = self.switch(ui, wk!(), &name, &about, sound.level_others);
+		self.change(|settings| settings.sound.level_others = is_on);
+		let show = |percent| match percent {
+			0 => t!("settings.ducking_off").into_owned(),
+			_ => format!("−{percent} %"),
+		};
+		let name = t!("settings.ducking");
+		let ducking = self.number(ui, wk!(), &name, sound.ducking, (0, 100), 5, show);
+		self.change(|settings| settings.sound.ducking = ducking);
+		let (name, about) = (t!("settings.comfort_noise"), t!("settings.comfort_noise_about"));
+		let is_on = self.switch(ui, wk!(), &name, &about, sound.comfort_noise);
+		self.change(|settings| settings.sound.comfort_noise = is_on);
+
+		self.divider(ui, wk!());
+		self.heading(ui, wk!(), &t!("settings.processing"));
+		self.noise(ui, sound);
+		let (name, about) = (t!("settings.echo"), t!("settings.echo_about"));
+		let is_on = self.switch(ui, wk!(), &name, &about, sound.echo_cancellation);
+		self.change(|settings| settings.sound.echo_cancellation = is_on);
+		let (name, about) = (t!("settings.gain"), t!("settings.gain_about"));
+		let is_on = self.switch(ui, wk!(), &name, &about, sound.automatic_gain);
+		self.change(|settings| settings.sound.automatic_gain = is_on);
+		let (name, about) = (t!("settings.typing"), t!("settings.typing_about"));
+		let is_on = self.switch(ui, wk!(), &name, &about, sound.typing_attenuation);
+		self.change(|settings| settings.sound.typing_attenuation = is_on);
+
 		self.divider(ui, wk!());
 		self.heading(ui, wk!(), &t!("settings.camera"));
 		let choices: Vec<_> = devices
@@ -700,64 +721,214 @@ impl Content<'_> {
 			self.change(|settings| settings.camera = name);
 		}
 		self.camera_test(ui);
+	}
 
-		self.divider(ui, wk!());
-		self.heading(ui, wk!(), &t!("settings.processing"));
+	/// When the microphone is open.
+	fn activation(&self, ui: &mut UiContext, sound: &SoundSettings) {
+		let color = self.theme().text_tertiary;
+		let has_key = self.view.chat.talk_key_name().is_some();
+		let key = self.view.chat.talk_key_name().unwrap_or_else(|| "…".to_owned());
+		let about = match (sound.push_to_talk, sound.voice_activation) {
+			(false, false) => t!("settings.heard_always"),
+			(false, true) => t!("settings.heard_when_speaking"),
+			(true, false) => t!("settings.heard_with_key", key => key),
+			(true, true) => t!("settings.heard_with_both", key => key),
+		};
+		self.note(ui, wk!(), &about, self.theme().text_primary);
+
+		let (name, about) = (t!("settings.push_to_talk"), t!("settings.push_to_talk_about"));
+		let is_on = self.switch(ui, wk!(), &name, &about, sound.push_to_talk);
+		self.change(|settings| settings.sound.push_to_talk = is_on);
+		if sound.push_to_talk {
+			let is_choosing = self.page.is_choosing_key;
+			let label = match (&sound.talk_key, is_choosing) {
+				(_, true) => t!("settings.press_key"),
+				(Some(name), false) => t!("settings.other_key", key => keys::describe(name)),
+				(None, false) => t!("settings.choose_key"),
+			};
+			let action = Action::ChooseKey(!is_choosing);
+			self.button(ui, wk!(), PhosphorIcon::Microphone, &label, action);
+			if !has_key && !is_choosing {
+				self.note(ui, wk!(), &t!("settings.no_key"), self.theme().text_warning);
+			}
+			self.desktop_key(ui, sound);
+		}
+
+		let (name, about) = (t!("settings.voice_activation"), t!("settings.voice_activation_about"));
+		let is_on = self.switch(ui, wk!(), &name, &about, sound.voice_activation);
+		self.change(|settings| settings.sound.voice_activation = is_on);
+		if sound.voice_activation {
+			let (automatic, volume, hybrid) = (
+				t!("settings.mode_automatic"),
+				t!("settings.mode_volume"),
+				t!("settings.mode_hybrid"),
+			);
+			let choices = [
+				(VoiceMode::Automatic, &*automatic),
+				(VoiceMode::Volume, &*volume),
+				(VoiceMode::Hybrid, &*hybrid),
+			];
+			let mode = self.choices(ui, wk!(), &t!("settings.mode"), &choices, sound.voice_mode);
+			self.change(|settings| settings.sound.voice_mode = mode);
+
+			// The bar has to move.
+			ui.request_next_frame();
+			let heard = self.page.sound_test.state().heard;
+			let mut threshold = sound.threshold;
+			let knob = (sound.voice_mode != VoiceMode::Automatic).then_some(&mut threshold);
+			let bar = loudness(ui, self.theme(), wk!(), self.width, (heard.level, heard.is_sent), knob);
+			ui.add_child(self.column, bar);
+			self.change(|settings| settings.sound.threshold = threshold);
+			let about = match sound.voice_mode {
+				VoiceMode::Automatic => t!("settings.mode_automatic_about"),
+				VoiceMode::Volume => t!("settings.mode_volume_about"),
+				VoiceMode::Hybrid => t!("settings.mode_hybrid_about"),
+			};
+			self.note(ui, wk!(), &about, color);
+		}
+	}
+
+	/// The key that the desktop watches.
+	fn desktop_key(&self, ui: &mut UiContext, sound: &SoundSettings) {
+		let theme = self.theme();
+		let (name, about) = (t!("settings.key_everywhere"), t!("settings.key_everywhere_about"));
+		let is_on = self.switch(ui, wk!(), &name, &about, sound.talk_everywhere);
+		self.change(|settings| settings.sound.talk_everywhere = is_on);
+		match &self.view.chat.talk_shortcut {
+			None => {}
+			Some(TalkShortcut::Waiting) => self.note(ui, wk!(), &t!("settings.shortcut_waiting"), theme.text_tertiary),
+			Some(TalkShortcut::Ready(name)) => {
+				let label = match name.is_empty() {
+					true => t!("settings.shortcut_none"),
+					false => t!("settings.shortcut_ready", key => name),
+				};
+				self.button(ui, wk!(), PhosphorIcon::Monitor, &label, Action::ChangeDesktopKey);
+			}
+			Some(TalkShortcut::Failed(problem)) => {
+				let text = t!("settings.shortcut_failed", error => problem);
+				self.note(ui, wk!(), &text, theme.status_danger);
+			}
+		}
+	}
+
+	fn noise(&self, ui: &mut UiContext, sound: &SoundSettings) {
 		let (name, about) = (t!("settings.noise"), t!("settings.noise_about"));
 		let is_on = self.switch(ui, wk!(), &name, &about, sound.noise_suppression);
 		self.change(|settings| settings.sound.noise_suppression = is_on);
-		let (name, about) = (t!("settings.echo"), t!("settings.echo_about"));
-		let is_on = self.switch(ui, wk!(), &name, &about, sound.echo_cancellation);
-		self.change(|settings| settings.sound.echo_cancellation = is_on);
-		let (name, about) = (t!("settings.gain"), t!("settings.gain_about"));
-		let is_on = self.switch(ui, wk!(), &name, &about, sound.automatic_gain);
-		self.change(|settings| settings.sound.automatic_gain = is_on);
+		if !sound.noise_suppression {
+			return;
+		}
+		let show = |strength| match strength {
+			0 | 1 => t!("settings.strength_low").into_owned(),
+			2 => t!("settings.strength_medium").into_owned(),
+			3 => t!("settings.strength_high").into_owned(),
+			_ => t!("settings.strength_highest").into_owned(),
+		};
+		let (name, range) = (t!("settings.strength"), (1, MAX_NOISE_STRENGTH));
+		let strength = self.number(ui, wk!(), &name, sound.noise_strength, range, 1, show);
+		self.change(|settings| settings.sound.noise_strength = strength);
+
+		let (standard, neural) = (t!("settings.noise_standard"), t!("settings.noise_neural"));
+		let choices = [(NoiseFilter::Standard, &*standard), (NoiseFilter::Neural, &*neural)];
+		let filter = self.choices(ui, wk!(), &t!("settings.noise_filter"), &choices, sound.noise_filter);
+		self.change(|settings| settings.sound.noise_filter = filter);
+		let about = match sound.noise_filter {
+			NoiseFilter::Standard => t!("settings.noise_standard_about"),
+			NoiseFilter::Neural => t!("settings.noise_neural_about"),
+		};
+		self.note(ui, wk!(), &about, self.theme().text_tertiary);
 	}
 
-	fn microphone_test(&self, ui: &mut UiContext) {
+	/// Record something and listen to it.
+	fn sound_test(&self, ui: &mut UiContext) {
 		let theme = self.theme();
-		let Some(test) = &self.page.microphone_test else {
-			let label = t!("settings.test_microphone");
-			let action = Action::TestMicrophone(true);
-			self.button(ui, wk!(), PhosphorIcon::Microphone, &label, action);
-			let (text, color) = match &self.page.microphone_verdict {
-				Some(verdict) => (verdict.as_str(), theme.text_warning),
-				None => (&*t!("settings.test_microphone_about"), theme.text_tertiary),
-			};
-			return self.note(ui, wk!(), text, color);
-		};
+		let state = self.page.sound_test.state();
+		if state.phase != TestPhase::Idle {
+			ui.request_next_frame();
+		}
 
-		// The bar has to move.
-		ui.request_next_frame();
-		let (phase, level, _) = test.state();
-		self.button(
-			ui,
-			wk!(),
-			PhosphorIcon::Stop,
-			&t!("settings.stop"),
-			Action::TestMicrophone(false),
-		);
+		self.heading(ui, wk!(), &t!("settings.test_microphone"));
+		let buttons = (ui.build_widget(wk!()))
+			.size_wh(FILL, HUG_ROUND)
+			.flex_row(SPACING_2)
+			.build();
+		let record = match state.phase {
+			TestPhase::Recording => (PhosphorIcon::Stop, t!("settings.stop"), Action::StopTest),
+			_ => (PhosphorIcon::Microphone, t!("settings.record"), Action::RecordTest),
+		};
+		let listen = match state.phase {
+			TestPhase::Playing => (PhosphorIcon::Stop, t!("settings.stop"), Action::StopTest),
+			_ => (PhosphorIcon::Play, t!("settings.listen"), Action::PlayTest),
+		};
+		let has_recording = !state.length.is_zero() && state.phase != TestPhase::Recording;
+		let shown = std::iter::once(record).chain(has_recording.then_some(listen));
+		for (i, (icon, label, action)) in shown.enumerate() {
+			let button = (ButtonBuilder::new())
+				.style(ButtonStyle::Secondary)
+				.size(ButtonSize::Small)
+				.icon_start(Some(icon))
+				.label(Some(&label))
+				.build(ui, theme, wk!(i));
+			if button.l_clicked() {
+				self.view.act(action);
+			}
+			ui.add_child(buttons, button);
+		}
+		ui.add_child(self.column, buttons);
+
+		let color = theme.text_tertiary;
+		if let Some(problem) = self.page.sound_test.problem() {
+			let text = t!("settings.sound_problem", error => problem);
+			self.note(ui, wk!(), &text, theme.status_danger);
+		} else if state.is_stuck || state.is_silent {
+			self.note(ui, wk!(), &t!("settings.microphone_silent"), theme.text_warning);
+		}
+		if state.phase == TestPhase::Idle && !has_recording {
+			return self.note(ui, wk!(), &t!("settings.test_microphone_about"), color);
+		}
+
+		let (start, end, share) = match state.phase {
+			TestPhase::Recording => {
+				let share = state.length.as_secs_f32() / SoundTest::MAX_LENGTH.as_secs_f32();
+				(state.length, SoundTest::MAX_LENGTH, share)
+			}
+			_ => {
+				let share = state.played.as_secs_f32() / state.length.as_secs_f32();
+				(state.played, state.length, share)
+			}
+		};
+		const TIME_WIDTH: f32 = 44.0;
+		let row = (ui.build_widget(wk!())).size_wh(FILL, HUG_ROUND).build();
+		let tp = theme.tp_regular(FONT_SIZE_SM);
+		let start = ui.label(wk!(), &clock(start), &tp).center_left().build();
+		let end = (ui.label(wk!(), &clock(end), &tp))
+			.anchorigin(Anchor::CENTER_RIGHT)
+			.build();
+		let width = self.width - 2.0 * TIME_WIDTH;
 		let bar = (ui.build_widget(wk!()))
-			.size_wh(FILL, fixed(10.0))
+			.size_fixed(width, 6.0)
 			.color(theme.background_tertiary_hover)
-			.border_radius(Vec4::splat(5.0))
+			.border_radius(Vec4::splat(3.0))
+			.center()
 			.build();
 		let filled = (ui.build_widget(wk!()))
-			.size_wh(fixed(self.width * loudness(level)), fixed(10.0))
-			.color(theme.status_online)
-			.border_radius(Vec4::splat(5.0))
+			.size_fixed(width * share.clamp(0.0, 1.0), 6.0)
+			.color(match state.phase {
+				TestPhase::Recording => theme.status_danger,
+				_ => theme.brand_primary,
+			})
+			.border_radius(Vec4::splat(3.0))
 			.build();
 		ui.add_child(bar, filled);
-		ui.add_child(self.column, bar);
-
-		let text = match phase {
-			TestPhase::Listening => {
-				let left = SoundTest::LENGTH.saturating_sub(test.start.elapsed());
-				t!("settings.say_something", seconds => left.as_secs() + 1)
-			}
+		ui.add_child(row, start);
+		ui.add_child(row, bar);
+		ui.add_child(row, end);
+		ui.add_child(self.column, row);
+		let about = match state.phase {
+			TestPhase::Recording => t!("settings.say_something"),
 			_ => t!("settings.hear_yourself"),
 		};
-		self.note(ui, wk!(), &text, theme.text_primary);
+		self.note(ui, wk!(), &about, color);
 	}
 
 	fn camera_test(&self, ui: &mut UiContext) {
@@ -931,10 +1102,10 @@ pub fn zoom_out(zoom: u32) -> u32 {
 	(zoom - ZOOM_STEP.min(zoom)).max(MIN_ZOOM)
 }
 
-/// How much of the bar is filled. Ears work in decibels, and speech is between -50 and 0 of them.
-fn loudness(level: f32) -> f32 {
-	const RANGE: f32 = 55.0;
-	(1.0 + 20.0 * level.max(1e-6).log10() / RANGE).clamp(0.0, 1.0)
+/// Minutes and seconds.
+fn clock(time: Duration) -> String {
+	let seconds = time.as_secs();
+	format!("{:02}:{:02}", seconds / 60, seconds % 60)
 }
 
 pub fn status_name(status: Status) -> String {
@@ -967,8 +1138,8 @@ mod tests {
 	}
 
 	#[test]
-	fn meter() {
-		assert_eq!((loudness(0.0), loudness(1.0)), (0.0, 1.0));
-		assert!(loudness(0.1) > 0.5 && loudness(0.001) < 0.1);
+	fn clocks() {
+		let shown = [0, 9_999, 60_000, 605_000].map(|time| clock(Duration::from_millis(time)));
+		assert_eq!(shown, ["00:00", "00:09", "01:00", "10:05"]);
 	}
 }

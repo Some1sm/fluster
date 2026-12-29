@@ -62,6 +62,13 @@ class AudioProcessingModule {
 
   int set_stream_delay_ms(int delay_ms);
 
+  // Can be called at any time. The noise level goes from 0 to 3, and is
+  // negative to leave the noise alone.
+  void configure(bool echo_canceller_enabled,
+                 bool gain_controller_enabled,
+                 bool high_pass_filter_enabled,
+                 int noise_suppression_level);
+
  private:
   webrtc::scoped_refptr<webrtc::AudioProcessing> apm_;
 };

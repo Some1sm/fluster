@@ -32,6 +32,7 @@ pub const MIN_ZOOM: u32 = 70;
 pub const MAX_ZOOM: u32 = 160;
 /// Quiet microphones need more than what is there.
 pub const MAX_VOLUME: u32 = 200;
+pub const MAX_NOISE_STRENGTH: u32 = 4;
 /// For shared screens, in kilobits per second.
 pub const MIN_BITRATE: u32 = 500;
 pub const MAX_BITRATE: u32 = 20_000;
@@ -61,6 +62,50 @@ pub struct SoundSettings {
 	pub echo_cancellation: bool,
 	pub noise_suppression: bool,
 	pub automatic_gain: bool,
+
+	pub noise_filter: NoiseFilter,
+	/// From 1 to [`MAX_NOISE_STRENGTH`].
+	pub noise_strength: u32,
+	pub typing_attenuation: bool,
+
+	/// Only send something while the key is held.
+	pub push_to_talk: bool,
+	/// What the window system calls the key, or the mouse button.
+	pub talk_key: Option<String>,
+	/// Ask the desktop for a key that works in other windows too.
+	pub talk_everywhere: bool,
+	/// Only send something while someone speaks.
+	pub voice_activation: bool,
+	pub voice_mode: VoiceMode,
+	/// How loud it has to be, in percent of the meter.
+	pub threshold: u32,
+
+	/// Make quiet people louder and loud ones quieter.
+	pub level_others: bool,
+	/// How much quieter others get while we speak, in percent.
+	pub ducking: u32,
+	pub comfort_noise: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NoiseFilter {
+	/// The one that comes with WebRTC. It's good at things that always sound the same.
+	Standard,
+	/// A small neural network that knows what voices sound like.
+	Neural,
+}
+
+/// What counts as speaking.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VoiceMode {
+	/// Something that sounds like a voice.
+	Automatic,
+	/// Something that is loud enough.
+	Volume,
+	/// Both.
+	Hybrid,
 }
 
 /// How the screen is shared.
@@ -119,6 +164,18 @@ impl Default for SoundSettings {
 			echo_cancellation: true,
 			noise_suppression: true,
 			automatic_gain: true,
+			noise_filter: NoiseFilter::Standard,
+			noise_strength: 2,
+			typing_attenuation: false,
+			push_to_talk: false,
+			talk_key: None,
+			talk_everywhere: false,
+			voice_activation: false,
+			voice_mode: VoiceMode::Hybrid,
+			threshold: 35,
+			level_others: false,
+			ducking: 0,
+			comfort_noise: false,
 		}
 	}
 }
@@ -174,6 +231,9 @@ fn load_from(path: &Path) -> Option<Settings> {
 	let sound = &mut settings.sound;
 	sound.microphone_volume = sound.microphone_volume.min(MAX_VOLUME);
 	sound.speaker_volume = sound.speaker_volume.min(MAX_VOLUME);
+	sound.noise_strength = sound.noise_strength.clamp(1, MAX_NOISE_STRENGTH);
+	sound.threshold = sound.threshold.min(100);
+	sound.ducking = sound.ducking.min(100);
 	let screen = &mut settings.screen;
 	screen.max_height = screen.max_height.map(|height| height.max(240));
 	screen.frames_per_second = screen.frames_per_second.clamp(1, MAX_FRAMES_PER_SECOND);

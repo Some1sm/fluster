@@ -24,7 +24,7 @@ use uing::{
 	TextInputAction, UiContext, WidgetKey, WidgetKeyHash, WidgetReaction,
 	frienderer::{Renderer, TextureHandle},
 	glam::Vec2,
-	windowing::{UingApp, winit::WinitPlatformInteractions},
+	windowing::{MouseButton, UingApp, winit::WinitPlatformInteractions},
 };
 use winit::{
 	event::{ElementState, KeyEvent},
@@ -46,11 +46,13 @@ use crate::{
 	session,
 	settings::Settings,
 	store::{Page, Store},
+	voice::KeySource,
 };
 pub use context::*;
 
 mod context;
 mod images;
+mod keys;
 mod text;
 mod theme;
 mod videos;
@@ -198,6 +200,13 @@ impl Scene for MainScene {
 		}
 	}
 
+	fn on_focus(&mut self, is_focused: bool) {
+		if !is_focused {
+			// Nobody will tell us when it's released.
+			self.state.chat.talk_key.press(KeySource::Window, false);
+		}
+	}
+
 	fn on_close(&mut self) {
 		self.state.chat.quit(&self.state.store, &self.state.net);
 	}
@@ -208,7 +217,19 @@ impl UingApp<KeyEvent> for MainScene {
 		&mut self.ui
 	}
 
+	fn on_mouse_button(&mut self, pressed: bool, button: MouseButton) {
+		if let Some(name) = keys::name_of_button(button)
+			&& self.state.on_button(&name, pressed, false)
+		{
+			return;
+		}
+		self.ui.on_mouse_button(pressed, button);
+	}
+
 	fn on_key_input(&mut self, key_event: &winit::event::KeyEvent) -> bool {
+		if self.state.on_key(&self.ui, key_event) {
+			return true;
+		}
 		if self.state.on_shortcut(&self.ui, key_event) {
 			return true;
 		}
@@ -334,6 +355,42 @@ fn set_text_input(ui: &mut UiContext, key: WidgetKey, text: &str) {
 }
 
 impl SceneState {
+	/// Keys that open the microphone, or that are going to.
+	fn on_key(&mut self, ui: &UiContext, key_event: &KeyEvent) -> bool {
+		let is_pressed = key_event.state == ElementState::Pressed;
+		let is_escape = key_event.logical_key == Key::Named(NamedKey::Escape);
+		if is_escape && is_pressed && self.chat.is_choosing_key() {
+			self.chat.choose_key(None);
+			self.settle_frames = SETTLE_FRAMES;
+			return true;
+		}
+		let is_text = (key_event.text.as_ref()).is_some_and(|text| !text.chars().any(char::is_control));
+		self.on_button(
+			&keys::name_of_key(key_event.physical_key),
+			is_pressed,
+			is_text && ui.is_focus_text() && !ui.modifier_ctrl(),
+		)
+	}
+
+	/// Returns whether this was all it means.
+	fn on_button(&mut self, name: &str, is_pressed: bool, is_writing: bool) -> bool {
+		if self.page_id != PageId::Chat {
+			return false;
+		}
+		if is_pressed && self.chat.is_choosing_key() {
+			self.chat.choose_key(Some(name.to_owned()));
+			self.settle_frames = SETTLE_FRAMES;
+			return true;
+		}
+		let sound = &self.chat.settings.sound;
+		if !sound.push_to_talk || sound.talk_key.as_deref() != Some(name) {
+			return false;
+		}
+		// Letting go always counts, in case something else got the focus in the meantime.
+		(self.chat.talk_key).press(KeySource::Window, is_pressed && !is_writing);
+		!is_writing
+	}
+
 	/// Keys that mean something else here than in other text inputs.
 	fn on_shortcut(&mut self, ui: &UiContext, key_event: &KeyEvent) -> bool {
 		if key_event.state != ElementState::Pressed {
@@ -468,6 +525,7 @@ impl SceneState {
 		self.page_id = PageId::Login;
 		self.store = Store::default();
 		self.chat.save_settings();
+		self.net.send(net::Command::ListenForKey(None));
 		self.chat = ChatState::new(std::mem::take(&mut self.chat.settings));
 		ui.focus_on(None);
 	}
@@ -502,6 +560,7 @@ impl SceneState {
 				self.chat.max_file_size = max_file_size;
 				self.chat.search_key = Some(pages::chat::search_key().hash());
 				self.chat.invite_key = Some(pages::chat::invite_key().hash());
+				self.chat.listen_for_key(&self.net);
 			}
 			// The network thread turns this one into a SignedOut.
 			Event::SessionExpired => {}
@@ -512,6 +571,7 @@ impl SceneState {
 				}
 			}
 			Event::CameraTestFailed(error) => self.chat.on_camera_test_failed(&error),
+			Event::TalkShortcut(shortcut) => self.chat.talk_shortcut = Some(shortcut),
 			Event::Bots(answer) => self.chat.bots.on_answer(answer, ui),
 
 			Event::Resumed => {

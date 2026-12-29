@@ -3,7 +3,7 @@ name = "fluster"
 description = "A native desktop client for Fluxer."
 authors = ["Speykious", "Some1sm"]
 license = "AGPL-3.0"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 repository = "https://github.com/Some1sm/fluster"
 
@@ -45,7 +45,10 @@ livekit = { version = "=0.7.32", features = ["rustls-tls-native-roots"] }
 libwebrtc = "=0.3.26"
 livekit-api = { version = "=0.4.14", default-features = false }
 livekit-protocol = "=0.7.1"
+# Tells voices from noise. The default features are for its command line program.
+nnnoiseless = { version = "0.5.2", default-features = false }
 webrtc-sys = "=0.3.23"
+cxx = "1.0"
 
 # Windowing
 arboard = { version = "3.6", features = ["wayland-data-control"] }

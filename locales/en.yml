@@ -118,6 +118,9 @@ notification:
 
 call:
   connected: In a call
+  key_held: The microphone is on
+  hold_key: "Hold %{key} to talk"
+  no_key: Hold your key to talk
   join: Join
   nobody: Nobody is here yet.
   going_on: There is a call in this conversation.
@@ -166,11 +169,41 @@ settings:
   choice_missing: It is gone. Choose another one
   microphone: Microphone
   microphone_volume: Microphone volume
-  test_microphone: Test the microphone
-  test_microphone_about: Say something for a few seconds, and hear it the way others would.
-  say_something: "Say something… %{seconds}"
-  hear_yourself: This is how others hear you.
+  test_microphone: Record yourself
+  test_microphone_about: Say something, and hear it the way others would. Nothing of it is sent anywhere.
+  record: Record
+  listen: Listen
+  say_something: Say something…
+  hear_yourself: This is how others hear you. All the settings on this page can be changed while it plays.
   microphone_silent: It was silent. Is this the right microphone, and is it turned on?
+  heard_always: In a call, others always hear you.
+  heard_when_speaking: In a call, others hear you when you speak.
+  heard_with_key: "In a call, others hear you while you hold this key: %{key}"
+  heard_with_both: "In a call, others hear you when you speak while you hold this key: %{key}"
+  push_to_talk: Push to talk
+  push_to_talk_about: The microphone is only on while you hold a key or a mouse button.
+  choose_key: Choose a key
+  press_key: Press a key or a mouse button now…
+  other_key: "%{key}, choose another one"
+  no_key: Without a key, nobody can hear you.
+  key_everywhere: A key for other windows too
+  key_everywhere_about: Without this, the key only works while you're in this window. Your desktop watches this one, so nothing else can use it.
+  shortcut_waiting: Your desktop is asking which key to use.
+  shortcut_ready: "%{key}, change it"
+  shortcut_none: No key yet, choose one
+  shortcut_failed: "That didn't work: %{error}"
+  shortcut_refused: your desktop said no. Turn this off and on again to be asked once more.
+  shortcut_over: your desktop took it back. Turn this off and on again.
+  shortcut_elsewhere: You can change this key in the settings of your desktop, below shortcuts.
+  voice_activation: Voice activation
+  voice_activation_about: The microphone is only on while you speak.
+  mode: What counts as speaking
+  mode_automatic: Automatic
+  mode_volume: Volume
+  mode_hybrid: Both
+  mode_automatic_about: Everything that sounds like a voice, no matter how loud. The bar is green while others would hear you.
+  mode_volume_about: Everything that is louder than the knob. The bar is green while others would hear you.
+  mode_hybrid_about: Only voices that are louder than the knob. The bar is green while others would hear you.
   sound_problem: "That didn't work: %{error}"
   stop: Stop
   speakers: Speakers or headphones
@@ -179,13 +212,32 @@ settings:
   camera: Camera
   test_camera: Show the camera
 
-  processing: Microphone extras
+  level_others: Same volume for everyone
+  level_others_about: Makes quiet people louder and loud people quieter.
+  ducking: Turn others down while you speak
+  ducking_off: "Off"
+  comfort_noise: Comfort noise
+  comfort_noise_about: A very quiet rustle in calls that only you hear, so that silence doesn't sound like the call is over.
+
+  processing: Your voice
   noise: Remove noise
-  noise_about: Takes out fans, keyboards and other sounds that aren't you.
+  noise_about: Takes out fans and other sounds that aren't you.
+  strength: How much
+  strength_low: A little
+  strength_medium: Medium
+  strength_high: A lot
+  strength_highest: As much as possible
+  noise_filter: How
+  noise_standard: Standard
+  noise_neural: Neural network
+  noise_standard_about: Good for things that always sound the same, like fans.
+  noise_neural_about: Knows what voices sound like, so it also helps with noise that changes all the time. It needs a bit more of the processor.
   echo: Remove echo
   echo_about: Keeps others from hearing themselves when you use speakers.
   gain: Adjust the volume automatically
   gain_about: Makes you louder when you speak softly, and the other way around.
+  typing: Mute the keyboard
+  typing_about: Turns the microphone down for a moment when you hit a key and don't speak.
 
   screen: Screen sharing
   screen_about: Changes also work while you are sharing. The picture is gone for a moment then.

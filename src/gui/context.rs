@@ -40,6 +40,8 @@ pub trait Scene: UingApp<KeyEvent> {
 	fn on_dropped_file(&mut self, path: PathBuf);
 	/// How much bigger everything is than the desktop asks for.
 	fn zoom(&self) -> f32;
+	/// The keyboard goes to this window from now on, or to another one.
+	fn on_focus(&mut self, is_focused: bool);
 	/// The last chance to do something.
 	fn on_close(&mut self);
 }
@@ -215,9 +217,10 @@ impl ApplicationHandler for FlusterApp {
 				}
 			}
 
-			WindowEvent::Focused(_) => {
-				if let Some(state) = self.state.as_ref() {
+			WindowEvent::Focused(is_focused) => {
+				if let Some(state) = self.state.as_mut() {
 					state.window.request_redraw();
+					state.uing_app.on_focus(is_focused);
 				}
 			}
 

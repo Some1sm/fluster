@@ -35,8 +35,9 @@ small changes, are in [vendor](vendor). Each one has a Readme.md that says what 
   you can answer or decline a call right there.
 - **Search**, in one channel or in a whole community, and jumping to what you found.
 - **Settings**, behind the gear at the bottom left: your status, which microphone, speakers and camera to use and
-  how loud, noise and echo removal, codec, resolution, frame rate and bitrate for screen sharing, what notifications
-  show, and the zoom.
+  how loud, codec, resolution, frame rate and bitrate for screen sharing, what notifications show, and the zoom.
+- **Sound settings**: push to talk, voice activation with a live meter, noise removal, and more.
+  See [below](#sound).
 - **Bots**, also in the settings: make a bot, get its token, add it to a community, and write the settings file for a
   music bot. See [below](#setting-up-a-music-bot).
 - Pictures, embeds, links, mentions, code blocks and spoilers.
@@ -71,11 +72,28 @@ It is young, so expect bugs, and keep the official app around for the rest.
 The session token is saved in `~/.config/fluster/session.json`, which only your user can read. The settings are
 in `settings.json` next to it.
 
+## Sound
+
+All of this is in the settings, below *Voice and video*, and works in the middle of a call:
+
+- **Push to talk**, with a key or a mouse button. It works while you're in Fluster's window. For a key that works in
+  other windows and games too, turn on *A key for other windows too*. Your desktop then asks which one, if it has the
+  [portal](https://flatpak.github.io/xdg-desktop-portal/) for it. KDE Plasma and GNOME do.
+- **Voice activation**: what counts is whether it sounds like a voice, whether it's louder than the knob on the meter,
+  or both. Together with push to talk, you have to hold the key *and* speak.
+- **Noise removal** in four strengths, with the one from WebRTC or with a small neural network
+  ([RNNoise](https://github.com/jneem/nnnoiseless)).
+- **Echo removal**, **automatic volume**, and muting the keyboard while you type.
+- For what you hear: the same volume for everyone, others get quieter while you speak, and comfort noise.
+
+Voice activation, the neural network and muting the keyboard delay your voice by 30 ms, because they have to hear a bit
+of what comes next.
+
 ## Trying it without a second person
 
 In the settings, below *Voice and video*:
 
-- **Test the microphone** listens for a few seconds and then plays back what others would hear.
+- **Record** something and **listen** to it, the way others would hear it. The settings can be changed while it plays.
 - **Play a sound** uses the speakers that you picked, at the volume that you picked.
 - **Show the camera** shows its picture to you only.
 

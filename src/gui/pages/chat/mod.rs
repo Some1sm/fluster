@@ -42,6 +42,7 @@ use crate::{
 	gui::{
 		SceneState,
 		images::Images,
+		keys,
 		text::{self, StoreNames},
 		theme::{FONT_SIZE_SM, SPACING_1_5, SPACING_4, Theme},
 		videos::Videos,
@@ -49,14 +50,14 @@ use crate::{
 	net::{
 		Command, NetHandle,
 		api::SearchResults,
-		desktop::{Notification, NotificationAction},
+		desktop::{ListenForKey, Notification, NotificationAction, TalkShortcut},
 		new_nonce, open_in_browser,
 		types::{Emoji, Id, Message, Status, Update, channel_type, message_type},
 		upload::{MAX_FILES, Upload},
 	},
 	settings::Settings,
 	store::{Page, Pending, Store},
-	voice::{CameraTest, Engine, Frames, Ringtone, SoundTest, StreamId, VoiceCommand, VoiceEvent, list_devices},
+	voice::{CameraTest, Engine, Frames, Ringtone, StreamId, TalkKey, VoiceCommand, VoiceEvent, list_devices},
 };
 
 mod composer;
@@ -100,7 +101,13 @@ pub enum Action {
 	ChangeSettings(Box<Settings>),
 	OpenPicker(Option<settings::Picker>),
 	SetStatus(Status),
-	TestMicrophone(bool),
+	RecordTest,
+	PlayTest,
+	StopTest,
+	/// Wait for a key, and use it for push to talk.
+	ChooseKey(bool),
+	/// The same, but the desktop asks for it.
+	ChangeDesktopKey,
 	TestSpeakers,
 	TestCamera(bool),
 	TestNotification,
@@ -192,6 +199,11 @@ pub struct ChatState {
 	are_settings_unsaved: bool,
 	pub settings_page: Option<SettingsPage>,
 	pub bots: Bots,
+
+	/// Whether the key for push to talk is held.
+	pub talk_key: TalkKey,
+	/// Only there if the desktop was asked for one.
+	pub talk_shortcut: Option<TalkShortcut>,
 
 	pub calls: Calls,
 	engine: Option<Engine>,
@@ -413,7 +425,7 @@ impl ChatState {
 			self.save_settings();
 		}
 		if let Some(page) = &mut self.settings_page {
-			page.start_frame();
+			page.start_frame(&self.settings);
 		}
 
 		if self.guild.is_some_and(|id| store.guild(id).is_none()) {
@@ -441,13 +453,44 @@ impl ChatState {
 		if is_for_calls && let Some(engine) = &self.engine {
 			engine.send(VoiceCommand::Change(Box::new(settings.clone())));
 		}
-		if let Some(page) = &mut self.settings_page
-			&& let Some(test) = &mut page.microphone_test
-		{
-			test.audio.change(&settings.sound);
-		}
 		self.settings = settings;
 		self.are_settings_unsaved = true;
+	}
+
+	pub fn is_choosing_key(&self) -> bool {
+		self.settings_page.as_ref().is_some_and(|page| page.is_choosing_key)
+	}
+
+	/// What the key for push to talk is called. If there's only one from the desktop, it's that one.
+	fn talk_key_name(&self) -> Option<String> {
+		let ours = self.settings.sound.talk_key.as_deref().map(keys::describe);
+		ours.or_else(|| match &self.talk_shortcut {
+			Some(TalkShortcut::Ready(name)) if !name.is_empty() => Some(name.clone()),
+			_ => None,
+		})
+	}
+
+	/// Use this key for push to talk. Without a name, the old one stays.
+	pub fn choose_key(&mut self, name: Option<String>) {
+		if let Some(page) = &mut self.settings_page {
+			page.is_choosing_key = false;
+		}
+		if name.is_some() {
+			let mut settings = self.settings.clone();
+			settings.sound.talk_key = name;
+			self.change_settings(settings);
+		}
+	}
+
+	/// Ask the desktop to watch the key too, if that's wanted.
+	pub fn listen_for_key(&mut self, net: &NetHandle) {
+		let sound = &self.settings.sound;
+		let is_wanted = sound.push_to_talk && sound.talk_everywhere;
+		self.talk_shortcut = None;
+		net.send(Command::ListenForKey(is_wanted.then(|| ListenForKey {
+			key: self.talk_key.clone(),
+			wish: sound.talk_key.as_deref().and_then(keys::for_desktop),
+		})));
 	}
 
 	pub fn save_settings(&mut self) {
@@ -467,7 +510,8 @@ impl ChatState {
 					}
 					let (is_muted, is_deaf) = (self.calls.is_muted(), self.calls.is_deaf());
 					let (settings, events) = (self.settings.clone(), net.event_sender());
-					let engine = Engine::start(session, grant, is_muted, is_deaf, settings, events);
+					let talk_key = self.talk_key.clone();
+					let engine = Engine::start(session, grant, is_muted, is_deaf, settings, talk_key, events);
 					self.engine = Some(engine);
 				}
 				Effect::HangUp => {
@@ -876,7 +920,12 @@ impl ChatState {
 			Action::CloseSettings => self.close_settings(),
 			Action::ChangeSettings(settings) => {
 				let is_new_camera = settings.camera != self.settings.camera;
+				let desktop_key = |settings: &Settings| settings.sound.push_to_talk && settings.sound.talk_everywhere;
+				let is_other_key = desktop_key(&settings) != desktop_key(&self.settings);
 				self.change_settings(*settings);
+				if is_other_key {
+					self.listen_for_key(net);
+				}
 				if is_new_camera
 					&& self
 						.settings_page
@@ -899,12 +948,27 @@ impl ChatState {
 				self.bots.act(action, settings, &self.webapp, store, net, ui);
 			}
 			Action::SetStatus(status) => net.send(Command::SetStatus(status)),
-			Action::TestMicrophone(is_on) => {
+			Action::RecordTest => {
 				if let Some(page) = &mut self.settings_page {
-					page.microphone_verdict = None;
-					page.microphone_test = is_on.then(|| SoundTest::start(&self.settings.sound));
+					page.sound_test.record();
 				}
 			}
+			Action::PlayTest => {
+				if let Some(page) = &mut self.settings_page {
+					page.sound_test.play();
+				}
+			}
+			Action::StopTest => {
+				if let Some(page) = &mut self.settings_page {
+					page.sound_test.stop();
+				}
+			}
+			Action::ChooseKey(is_on) => {
+				if let Some(page) = &mut self.settings_page {
+					page.is_choosing_key = is_on;
+				}
+			}
+			Action::ChangeDesktopKey => net.send(Command::ChangeKey),
 			Action::TestSpeakers => {
 				if let Some(page) = &mut self.settings_page {
 					page.speaker_problem = None;

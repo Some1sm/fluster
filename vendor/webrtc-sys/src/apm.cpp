@@ -57,6 +57,35 @@ int AudioProcessingModule::set_stream_delay_ms(int delay_ms) {
   return apm_->set_stream_delay_ms(delay_ms);
 }
 
+void AudioProcessingModule::configure(bool echo_canceller_enabled,
+                                      bool gain_controller_enabled,
+                                      bool high_pass_filter_enabled,
+                                      int noise_suppression_level) {
+  using Level = webrtc::AudioProcessing::Config::NoiseSuppression::Level;
+
+  webrtc::AudioProcessing::Config config;
+  config.echo_canceller.enabled = echo_canceller_enabled;
+  config.gain_controller2.enabled = gain_controller_enabled;
+  // Without this, all it does is to keep the peaks from being cut off.
+  config.gain_controller2.adaptive_digital.enabled = gain_controller_enabled;
+  config.high_pass_filter.enabled = high_pass_filter_enabled;
+  config.noise_suppression.enabled = noise_suppression_level >= 0;
+  switch (noise_suppression_level) {
+    case 0:
+      config.noise_suppression.level = Level::kLow;
+      break;
+    case 2:
+      config.noise_suppression.level = Level::kHigh;
+      break;
+    case 3:
+      config.noise_suppression.level = Level::kVeryHigh;
+      break;
+    default:
+      config.noise_suppression.level = Level::kModerate;
+  }
+  apm_->ApplyConfig(config);
+}
+
 std::unique_ptr<AudioProcessingModule> create_apm(
     bool echo_canceller_enabled,
     bool gain_controller_enabled,

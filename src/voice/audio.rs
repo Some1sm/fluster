@@ -27,7 +27,7 @@ use std::{
 	fmt::Display,
 	sync::{
 		Arc, Mutex,
-		atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+		atomic::{AtomicBool, AtomicU64, Ordering},
 	},
 	time::{Duration, Instant},
 };
@@ -41,10 +41,12 @@ use futures_util::FutureExt;
 use livekit::webrtc::{
 	audio_frame::AudioFrame,
 	audio_source::{AudioSourceOptions, native::NativeAudioSource},
-	native::apm::AudioProcessingModule,
 };
 
-use super::number_names;
+use super::{
+	number_names,
+	processing::{Chain, ComfortNoise, Ducker, Heard, Leveler, Meter, TalkKey, WebRtc, gain},
+};
 use crate::settings::SoundSettings;
 
 /// What WebRTC works with.
@@ -52,7 +54,7 @@ pub const RATE: u32 = 48_000;
 /// Screens can have sound, and that can be stereo.
 pub const VOICE_CHANNELS: u16 = 2;
 /// WebRTC wants 10 milliseconds at a time.
-const BLOCK: usize = RATE as usize / 100;
+pub const BLOCK: usize = RATE as usize / 100;
 
 /// Start to play someone once this much is there, so that small delays can't be heard.
 const START_AT: usize = 3 * BLOCK;
@@ -60,66 +62,51 @@ const START_AT: usize = 3 * BLOCK;
 const TOO_MUCH: usize = 12 * BLOCK;
 
 /// Left and right.
-type Frame = [f32; 2];
+pub type Frame = [f32; 2];
 
-/// A function that gets what the microphone hears, one block after another.
-type Listener = Arc<Mutex<dyn FnMut(&mut [i16]) + Send>>;
-
+/// The sound of a call.
 pub struct Audio {
 	/// Devices that don't work. The rest does.
 	pub problems: Vec<String>,
-	settings: SoundSettings,
-	listener: Listener,
+	source: NativeAudioSource,
 	mixer: Arc<Mutex<Mixer>>,
 	knobs: Arc<Knobs>,
 	streams: Vec<Stream>,
 }
 
 /// What can change without starting over.
-#[derive(Default)]
 struct Knobs {
+	settings: Mutex<Arc<SoundSettings>>,
 	is_muted: AtomicBool,
 	is_deaf: AtomicBool,
-	/// In percent.
-	microphone_volume: AtomicU32,
-	speaker_volume: AtomicU32,
+	talk_key: TalkKey,
+	meter: Meter,
 }
 
 impl Knobs {
-	fn set_volumes(&self, settings: &SoundSettings) {
-		(self.microphone_volume).store(settings.microphone_volume, Ordering::Relaxed);
-		(self.speaker_volume).store(settings.speaker_volume, Ordering::Relaxed);
+	fn settings(&self) -> Arc<SoundSettings> {
+		Arc::clone(&self.settings.lock().unwrap())
 	}
 }
 
 impl Audio {
-	/// The function gets what the microphone hears, except while it's muted.
-	fn start(settings: &SoundSettings, mixer: Arc<Mutex<Mixer>>, listener: Listener) -> Self {
+	/// What the microphone hears goes to the source, except while it's muted.
+	pub fn new(settings: &SoundSettings, source: NativeAudioSource, talk_key: TalkKey) -> Self {
 		let mut audio = Self {
 			problems: Vec::new(),
-			settings: settings.clone(),
-			listener,
-			mixer,
-			knobs: Arc::default(),
+			source,
+			mixer: Arc::default(),
+			knobs: Arc::new(Knobs {
+				settings: Mutex::new(Arc::new(settings.clone())),
+				is_muted: AtomicBool::new(false),
+				is_deaf: AtomicBool::new(false),
+				talk_key,
+				meter: Meter::default(),
+			}),
 			streams: Vec::new(),
 		};
 		audio.open_devices();
 		audio
-	}
-
-	/// The sound of a call. What the microphone hears goes to the source.
-	pub fn for_call(settings: &SoundSettings, source: NativeAudioSource) -> Self {
-		let send = move |block: &mut [i16]| {
-			let frame = AudioFrame {
-				data: (&*block).into(),
-				sample_rate: RATE,
-				num_channels: 1,
-				samples_per_channel: BLOCK as u32,
-			};
-			// Without a buffer this never waits.
-			let _ = source.capture_frame(&frame).now_or_never();
-		};
-		Self::start(settings, Arc::default(), Arc::new(Mutex::new(send)))
 	}
 
 	/// Something for the microphone of a call. It has no buffer, so the sound goes out the moment that a block is
@@ -132,16 +119,8 @@ impl Audio {
 		// The old ones have to be gone first, because some devices can't be used twice.
 		self.streams.clear();
 		self.problems.clear();
-		self.knobs.set_volumes(&self.settings);
 
-		let SoundSettings {
-			echo_cancellation,
-			automatic_gain,
-			noise_suppression,
-			..
-		} = self.settings;
-		let processor = AudioProcessingModule::new(echo_cancellation, automatic_gain, true, noise_suppression);
-		let processor = Arc::new(Mutex::new(processor));
+		let processor = Arc::new(Mutex::new(WebRtc::new()));
 		for stream in [self.play_voices(Arc::clone(&processor)), self.record(processor)] {
 			match stream {
 				Ok(stream) => self.streams.push(stream),
@@ -152,19 +131,11 @@ impl Audio {
 
 	/// Use other settings from now on. New problems are in [`Self::problems`].
 	pub fn change(&mut self, settings: &SoundSettings) {
-		let is_only_volume = self.settings
-			== SoundSettings {
-				microphone_volume: self.settings.microphone_volume,
-				speaker_volume: self.settings.speaker_volume,
-				..settings.clone()
-			};
-		self.settings = settings.clone();
-		match is_only_volume {
-			true => {
-				self.problems.clear();
-				self.knobs.set_volumes(settings);
-			}
-			false => self.open_devices(),
+		let new = Arc::new(settings.clone());
+		let old = std::mem::replace(&mut *self.knobs.settings.lock().unwrap(), new);
+		self.problems.clear();
+		if (&old.microphone, &old.speakers) != (&settings.microphone, &settings.speakers) {
+			self.open_devices();
 		}
 	}
 
@@ -176,19 +147,25 @@ impl Audio {
 		self.knobs.is_deaf.store(is_deaf, Ordering::Relaxed);
 	}
 
-	/// Someone else that can be heard, until the result is dropped.
-	pub fn add_voice(&self) -> Voice {
-		Voice::new(Arc::clone(&self.mixer))
+	/// Something else that can be heard, until the result is dropped. The volume of people can be evened out.
+	pub fn add_voice(&self, is_person: bool) -> Voice {
+		Voice::new(Arc::clone(&self.mixer), is_person)
 	}
 
-	fn play_voices(&self, processor: Arc<Mutex<AudioProcessingModule>>) -> Result<Stream, String> {
+	fn play_voices(&self, processor: Arc<Mutex<WebRtc>>) -> Result<Stream, String> {
 		let (mixer, knobs) = (Arc::clone(&self.mixer), Arc::clone(&self.knobs));
+		let (mut ducker, mut noise) = (Ducker::default(), ComfortNoise::default());
 		let mut far_end = Vec::with_capacity(BLOCK);
-		play(self.settings.speakers.as_deref(), move |block| {
-			mixer.lock().unwrap().mix(block);
+		play(knobs.settings().speakers.as_deref(), move |block| {
+			let settings = knobs.settings();
+			mixer.lock().unwrap().mix(block, settings.level_others);
+			ducker.process(block, settings.ducking, knobs.meter.get().is_talking);
+			if settings.comfort_noise {
+				noise.add_to(block);
+			}
 			let volume = match knobs.is_deaf.load(Ordering::Relaxed) {
 				true => 0.0,
-				false => gain(knobs.speaker_volume.load(Ordering::Relaxed)),
+				false => gain(settings.speaker_volume),
 			};
 			for sample in block.as_flattened_mut() {
 				*sample = (*sample * volume).clamp(-1.0, 1.0);
@@ -196,30 +173,32 @@ impl Audio {
 
 			far_end.clear();
 			far_end.extend(block.iter().map(|[left, right]| to_i16((left + right) / 2.0)));
-			let _ = (processor.lock().unwrap()).process_reverse_stream(&mut far_end, RATE as i32, 1);
+			processor.lock().unwrap().play(&mut far_end);
 		})
 	}
 
-	fn record(&self, processor: Arc<Mutex<AudioProcessingModule>>) -> Result<Stream, String> {
-		let (listener, knobs) = (Arc::clone(&self.listener), Arc::clone(&self.knobs));
-		record(self.settings.microphone.as_deref(), move |block| {
+	fn record(&self, processor: Arc<Mutex<WebRtc>>) -> Result<Stream, String> {
+		let (source, knobs) = (self.source.clone(), Arc::clone(&self.knobs));
+		let mut chain = Chain::default();
+		record(knobs.settings().microphone.as_deref(), move |block| {
 			if knobs.is_muted.load(Ordering::Relaxed) {
+				knobs.meter.set(Default::default());
 				return;
 			}
-			let _ = (processor.lock().unwrap()).process_stream(block, RATE as i32, 1);
-			// After the automatic volume, which would work against it.
-			let volume = gain(knobs.microphone_volume.load(Ordering::Relaxed));
-			for sample in &mut *block {
-				*sample = (f32::from(*sample) * volume) as i16;
-			}
-			(listener.lock().unwrap())(block);
+			let settings = knobs.settings();
+			processor.lock().unwrap().process(block, &settings);
+			(knobs.meter).set(chain.process(block, &settings, knobs.talk_key.is_held()));
+
+			let frame = AudioFrame {
+				data: (&*block).into(),
+				sample_rate: RATE,
+				num_channels: 1,
+				samples_per_channel: BLOCK as u32,
+			};
+			// Without a buffer this never waits.
+			let _ = source.capture_frame(&frame).now_or_never();
 		})
 	}
-}
-
-/// Ears don't notice much of a change at the upper end of a straight line.
-fn gain(percent: u32) -> f32 {
-	(percent as f32 / 100.0).powi(2)
 }
 
 /// Someone who can be heard.
@@ -229,12 +208,15 @@ pub struct Voice {
 }
 
 impl Voice {
-	fn new(mixer: Arc<Mutex<Mixer>>) -> Self {
+	fn new(mixer: Arc<Mutex<Mixer>>, is_person: bool) -> Self {
 		static COUNTER: AtomicU64 = AtomicU64::new(0);
-		Self {
-			id: COUNTER.fetch_add(1, Ordering::Relaxed),
-			mixer,
-		}
+		let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+		let queue = Queue {
+			leveler: is_person.then(Leveler::default),
+			..Queue::default()
+		};
+		mixer.lock().unwrap().voices.insert(id, queue);
+		Self { id, mixer }
 	}
 
 	/// Samples for left and right take turns.
@@ -265,16 +247,24 @@ struct Mixer {
 struct Queue {
 	frames: VecDeque<Frame>,
 	is_playing: bool,
+	/// Only people have one.
+	leveler: Option<Leveler>,
 }
 
 impl Mixer {
-	fn mix(&mut self, block: &mut [Frame]) {
+	fn mix(&mut self, block: &mut [Frame], is_level: bool) {
 		block.fill([0.0; 2]);
 		for queue in self.voices.values_mut() {
 			if !queue.is_playing && queue.frames.len() < START_AT {
 				continue;
 			}
 			let count = queue.frames.len().min(block.len());
+			let frames = &mut queue.frames.make_contiguous()[..count];
+			match &mut queue.leveler {
+				Some(leveler) if is_level => leveler.process(frames),
+				Some(leveler) => *leveler = Leveler::default(),
+				None => {}
+			}
 			for (sum, [left, right]) in block.iter_mut().zip(queue.frames.drain(..count)) {
 				sum[0] += left;
 				sum[1] += right;
@@ -323,101 +313,221 @@ fn ring(time: f32) -> f32 {
 	volume * (TAU * note * time).sin()
 }
 
-/// Says something into the microphone back to you, the way that others would hear it.
+/// Shows how loud the microphone is, records what you say, and plays it the way that others would hear it.
 ///
-/// It listens first and plays it afterwards, because doing both at once makes speakers howl.
+/// Nothing of it leaves the computer. The microphone is only open while there is something to show or to record.
+#[derive(Default)]
 pub struct SoundTest {
-	pub audio: Audio,
-	pub start: Instant,
-	state: Arc<Mutex<TestState>>,
+	inner: Arc<Mutex<Recorder>>,
+	/// The microphone, and since when it's open.
+	microphone: Option<(Stream, Instant)>,
+	speakers: Option<Stream>,
+	problem: Option<String>,
 }
 
-struct TestState {
+#[derive(Default)]
+struct Recorder {
+	settings: SoundSettings,
 	phase: TestPhase,
-	recording: VecDeque<i16>,
-	/// How loud it is right now, from 0 to 1.
-	level: f32,
-	loudest: f32,
+	/// The way it comes from the device, so that the settings can still change while it plays.
+	recording: Vec<i16>,
+	/// How much of it was played.
+	played: usize,
+	/// The loudest thing in it.
+	loudest: i16,
+	heard: Heard,
+	has_heard_something: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub enum TestPhase {
-	Listening,
+	#[default]
+	Idle,
+	Recording,
 	Playing,
-	Done,
+}
+
+/// What a [`SoundTest`] has to say.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TestState {
+	pub phase: TestPhase,
+	pub heard: Heard,
+	pub length: Duration,
+	pub played: Duration,
+	/// There is a recording, but nothing can be heard in it.
+	pub is_silent: bool,
+	/// The microphone is open, but nothing comes out of it. Not even silence.
+	pub is_stuck: bool,
 }
 
 impl SoundTest {
-	/// This is how long it listens.
-	pub const LENGTH: Duration = Duration::from_secs(4);
+	/// It stops recording after this.
+	pub const MAX_LENGTH: Duration = Duration::from_secs(60);
 	/// Below this, it was only noise.
-	pub const SILENCE: f32 = 0.01;
+	const SILENCE: i16 = 300;
+	/// A microphone should have said something by then.
+	const PATIENCE: Duration = Duration::from_secs(3);
 
-	pub fn start(settings: &SoundSettings) -> Self {
-		let state = Arc::new(Mutex::new(TestState::new()));
-		let mixer = Arc::default();
-		let voice = Voice::new(Arc::clone(&mixer));
-		let listener = {
-			let state = Arc::clone(&state);
-			move |block: &mut [i16]| {
-				if let Some(block) = state.lock().unwrap().step(block) {
-					voice.play(&block);
-				}
+	/// Call this often: it opens and closes the devices.
+	pub fn update(&mut self, settings: &SoundSettings) {
+		let (has_new_microphone, has_new_speakers, phase) = {
+			let mut inner = self.inner.lock().unwrap();
+			let old = &inner.settings;
+			let has_new_microphone = old.microphone != settings.microphone;
+			let has_new_speakers = old.speakers != settings.speakers;
+			if old != settings {
+				inner.settings = settings.clone();
 			}
+			(has_new_microphone, has_new_speakers, inner.phase)
 		};
-		Self {
-			audio: Audio::start(settings, mixer, Arc::new(Mutex::new(listener))),
-			start: Instant::now(),
-			state,
+
+		if has_new_microphone {
+			self.microphone = None;
+			self.problem = None;
+		}
+		if !settings.voice_activation && phase != TestPhase::Recording {
+			self.microphone = None;
+		} else if self.microphone.is_none() && self.problem.is_none() {
+			self.open_microphone(settings);
+		}
+
+		if has_new_speakers {
+			self.speakers = None;
+			self.problem = None;
+		}
+		if phase != TestPhase::Playing {
+			self.speakers = None;
+		} else if self.speakers.is_none() && self.problem.is_none() {
+			self.open_speakers(settings);
 		}
 	}
 
-	/// What it does, how loud it is, and how loud it was at most.
-	pub fn state(&self) -> (TestPhase, f32, f32) {
-		let state = self.state.lock().unwrap();
-		(state.phase, state.level, state.loudest)
+	fn open_microphone(&mut self, settings: &SoundSettings) {
+		let inner = Arc::clone(&self.inner);
+		let (mut processor, mut chain) = (WebRtc::new(), Chain::default());
+		inner.lock().unwrap().has_heard_something = false;
+		let stream = record(settings.microphone.as_deref(), move |block| {
+			inner.lock().unwrap().record(block, &mut processor, &mut chain);
+		});
+		match stream {
+			Ok(stream) => self.microphone = Some((stream, Instant::now())),
+			Err(e) => self.fail(e),
+		}
+	}
+
+	fn open_speakers(&mut self, settings: &SoundSettings) {
+		let inner = Arc::clone(&self.inner);
+		let (mut processor, mut chain) = (WebRtc::new(), Chain::default());
+		let stream = play(settings.speakers.as_deref(), move |block| {
+			inner.lock().unwrap().play(block, &mut processor, &mut chain);
+		});
+		match stream {
+			Ok(stream) => self.speakers = Some(stream),
+			Err(e) => self.fail(e),
+		}
+	}
+
+	fn fail(&mut self, problem: String) {
+		self.problem = Some(problem);
+		self.inner.lock().unwrap().phase = TestPhase::Idle;
+	}
+
+	/// Forget the last recording and start a new one.
+	pub fn record(&mut self) {
+		self.problem = None;
+		self.speakers = None;
+		self.inner.lock().unwrap().start_recording();
+	}
+
+	pub fn play(&mut self) {
+		self.problem = None;
+		self.inner.lock().unwrap().start_playing();
+	}
+
+	/// Stop to record or to play.
+	pub fn stop(&mut self) {
+		self.inner.lock().unwrap().phase = TestPhase::Idle;
+	}
+
+	pub fn problem(&self) -> Option<&str> {
+		self.problem.as_deref()
+	}
+
+	pub fn state(&self) -> TestState {
+		let inner = self.inner.lock().unwrap();
+		let time = |samples: usize| Duration::from_millis(samples as u64 * 1000 / u64::from(RATE));
+		TestState {
+			phase: inner.phase,
+			heard: inner.heard,
+			length: time(inner.recording.len()),
+			played: time(inner.played),
+			is_silent: inner.phase == TestPhase::Idle && !inner.recording.is_empty() && inner.loudest < Self::SILENCE,
+			is_stuck: !inner.has_heard_something
+				&& (self.microphone.as_ref()).is_some_and(|(_, since)| since.elapsed() > Self::PATIENCE),
+		}
 	}
 }
 
-impl TestState {
-	fn new() -> Self {
-		Self {
-			phase: TestPhase::Listening,
-			recording: VecDeque::new(),
-			level: 0.0,
-			loudest: 0.0,
+impl Recorder {
+	const MAX_SAMPLES: usize = SoundTest::MAX_LENGTH.as_secs() as usize * RATE as usize;
+
+	fn start_recording(&mut self) {
+		self.recording.clear();
+		self.played = 0;
+		self.loudest = 0;
+		self.phase = TestPhase::Recording;
+	}
+
+	fn start_playing(&mut self) {
+		self.played = 0;
+		if !self.recording.is_empty() {
+			self.phase = TestPhase::Playing;
 		}
 	}
 
-	/// Take what the microphone hears, and return what has to be played in the meantime.
-	fn step(&mut self, block: &[i16]) -> Option<Vec<i16>> {
-		let mut played = None;
-		let shown = match self.phase {
-			TestPhase::Listening => {
-				self.recording.extend(block);
-				if self.recording.len() >= SoundTest::LENGTH.as_secs() as usize * RATE as usize {
-					self.phase = TestPhase::Playing;
-				}
-				block
+	/// Take what the microphone hears.
+	fn record(&mut self, block: &mut [i16], processor: &mut WebRtc, chain: &mut Chain) {
+		self.has_heard_something = true;
+		if self.phase == TestPhase::Recording {
+			self.recording.extend(&*block);
+			let loudest = block.iter().map(|sample| sample.saturating_abs()).max();
+			self.loudest = self.loudest.max(loudest.unwrap_or(0));
+			if self.recording.len() >= Self::MAX_SAMPLES {
+				self.phase = TestPhase::Idle;
 			}
-			TestPhase::Playing => {
-				let count = self.recording.len().min(block.len());
-				if count == 0 {
-					self.phase = TestPhase::Done;
-				}
-				let both_sides: Vec<i16> = self.recording.drain(..count).flat_map(|sample| [sample; 2]).collect();
-				&*played.insert(both_sides)
-			}
-			TestPhase::Done => &[],
-		};
-
-		// It goes up at once and comes down slowly, or nobody could follow it.
-		let loudest = shown.iter().map(|sample| f32::from(sample.unsigned_abs()) / 32768.0);
-		self.level = loudest.fold(self.level * 0.93, f32::max);
-		if self.phase == TestPhase::Listening {
-			self.loudest = self.loudest.max(self.level);
 		}
-		played
+		processor.process(block, &self.settings);
+		let heard = chain.process(block, &self.settings, true);
+		// While something plays, that is what the meter shows.
+		if self.phase != TestPhase::Playing {
+			self.heard = heard;
+		}
+	}
+
+	/// Make the next part of what is played.
+	fn play(&mut self, block: &mut [Frame], processor: &mut WebRtc, chain: &mut Chain) {
+		block.fill([0.0; 2]);
+		if self.phase != TestPhase::Playing {
+			return;
+		}
+		let rest = &self.recording[self.played.min(self.recording.len())..];
+		if rest.is_empty() {
+			self.phase = TestPhase::Idle;
+			self.heard = Heard::default();
+			return;
+		}
+		let mut samples = [0; BLOCK];
+		let count = rest.len().min(BLOCK);
+		samples[..count].copy_from_slice(&rest[..count]);
+		self.played += count;
+
+		processor.process(&mut samples, &self.settings);
+		// As if the key was held the whole time.
+		self.heard = chain.process(&mut samples, &self.settings, true);
+		let volume = gain(self.settings.speaker_volume);
+		for (frame, sample) in block.iter_mut().zip(samples) {
+			*frame = [f32::from_sample(sample) * volume; 2];
+		}
 	}
 }
 
@@ -697,18 +807,15 @@ mod tests {
 	#[test]
 	fn mixing() {
 		let mixer = Arc::new(Mutex::new(Mixer::default()));
-		let voice = |id| Voice {
-			id,
-			mixer: Arc::clone(&mixer),
-		};
+		let voice = || Voice::new(Arc::clone(&mixer), true);
 		let mixed = || {
 			let mut block = [[9.0; 2]; BLOCK];
-			mixer.lock().unwrap().mix(&mut block);
+			mixer.lock().unwrap().mix(&mut block, false);
 			block[BLOCK - 1].map(|sample| (sample * 100.0).round() as i32)
 		};
 		let samples = |blocks: usize| vec![i16::MAX / 4; 2 * blocks * BLOCK];
 
-		let (a, b) = (voice(1), voice(2));
+		let (a, b) = (voice(), voice());
 		a.play(&samples(2));
 		assert_eq!(mixed(), [0, 0], "it waits until there is enough");
 		a.play(&samples(1));
@@ -721,7 +828,7 @@ mod tests {
 
 		// A delay doesn't stay.
 		a.play(&samples(100));
-		assert_eq!(mixer.lock().unwrap().voices[&1].frames.len(), START_AT);
+		assert_eq!(mixer.lock().unwrap().voices[&a.id].frames.len(), START_AT);
 	}
 
 	#[test]
@@ -759,33 +866,60 @@ mod tests {
 
 	#[test]
 	fn hearing_yourself() {
-		let mut test = TestState::new();
-		let mut played = Vec::new();
-		let mut blocks = 0;
-		while test.phase != TestPhase::Done {
-			// Loud at first, then almost nothing. What it hears while it plays doesn't matter.
-			let sample = match test.phase {
-				TestPhase::Listening if blocks < 100 => 16384,
-				TestPhase::Listening => 1,
-				_ => i16::MIN,
-			};
-			played.extend(test.step(&[sample; BLOCK]).unwrap_or_default());
-			blocks += 1;
-			if blocks == 50 {
-				assert_eq!((test.level, played.len()), (0.5, 0));
-			}
-			if blocks == 350 {
-				assert!(test.level < 0.01, "{}", test.level);
-			}
-		}
-		assert_eq!(blocks, 801);
-		assert_eq!(played.len(), 2 * 4 * RATE as usize);
-		assert_eq!((played[0], played[played.len() - 1]), (16384, 1));
-		assert_eq!(test.loudest, 0.5);
-	}
+		let nothing_on = SoundSettings {
+			noise_suppression: false,
+			automatic_gain: false,
+			echo_cancellation: false,
+			..SoundSettings::default()
+		};
+		let mut recorder = Recorder {
+			settings: nothing_on,
+			..Recorder::default()
+		};
+		let (mut processor, mut chain) = (WebRtc::new(), Chain::default());
+		let hum = |i: usize, volume: f32| to_i16(volume * (TAU * 440.0 * i as f32 / RATE as f32).sin());
+		let mut hear = |recorder: &mut Recorder, block: usize| {
+			let mut block: Vec<i16> = (0..BLOCK).map(|i| hum(block * BLOCK + i, 0.5)).collect();
+			recorder.record(&mut block, &mut processor, &mut chain);
+		};
 
-	#[test]
-	fn volumes() {
-		assert_eq!((gain(0), gain(100), gain(200)), (0.0, 1.0, 4.0));
+		// Nothing is kept unless someone asks for it.
+		hear(&mut recorder, 0);
+		assert!(recorder.recording.is_empty());
+		recorder.start_playing();
+		assert_eq!(recorder.phase, TestPhase::Idle);
+
+		recorder.start_recording();
+		(0..100).for_each(|block| hear(&mut recorder, block));
+		recorder.phase = TestPhase::Idle;
+		hear(&mut recorder, 100);
+		assert_eq!(recorder.recording.len(), RATE as usize);
+		assert!(recorder.loudest.abs_diff(16384) < 100, "{}", recorder.loudest);
+
+		recorder.start_playing();
+		let (mut processor, mut chain) = (WebRtc::new(), Chain::default());
+		let mut loudest = Vec::new();
+		while recorder.phase == TestPhase::Playing {
+			if recorder.played == 50 * BLOCK {
+				recorder.settings.microphone_volume = 50;
+			}
+			let mut block = [[9.0; 2]; BLOCK];
+			recorder.play(&mut block, &mut processor, &mut chain);
+			loudest.push(block.iter().fold(0.0_f32, |loudest, frame| loudest.max(frame[0])));
+		}
+		assert_eq!(loudest.len(), 101);
+		assert!((loudest[40] - 0.5).abs() < 0.05, "{}", loudest[40]);
+		assert!(
+			(loudest[90] - 0.125).abs() < 0.02,
+			"changes count at once: {}",
+			loudest[90]
+		);
+		assert_eq!(loudest[100], 0.0);
+
+		// It doesn't go on forever.
+		recorder.start_recording();
+		recorder.recording = vec![0; Recorder::MAX_SAMPLES - 1];
+		(0..3).for_each(|block| hear(&mut recorder, block));
+		assert_eq!(recorder.phase, TestPhase::Idle);
 	}
 }
