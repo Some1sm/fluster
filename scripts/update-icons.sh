@@ -8,7 +8,7 @@
 # Dependencies: echo printf sed wget jq fonttools
 
 # The icons to keep in the font
-ICONS_FILL="browser eye eye-slash key"
+ICONS_FILL="arrow-bend-up-left browser chat-circle caret-down eye eye-slash hash key megaphone paper-plane-right pencil-simple plus sign-out speaker-high trash users x"
 ICONS_BOLD="control check"
 
 FONT_FOLDER=assets/fonts      # Final folder location

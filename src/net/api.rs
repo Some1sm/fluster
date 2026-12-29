@@ -1,0 +1,498 @@
+/*
+ * Copyright (C) 2026 Some1sm
+ *
+ * This file is part of Fluster.
+ *
+ * Fluster is free software: you can redistribute it and/or modify it under the
+ * terms of the GNU Affero General Public License as published by the Free
+ * Software Foundation, either version 3 of the License, or (at your option) any
+ * later version.
+ *
+ * Fluster is distributed in the hope that it will be useful, but WITHOUT ANY
+ * WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR
+ * A PARTICULAR PURPOSE. See the GNU Affero General Public License for more
+ * details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with Fluster. If not, see <https://www.gnu.org/licenses/>.
+ */
+
+//! The HTTP side of the Fluxer API.
+
+use std::{sync::Arc, time::Duration};
+
+use reqwest::{Method, StatusCode, header};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::{
+	altcha::{self, AltchaError},
+	types::{Channel, Discovery, Id, Message, parse_list},
+};
+
+pub const USER_AGENT: &str = concat!("Fluster/", env!("CARGO_PKG_VERSION"));
+
+/// How many messages to ask for at once.
+pub const PAGE_SIZE: usize = 50;
+
+/// Avatars and thumbnails are far smaller than this.
+const MAX_IMAGE_BYTES: usize = 10 << 20;
+const MAX_RETRIES: u32 = 3;
+const MAX_RETRY_WAIT: Duration = Duration::from_secs(20);
+
+#[derive(Debug, thiserror::Error)]
+pub enum ApiError {
+	/// The server answered with an error. The message is meant to be read by people.
+	#[error("{message}")]
+	Server {
+		status: StatusCode,
+		code: String,
+		message: String,
+		body: Value,
+	},
+	#[error("could not reach the server ({})", root_cause(.0))]
+	Network(#[from] reqwest::Error),
+	#[error("the server sent something that Fluster doesn't understand ({0})")]
+	Format(#[from] serde_json::Error),
+	#[error(transparent)]
+	Altcha(#[from] AltchaError),
+	#[error("{0}")]
+	Address(&'static str),
+	#[error("the image is too big")]
+	TooBig,
+}
+
+impl ApiError {
+	/// The token is no good anymore.
+	pub fn is_unauthorized(&self) -> bool {
+		matches!(self, Self::Server { status, .. } if *status == StatusCode::UNAUTHORIZED)
+	}
+}
+
+/// reqwest's own messages say which URL failed but bury the reason, which is the useful part.
+fn root_cause(e: &reqwest::Error) -> String {
+	if e.is_timeout() {
+		return "it took too long to answer".into();
+	}
+	let mut cause: &dyn std::error::Error = e;
+	while let Some(source) = cause.source() {
+		cause = source;
+	}
+	cause.to_string()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Handoff {
+	pub code: String,
+	#[serde(default)]
+	pub poll_secret: Option<String>,
+}
+
+pub enum LoginOutcome {
+	Token(String),
+	/// The account has two-factor authentication, and this is the ticket for the second step.
+	NeedsTotp(String),
+	/// It has two-factor authentication of a kind that only a browser can do.
+	NeedsBrowser,
+}
+
+/// Turn what people type into the "Server" field into a base URL.
+pub fn normalize_server(input: &str) -> Result<String, ApiError> {
+	let input = input.trim();
+	if input.is_empty() {
+		return Err(ApiError::Address("Enter the address of a server first."));
+	}
+
+	let url = match input.contains("://") {
+		true => input.to_owned(),
+		false => format!("https://{input}"),
+	};
+	let url = reqwest::Url::parse(&url).map_err(|_| ApiError::Address("That server address isn't valid."))?;
+	check_scheme(&url)?;
+	if !url.has_host() {
+		return Err(ApiError::Address("That server address isn't valid."));
+	}
+	Ok(url.origin().ascii_serialization())
+}
+
+/// Passwords and tokens never go over an unencrypted connection, except to this very computer.
+fn check_scheme(url: &reqwest::Url) -> Result<(), ApiError> {
+	match url.scheme() {
+		"https" | "wss" => Ok(()),
+		"http" | "ws" if matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")) => Ok(()),
+		_ => Err(ApiError::Address("The server has to use https.")),
+	}
+}
+
+pub struct Api {
+	http: reqwest::Client,
+	/// With `/v1`, without a slash at the end.
+	base: String,
+	pub discovery: Discovery,
+	token: Option<String>,
+}
+
+impl Api {
+	pub fn new_http_client() -> reqwest::Result<reqwest::Client> {
+		reqwest::Client::builder()
+			.user_agent(USER_AGENT)
+			.connect_timeout(Duration::from_secs(10))
+			.timeout(Duration::from_secs(30))
+			.build()
+	}
+
+	/// Ask a server where its API is.
+	pub async fn discover(http: reqwest::Client, server: &str) -> Result<Self, ApiError> {
+		let url = format!("{}/.well-known/fluxer", normalize_server(server)?);
+		let response = http.get(url).send().await?;
+		if !response.status().is_success() {
+			return Err(ApiError::Address("There is no Fluxer server at that address."));
+		}
+		let discovery: Discovery = serde_json::from_slice(&response.bytes().await?)
+			.map_err(|_| ApiError::Address("There is no Fluxer server at that address."))?;
+
+		let endpoints = &discovery.endpoints;
+		for url in [&endpoints.api_client, &endpoints.gateway, &endpoints.webapp] {
+			let url = reqwest::Url::parse(url).map_err(|_| ApiError::Address("The server is set up wrong."))?;
+			check_scheme(&url)?;
+		}
+
+		Ok(Self {
+			http,
+			base: format!("{}/v1", endpoints.api_client.trim_end_matches('/')),
+			discovery,
+			token: None,
+		})
+	}
+
+	pub fn with_token(&self, token: String) -> Arc<Self> {
+		Arc::new(Self {
+			http: self.http.clone(),
+			base: self.base.clone(),
+			discovery: self.discovery.clone(),
+			token: Some(token),
+		})
+	}
+
+	pub fn token(&self) -> &str {
+		self.token.as_deref().unwrap_or_default()
+	}
+
+	pub(super) async fn request(
+		&self,
+		method: Method,
+		path: &str,
+		body: Option<&Value>,
+		captcha: Option<&str>,
+	) -> Result<Value, ApiError> {
+		let mut retries = 0;
+		loop {
+			let mut request = self.http.request(method.clone(), format!("{}{path}", self.base));
+			if let Some(token) = &self.token {
+				request = request.header(header::AUTHORIZATION, token);
+			}
+			if let Some(captcha) = captcha {
+				request = request.header("X-Captcha-Token", captcha);
+			}
+			if let Some(body) = body {
+				request = request.json(body);
+			}
+
+			let response = request.send().await?;
+			let status = response.status();
+
+			let retry_after = (response.headers().get(header::RETRY_AFTER))
+				.and_then(|v| v.to_str().ok()?.parse().ok())
+				.map_or(Duration::from_secs(1), Duration::from_secs);
+			let bytes = response.bytes().await?;
+
+			if status.is_success() {
+				return match bytes.is_empty() {
+					true => Ok(Value::Null),
+					false => Ok(serde_json::from_slice(&bytes)?),
+				};
+			}
+
+			// The server did nothing with a request that it answers like this, so it's safe to send again.
+			let is_busy = matches!(status, StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE);
+			if is_busy && retries < MAX_RETRIES && retry_after <= MAX_RETRY_WAIT {
+				retries += 1;
+				tokio::time::sleep(retry_after).await;
+				continue;
+			}
+
+			let body: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+			return Err(ApiError::Server {
+				status,
+				code: body["code"].as_str().unwrap_or_default().to_owned(),
+				message: error_message(status, &body),
+				body,
+			});
+		}
+	}
+
+	/// For the operations where the server may ask for a proof of work first.
+	pub(super) async fn request_with_captcha(&self, path: &str, body: &Value) -> Result<Value, ApiError> {
+		let mut token = None;
+		for _ in 0..3 {
+			match self.request(Method::POST, path, Some(body), token.as_deref()).await {
+				Err(ApiError::Server { code, body, .. })
+					if matches!(code.as_str(), "CAPTCHA_REQUIRED" | "INVALID_CAPTCHA") =>
+				{
+					let challenge = body["altcha_challenge"].clone();
+					let solved = tokio::task::spawn_blocking(move || altcha::solve(&challenge)).await;
+					token = Some(solved.map_err(|_| AltchaError::Unsupported)??);
+				}
+				result => return result,
+			}
+		}
+		Err(ApiError::Address(
+			"The server didn't accept the sign-in check. Try again.",
+		))
+	}
+
+	pub async fn login(&self, login: &str, password: &str) -> Result<LoginOutcome, ApiError> {
+		let body = json!({"login": login, "password": password});
+		let response = self.request_with_captcha("/auth/login", &body).await?;
+
+		if response["mfa"] == true {
+			return Ok(match response["ticket"].as_str() {
+				Some(ticket) if response["totp"] == true || response["backup_codes"] == true => {
+					LoginOutcome::NeedsTotp(ticket.to_owned())
+				}
+				_ => LoginOutcome::NeedsBrowser,
+			});
+		}
+		read_token(&response).map(LoginOutcome::Token)
+	}
+
+	pub async fn login_totp(&self, ticket: &str, code: &str) -> Result<String, ApiError> {
+		let body = json!({"ticket": ticket, "code": code});
+		read_token(
+			&self
+				.request(Method::POST, "/auth/login/mfa/totp", Some(&body), None)
+				.await?,
+		)
+	}
+
+	pub async fn handoff_initiate(&self) -> Result<Handoff, ApiError> {
+		let response = self
+			.request(Method::POST, "/auth/handoff/initiate", Some(&json!({})), None)
+			.await?;
+		Ok(serde_json::from_value(response)?)
+	}
+
+	/// `None` while the person hasn't confirmed yet.
+	pub async fn handoff_poll(&self, handoff: &Handoff) -> Result<Option<String>, ApiError> {
+		let path = format!("/auth/handoff/{}/status", encode(&handoff.code));
+		let response = match &handoff.poll_secret {
+			Some(secret) => {
+				let body = json!({"poll_secret": secret});
+				self.request(Method::POST, &path, Some(&body), None).await?
+			}
+			None => self.request(Method::GET, &path, None, None).await?,
+		};
+		match response["status"].as_str() {
+			Some("completed") => read_token(&response).map(Some),
+			Some("pending") => Ok(None),
+			_ => Err(ApiError::Address("The code has expired. Try again.")),
+		}
+	}
+
+	pub async fn handoff_cancel(&self, handoff: &Handoff) -> Result<(), ApiError> {
+		let body = handoff
+			.poll_secret
+			.as_ref()
+			.map(|secret| json!({"poll_secret": secret}));
+		let path = format!("/auth/handoff/{}", encode(&handoff.code));
+		self.request(Method::DELETE, &path, body.as_ref(), None).await?;
+		Ok(())
+	}
+
+	pub async fn logout(&self) -> Result<(), ApiError> {
+		self.request(Method::POST, "/auth/logout", None, None).await?;
+		Ok(())
+	}
+
+	/// Newest first, like the server sends them.
+	pub async fn messages(&self, channel: Id, before: Option<Id>) -> Result<Vec<Message>, ApiError> {
+		let mut path = format!("/channels/{channel}/messages?limit={PAGE_SIZE}");
+		if let Some(before) = before {
+			path += &format!("&before={before}");
+		}
+		match self.request(Method::GET, &path, None, None).await? {
+			Value::Array(items) => Ok(parse_list(items)),
+			_ => Ok(Vec::new()),
+		}
+	}
+
+	pub async fn send_message(
+		&self,
+		channel: Id,
+		content: &str,
+		reply_to: Option<Id>,
+		nonce: &str,
+	) -> Result<Message, ApiError> {
+		let mut body = json!({"content": content, "nonce": nonce});
+		if let Some(message) = reply_to {
+			body["message_reference"] = json!({"message_id": message, "channel_id": channel, "type": 0});
+		}
+		let path = format!("/channels/{channel}/messages");
+		let message = self.request(Method::POST, &path, Some(&body), None).await?;
+		Ok(serde_json::from_value(message)?)
+	}
+
+	pub async fn edit_message(&self, channel: Id, message: Id, content: &str) -> Result<(), ApiError> {
+		let path = format!("/channels/{channel}/messages/{message}");
+		let body = json!({"content": content});
+		self.request(Method::PATCH, &path, Some(&body), None).await?;
+		Ok(())
+	}
+
+	pub async fn delete_message(&self, channel: Id, message: Id) -> Result<(), ApiError> {
+		let path = format!("/channels/{channel}/messages/{message}");
+		self.request(Method::DELETE, &path, None, None).await?;
+		Ok(())
+	}
+
+	pub async fn react(&self, channel: Id, message: Id, emoji: &str, add: bool) -> Result<(), ApiError> {
+		let method = if add { Method::PUT } else { Method::DELETE };
+		let emoji = encode(emoji);
+		let path = format!("/channels/{channel}/messages/{message}/reactions/{emoji}/@me");
+		self.request(method, &path, None, None).await?;
+		Ok(())
+	}
+
+	pub async fn typing(&self, channel: Id) -> Result<(), ApiError> {
+		self.request(Method::POST, &format!("/channels/{channel}/typing"), None, None)
+			.await?;
+		Ok(())
+	}
+
+	pub async fn ack(&self, channel: Id, message: Id) -> Result<(), ApiError> {
+		let path = format!("/channels/{channel}/messages/{message}/ack");
+		self.request(Method::POST, &path, Some(&json!({})), None).await?;
+		Ok(())
+	}
+
+	pub async fn open_dm(&self, user: Id) -> Result<Channel, ApiError> {
+		let body = json!({"recipient_id": user});
+		let channel = self
+			.request(Method::POST, "/users/@me/channels", Some(&body), None)
+			.await?;
+		Ok(serde_json::from_value(channel)?)
+	}
+
+	pub async fn accept_invite(&self, code: &str) -> Result<(), ApiError> {
+		let path = format!("/invites/{}", encode(code));
+		self.request(Method::POST, &path, Some(&json!({})), None).await?;
+		Ok(())
+	}
+
+	#[cfg(test)]
+	pub async fn create_guild(&self, name: &str) -> Result<Id, ApiError> {
+		let guild = self
+			.request(Method::POST, "/guilds", Some(&json!({"name": name})), None)
+			.await?;
+		Ok(serde_json::from_value(guild["id"].clone())?)
+	}
+
+	#[cfg(test)]
+	pub async fn guild_channels(&self, guild: Id) -> Result<Vec<Channel>, ApiError> {
+		let channels = self
+			.request(Method::GET, &format!("/guilds/{guild}/channels"), None, None)
+			.await?;
+		Ok(serde_json::from_value(channels)?)
+	}
+
+	#[cfg(test)]
+	pub async fn create_invite(&self, channel: Id) -> Result<String, ApiError> {
+		let path = format!("/channels/{channel}/invites");
+		let invite = self.request(Method::POST, &path, Some(&json!({})), None).await?;
+		Ok(invite["code"].as_str().unwrap_or_default().to_owned())
+	}
+
+	/// Images are public, so the token stays out of these requests.
+	pub async fn image(http: &reqwest::Client, url: &str) -> Result<Vec<u8>, ApiError> {
+		let mut response = http.get(url).send().await?.error_for_status()?;
+		let mut bytes = Vec::new();
+		while let Some(chunk) = response.chunk().await? {
+			if bytes.len() + chunk.len() > MAX_IMAGE_BYTES {
+				return Err(ApiError::TooBig);
+			}
+			bytes.extend_from_slice(&chunk);
+		}
+		Ok(bytes)
+	}
+}
+
+fn read_token(response: &Value) -> Result<String, ApiError> {
+	(response["token"].as_str()).map(str::to_owned).ok_or(ApiError::Address(
+		"The server didn't sign you in. Try the browser instead.",
+	))
+}
+
+/// Validation errors only say "invalid form body" at the top, and what is wrong is one level down.
+fn error_message(status: StatusCode, body: &Value) -> String {
+	let detail = body["errors"][0]["message"].as_str();
+	match detail.or(body["message"].as_str()) {
+		Some(message) if !message.is_empty() => message.to_owned(),
+		_ => format!("The server answered with {status}."),
+	}
+}
+
+/// Percent-encode one path segment.
+pub fn encode(segment: &str) -> String {
+	(segment.bytes())
+		.map(|b| match b {
+			b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'~' | b':' => char::from(b).to_string(),
+			b'.' if !segment.trim_matches('.').is_empty() => ".".to_owned(),
+			_ => format!("%{b:02X}"),
+		})
+		.collect()
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn server_addresses() {
+		let ok = |s| normalize_server(s).unwrap();
+		assert_eq!(ok("chat.example.com"), "https://chat.example.com");
+		assert_eq!(ok(" https://chat.example.com/login "), "https://chat.example.com");
+		assert_eq!(ok("https://chat.example.com:8443/"), "https://chat.example.com:8443");
+		assert_eq!(ok("http://localhost:18080"), "http://localhost:18080");
+
+		for bad in [
+			"",
+			"  ",
+			"http://chat.example.com",
+			"file:///etc/passwd",
+			"https://",
+			"a b",
+		] {
+			assert!(normalize_server(bad).is_err(), "{bad:?}");
+		}
+	}
+
+	#[test]
+	fn path_segments() {
+		assert_eq!(encode("👍"), "%F0%9F%91%8D");
+		assert_eq!(encode("blob:123"), "blob:123");
+		assert_eq!(encode("../x?y"), "..%2Fx%3Fy");
+		assert_eq!(encode(".."), "%2E%2E");
+	}
+
+	#[test]
+	fn error_messages() {
+		let status = StatusCode::BAD_REQUEST;
+		let body = json!({"message": "Invalid form body", "errors": [{"path": "login", "message": "Too short"}]});
+		assert_eq!(error_message(status, &body), "Too short");
+		assert_eq!(error_message(status, &json!({"message": "Nope"})), "Nope");
+		assert_eq!(
+			error_message(status, &Value::Null),
+			"The server answered with 400 Bad Request."
+		);
+	}
+}

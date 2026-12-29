@@ -1,0 +1,177 @@
+/*
+ * Copyright (C) 2026 Some1sm
+ *
+ * This file is part of Fluster.
+ *
+ * Fluster is free software: you can redistribute it and/or modify it under the
+ * terms of the GNU Affero General Public License as published by the Free
+ * Software Foundation, either version 3 of the License, or (at your option) any
+ * later version.
+ *
+ * Fluster is distributed in the hope that it will be useful, but WITHOUT ANY
+ * WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR
+ * A PARTICULAR PURPOSE. See the GNU Affero General Public License for more
+ * details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with Fluster. If not, see <https://www.gnu.org/licenses/>.
+ */
+
+//! The bottom of the page, where messages are written.
+
+use rust_i18n::t;
+use uing::{
+	UiContext, WidgetId, WidgetKey, WidgetReaction,
+	glam::Vec4,
+	prelude::{FILL, HUG_ROUND, fixed},
+	wk,
+};
+
+use super::{Action, View, has_hash, last_own_message};
+use crate::gui::components::label::Label;
+use crate::{
+	gui::{
+		components::{
+			button::{ButtonBuilder, ButtonSize, ButtonStyle},
+			icon::PhosphorIcon,
+		},
+		text,
+		theme::*,
+	},
+	net::types::Channel,
+};
+
+const MAX_HEIGHT: f32 = 220.0;
+
+/// Returns the whole footer, and the text input in it.
+pub fn composer(view: &View, ui: &mut UiContext, channel: &Channel) -> (WidgetReaction, (WidgetKey, WidgetId)) {
+	let theme = view.theme;
+
+	let footer = (ui.build_widget(wk!()))
+		.size_wh(FILL, HUG_ROUND)
+		.flex_col(0.0)
+		.pad_hv(SPACING_4, 0.0)
+		.build();
+
+	compose_banner(view, ui, footer.id());
+
+	let key = wk!();
+	let text_height = (ui.get_text_input(key.hash()))
+		.and_then(|input| input.editor.try_layout())
+		.map_or(0.0, |layout| layout.height() / ui.scale_factor());
+	let height = (text_height + 2.0 * SPACING_3).clamp(46.0, MAX_HEIGHT);
+
+	let name = view.store.channel_name(channel);
+	let name = if has_hash(channel.kind) {
+		format!("#{name}")
+	} else {
+		name
+	};
+	let old_length = ui.get_text_input_content(key.hash()).map_or(0, str::len);
+
+	let row = ui
+		.build_widget(wk!())
+		.size_wh(FILL, HUG_ROUND)
+		.flex_row(SPACING_2)
+		.build();
+	let input = ui.text_input(
+		key,
+		|b| {
+			b.pad_hv(SPACING_4, SPACING_3)
+				.color(theme.background_textarea)
+				.border(theme.background_modifier_accent, Vec4::ONE, Vec4::splat(RADIUS_LG))
+				.flex_row(0.0)
+				.size_wh(FILL, fixed(height))
+		},
+		&theme.tp_regular(FONT_SIZE_MD).multiline(),
+		&t!("chat.message_placeholder", name => name),
+		theme.text_tertiary,
+	);
+	ui.add_child(row, input);
+
+	let send = ButtonBuilder::new()
+		.style(ButtonStyle::Primary)
+		.icon_start(Some(PhosphorIcon::PaperPlaneRight))
+		.anchorigin(uing::Anchor::BOTTOM_RIGHT)
+		.build(ui, theme, wk!());
+	ui.add_child(row, send);
+	ui.add_child(footer, row);
+
+	if send.l_clicked() || view.chat.submit {
+		view.act(Action::Submit);
+	} else if view.chat.cancel {
+		view.act(Action::CancelCompose);
+	} else if view.chat.edit_last
+		&& old_length == 0
+		&& let Some(message) = last_own_message(view)
+	{
+		view.act(Action::Edit(message));
+	} else if view.chat.typed && old_length > 0 {
+		view.act(Action::Typed);
+	}
+
+	let typing = ui.build_widget(wk!()).size_wh(FILL, fixed(24.0)).clip_content().build();
+	if let Some(who) = typing_text(view, channel) {
+		let tp = theme.tp_regular(FONT_SIZE_XS).color(theme.text_tertiary);
+		let who = ui.label(wk!(), &who, &tp).center_left().build();
+		ui.add_child(typing, who);
+	}
+	ui.add_child(footer, typing);
+
+	(footer, (key, input.id()))
+}
+
+fn typing_text(view: &View, channel: &Channel) -> Option<String> {
+	let typing = view.store.typing(channel.id);
+	let name = |i: usize| view.store.user_name(view.chat.guild, typing[i]);
+	Some(match typing.len() {
+		0 => return None,
+		1 => t!("chat.typing_one", name => name(0)).into_owned(),
+		2 => t!("chat.typing_two", first => name(0), second => name(1)).into_owned(),
+		_ => t!("chat.typing_many").into_owned(),
+	})
+}
+
+/// Says what the text is going to be, if it isn't simply a new message.
+fn compose_banner(view: &View, ui: &mut UiContext, footer: WidgetId) {
+	let theme = view.theme;
+
+	let text = if view.chat.editing.is_some() {
+		t!("chat.editing").into_owned()
+	} else if let Some(message) = view.chat.reply_to {
+		match view.store.message(view.chat.channel.unwrap_or_default(), message) {
+			Some(message) => {
+				let name = view.store.user_name(view.chat.guild, message.author.id);
+				let preview = text::preview(&message.content, &view.names());
+				format!("{}  {preview}", t!("chat.replying_to", name => name))
+			}
+			None => return,
+		}
+	} else {
+		return;
+	};
+
+	let banner = ui
+		.build_widget(wk!())
+		.size_wh(FILL, fixed(32.0))
+		.flex_row(SPACING_2)
+		.build();
+	{
+		let clip = ui.build_widget(wk!()).size_fill().clip_content().build();
+		let tp = theme.tp_regular(FONT_SIZE_SM).color(theme.text_secondary);
+		let text = ui.label(wk!(), &text, &tp).center_left().build();
+		ui.add_child(clip, text);
+		ui.add_child(banner, clip);
+
+		let cancel = ButtonBuilder::new()
+			.style(ButtonStyle::GhostMuted)
+			.size(ButtonSize::Small)
+			.icon_start(Some(PhosphorIcon::X))
+			.build(ui, theme, wk!());
+		if cancel.l_clicked() {
+			view.act(Action::CancelCompose);
+		}
+		ui.add_child(banner, cancel);
+	}
+	ui.add_child(footer, banner);
+}

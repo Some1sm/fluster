@@ -29,6 +29,7 @@ use uing::{
 };
 use winit::window::CursorIcon;
 
+use super::label::Label;
 use crate::gui::{
 	components::icon::{PhosphorIcon, phosphor_icon_bold},
 	theme::{
@@ -79,7 +80,7 @@ pub fn select(
 				};
 
 				let tp = (theme.tp_regular(FONT_SIZE_SM)).color(text_color);
-				let label = (ui.text(wk!([key]), text, &tp))
+				let label = (ui.label(wk!([key]), text, &tp))
 					.center_left()
 					.size_wh(FILL, HUG_ROUND)
 					.build();
@@ -141,7 +142,7 @@ pub fn select(
 								selected_state.set(false);
 							}
 
-							let label = ui.text(wk!([key], i), month, &tp).center_left().size_fill().build();
+							let label = ui.label(wk!([key], i), month, &tp).center_left().size_fill().build();
 							ui.add_child(item, label);
 						}
 						ui.add_child(dropdown, item);

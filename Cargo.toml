@@ -1,11 +1,11 @@
 [package]
 name = "fluster"
 description = "A native desktop client for Fluxer."
-authors = ["Speykious"]
+authors = ["Speykious", "Some1sm"]
 license = "AGPL-3.0"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
-repository = "https://github.com/Speykious/fluster"
+repository = "https://github.com/Some1sm/fluster"
 
 
 [dependencies]
@@ -14,11 +14,29 @@ dioxus-devtools = "0.7.4"
 jiff = { version = "0.2", features = ["serde"] }
 open = "5.3"
 
+# Networking
+base64 = "0.22"
+dirs = "6.0"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+reqwest = { version = "0.12", default-features = false, features = [
+	"gzip",
+	"json",
+	# The system's certificate store, so that self-hosted servers with a private certificate authority work.
+	"rustls-tls-native-roots",
+] }
+ring = "0.17"
+# Exactly one crypto library, so that it doesn't have to be picked at run time.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-native-roots"] }
+
 # Windowing
 winit = "0.30.13"
 
 # UI
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 rust-i18n = "4.0"
 uing = { git = "https://git.speykious.dev/Speykious/uing.git", rev = "772b859", features = [
 	"inspector",

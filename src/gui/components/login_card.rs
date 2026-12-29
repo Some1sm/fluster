@@ -25,6 +25,7 @@ use uing::{
 	wk,
 };
 
+use super::label::Label;
 use crate::gui::{
 	FLUSTER_LOGO_128_PNG, SceneState,
 	theme::{RADIUS_2XL, SPACING_6, SPACING_8, SPACING_12},
@@ -80,7 +81,7 @@ pub fn login_card(state: &mut SceneState, ui: &mut UiContext, renderer: &mut Ren
 					.tp_regular(42.0)
 					.font_stack("Bricolage Grotesque ExtraBold")
 					.letter_spacing(-1.8);
-				let fluxer_logo_text = ui.text(wk!(), "Fluster", &tp).build();
+				let fluxer_logo_text = ui.label(wk!(), "Fluster", &tp).build();
 				ui.add_child(logo_inside, fluxer_logo_text);
 			}
 			ui.add_child(logo_side, logo_inside);

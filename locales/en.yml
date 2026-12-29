@@ -1,56 +1,90 @@
 _version: 1
 
-app-name: Fluxer
+app-name: Fluster
 
 login:
-  welcome_back: |-
-    Welcome back
-    👍😇🤣😂🫥😴🤯😭🤬👿💀😹❤️🤖💥🫵
-  email: Email
+  welcome_back: Welcome back
+  server: Server
+  username: Username or email
   password: Password
-  forgot_password: Forgot your password?
   log_in: Log in
   or: OR
-  log_in_with_passkey: Log in with a passkey
   log_in_via_browser: Log in via browser
   need_account: Need an account?
   register: Register
-  nothing_else: |-
-    There's nothing else to see here.
-    You can just click that button.
-    Trust me.
+  signing_in: Signing in…
+  cancel: Cancel
 
-register:
-  create_an_account: Create an account
-  display_name_optional: Display Name (Optional)
-  what_should_people_call_you: What should people call you?
-  username_optional: Username (Optional)
-  leave_blank_for_random_username: Leave blank for a random username
-  four_digit_tag_footer: A 4-digit tag will be added automatically to ensure uniqueness
-  confirm_password: Confirm password
-  date_of_birth: Date of birth
-  tos_agreement_p1: I agree to the
-  tos_agreement_p2: and
-  terms_of_service: Terms of Service
-  privacy_policy: Privacy Policy
-  create_account: Create account
-  already_have_account: Need an account?
-  login: Log in
+  browser_title: Finish in your browser
+  browser_steps: |-
+    Fluster opened your server's login page.
+    Sign in there, and enter this code when it asks for one:
+  open_again: Open the page again
 
-calendar:
-  day: Day
-  month: Month
-  year: Year
+  totp_title: Two-factor authentication
+  totp_code: Code from your authenticator app, or a backup code
 
-  january: January
-  february: February
-  march: March
-  april: April
-  may: May
-  june: June
-  july: July
-  august: August
-  september: September
-  october: October
-  november: November
-  december: December
+  missing_fields: Enter your username and password first.
+  unreachable: Can't reach the server. Fluster keeps trying…
+
+chat:
+  home: Direct messages
+  loading: Loading…
+  connecting: Connecting…
+  reconnecting: Connection lost. Reconnecting…
+  connected: Online
+  offline: Offline
+  sign_out: Sign out
+  sign_out_confirm: Sign out?
+
+  no_channel: Pick a channel on the left.
+  no_dms: No conversations yet.
+  friends: Friends
+  no_friends: You have no friends here yet. You can add them on the website.
+  join_title: Join a community
+  join_placeholder: Paste an invite link
+  join: Join
+  joined: You joined the community.
+  unavailable: This community is unavailable right now.
+
+  voice_unsupported: Fluster can't do voice yet. Use the website for that.
+  kind_unsupported: Fluster can't show this kind of channel yet. Use the website for that.
+
+  message_placeholder: Message %{name}
+  beginning: This is the beginning of %{name}.
+  loading_older: Loading older messages…
+  load_failed: "Could not load the messages: %{error}"
+  retry: Try again
+  new_messages: "New messages: %{count}. Jump to the latest one"
+  jump_to_latest: Jump to the latest message
+  replying_to: Replying to %{name}
+  editing: Editing your message. Leave it empty to cancel.
+  edited: (edited)
+  sending: Sending…
+  not_sent: "Not sent: %{error}"
+  discard: Discard
+  delete_confirm: Delete?
+  show_spoiler: Show spoiler
+  original_deleted: The original message was deleted.
+  forwarded: Forwarded
+  sticker: "Sticker: %{name}"
+  poll: A poll. Open the website to see it and vote.
+  attachment_nsfw: This picture is marked as sensitive. Click to open it in your browser.
+
+  typing_one: "%{name} is typing…"
+  typing_two: "%{first} and %{second} are typing…"
+  typing_many: Several people are typing…
+
+  system:
+    recipient_add: added someone to the group.
+    recipient_remove: left the group, or removed someone from it.
+    call: started a call.
+    channel_name_change: changed the name of the channel.
+    channel_icon_change: changed the icon of the channel.
+    channel_pinned_message: pinned a message.
+    user_join: joined the community.
+    channel_follow_add: followed a channel here.
+    thread_created: started a thread.
+    stage: changed something about the stage.
+    poll_result: "'s poll has ended."
+    unknown: did something that Fluster doesn't know about yet.

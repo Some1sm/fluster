@@ -27,6 +27,7 @@ use uing::{
 	wk,
 };
 
+use super::label::Label;
 use crate::gui::{
 	components::{
 		button::{ButtonBuilder, ButtonSize, ButtonStyle},
@@ -134,7 +135,7 @@ impl<'a> InputFieldBuilder<'a> {
 		{
 			if let Some(label) = self.label {
 				let label_props = theme.tp_regular(FONT_SIZE_SM).font_weight(FontWeight::MEDIUM);
-				let label = ui.text(wk!([key]), label, &label_props).size_fill().build();
+				let label = ui.label(wk!([key]), label, &label_props).size_fill().build();
 				ui.add_child(field, label);
 			}
 
@@ -196,7 +197,7 @@ impl<'a> InputFieldBuilder<'a> {
 
 			if let Some(subtext) = self.subtext {
 				let subtext_props = theme.tp_regular(FONT_SIZE_SM).color(subtext_color);
-				let label = ui.text(wk!([key]), subtext, &subtext_props).size_fill().build();
+				let label = ui.label(wk!([key]), subtext, &subtext_props).size_fill().build();
 				ui.add_child(field, label);
 			}
 		}

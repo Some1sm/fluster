@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use dioxus_devtools::subsecond;
 use uing::{
-	TextInputAction, UiContext, WidgetReaction,
+	TextInputAction, UiContext, WidgetKey, WidgetKeyHash, WidgetReaction,
 	frienderer::{Renderer, TextureHandle},
 	glam::Vec2,
 	windowing::{UingApp, winit::WinitPlatformInteractions},
@@ -32,47 +32,70 @@ use winit::{
 	window::Window,
 };
 
-use crate::gui::theme::{Theme, theme_dark};
+use crate::{
+	gui::{
+		images::Images,
+		pages::{
+			chat::{ChatState, Connection},
+			login::{LoginPhase, LoginState},
+		},
+		theme::{Theme, theme_dark},
+	},
+	net::{self, Event, NetHandle},
+	session,
+	store::Store,
+};
 pub use context::*;
 
 mod context;
+mod images;
+mod text;
 mod theme;
 
 #[allow(unused)]
 #[warn(unused_imports)]
 mod components {
+	pub mod avatar;
 	pub mod button;
 	pub mod checkbox;
 	pub mod icon;
 	pub mod input_field;
+	pub mod label;
 	pub mod login_card;
 	pub mod select;
 }
 
 mod pages {
-	mod login;
-	mod register;
-
-	pub use login::login;
-	pub use register::register;
+	pub mod chat;
+	pub mod login;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum PageId {
 	Login,
-	Register,
+	Chat,
 }
+
+/// New widgets only know their size and place in the frame after they show up, so a change needs a few
+/// frames until everything is where it belongs.
+const SETTLE_FRAMES: u8 = 3;
 
 static FLUSTER_LOGO_128_PNG: &[u8] = include_bytes!("../assets/images/fluster-logo-nocircle-128x128.png");
 
 struct SceneState {
+	window: Arc<Window>,
+	/// Frames left to draw even if nothing else happens.
+	settle_frames: u8,
 	theme: Theme,
 
 	logo_128: Option<TextureHandle>,
 	page_id: PageId,
 
-	selected_month: Option<usize>,
-	agree: bool,
+	net: NetHandle,
+	store: Store,
+	images: Images,
+	login: LoginState,
+	chat: ChatState,
 }
 
 pub struct MainScene {
@@ -86,7 +109,16 @@ impl MainScene {
 
 		let theme = theme_dark();
 
-		let mut ui = UiContext::new(Box::new(WinitPlatformInteractions::new(window)), scale_factor, viewport);
+		let net = net::spawn({
+			let window = Arc::clone(&window);
+			move || window.request_redraw()
+		});
+
+		let mut ui = UiContext::new(
+			Box::new(WinitPlatformInteractions::new(Arc::clone(&window))),
+			scale_factor,
+			viewport,
+		);
 		ui.color_text_cursor = theme.text_primary;
 		ui.color_focus = theme.brand_primary;
 		ui.color_text_select = theme.border_color_focus;
@@ -110,20 +142,38 @@ impl MainScene {
 		Self {
 			ui,
 			state: SceneState {
+				window,
+				settle_frames: SETTLE_FRAMES,
 				theme,
 				logo_128: None,
 				page_id: PageId::Login,
 
-				selected_month: None,
-				agree: false,
+				net,
+				store: Store::default(),
+				images: Images::default(),
+				login: LoginState {
+					server: Some(initial_server()),
+					..LoginState::default()
+				},
+				chat: ChatState::default(),
 			},
 		}
 	}
 
 	fn interface(state: &mut SceneState, ui: &mut UiContext, renderer: &mut Renderer) -> WidgetReaction {
+		state.images.start_frame(ui, renderer);
+		while let Some(event) = state.net.next_event() {
+			state.settle_frames = SETTLE_FRAMES;
+			state.on_event(event, ui, renderer);
+		}
+		if state.settle_frames > 0 {
+			state.settle_frames -= 1;
+			ui.request_next_frame();
+		}
+
 		match state.page_id {
-			PageId::Login => pages::login(state, ui, renderer),
-			PageId::Register => pages::register(state, ui, renderer),
+			PageId::Login => pages::login::login(state, ui, renderer),
+			PageId::Chat => pages::chat::chat(state, ui),
 		}
 	}
 }
@@ -134,6 +184,10 @@ impl UingApp<KeyEvent> for MainScene {
 	}
 
 	fn on_key_input(&mut self, key_event: &winit::event::KeyEvent) -> bool {
+		if self.state.on_shortcut(&self.ui, key_event) {
+			return true;
+		}
+
 		let ui = &mut self.ui;
 
 		'text_input: {
@@ -202,7 +256,7 @@ impl UingApp<KeyEvent> for MainScene {
 			(ElementState::Released, Key::Named(NamedKey::Escape)) => {
 				ui.focus_on(None);
 			}
-			(ElementState::Released, Key::Character("c")) => {
+			(ElementState::Released, Key::Character("c")) if ui.modifier_ctrl() => {
 				ui.copy_global_selected_text_to_clipboard();
 			}
 			(ElementState::Released, Key::Named(NamedKey::F12)) => {
@@ -231,5 +285,143 @@ impl UingApp<KeyEvent> for MainScene {
 			}
 			self.ui.end_frame();
 		});
+	}
+}
+
+/// What to put into the server field: the last one, or the one that was asked for, or the official one.
+fn initial_server() -> String {
+	let asked_for = std::env::args().nth(1).or_else(|| std::env::var("FLUSTER_SERVER").ok());
+	let last = Some(session::load().server).filter(|server| !server.is_empty());
+	let server = last.or(asked_for).unwrap_or_else(|| session::DEFAULT_SERVER.to_owned());
+	server.trim_start_matches("https://").to_owned()
+}
+
+/// Replace what is in a text input. The cursor stays in front of the new text.
+fn set_text_input(ui: &mut UiContext, key: WidgetKey, text: &str) {
+	if let Some(input) = ui.get_text_input_mut(key.hash()) {
+		input.editor.set_text(text);
+	}
+	ui.request_next_frame();
+}
+
+impl SceneState {
+	/// Keys that mean something else here than in other text inputs.
+	fn on_shortcut(&mut self, ui: &UiContext, key_event: &KeyEvent) -> bool {
+		if key_event.state != ElementState::Pressed {
+			return false;
+		}
+		let is_focused = |key: Option<WidgetKeyHash>| {
+			(key.and_then(|key| ui.widgets.get_id_from_key_hash(key))).is_some_and(|id| ui.is_focus_current(id))
+		};
+		let is_enter = key_event.logical_key == Key::Named(NamedKey::Enter) && !ui.modifier_shift();
+
+		if self.page_id == PageId::Login {
+			if is_enter && ui.is_focus_text() {
+				self.login.submit = !key_event.repeat;
+				return true;
+			}
+			return false;
+		}
+
+		let chat = &mut self.chat;
+		if is_focused(chat.composer_key) {
+			match key_event.logical_key {
+				// Holding the key down must not send the same thing over and over.
+				_ if is_enter => chat.submit = !key_event.repeat,
+				Key::Named(NamedKey::Escape) => chat.cancel = true,
+				Key::Named(NamedKey::ArrowUp) => {
+					let content = chat.composer_key.and_then(|key| ui.get_text_input_content(key));
+					if content.is_some_and(|text| !text.is_empty()) {
+						return false;
+					}
+					chat.edit_last = true;
+				}
+				_ => {
+					chat.typed = key_event.text.is_some() && !ui.modifier_ctrl();
+					return false;
+				}
+			}
+			return true;
+		}
+		if is_enter && is_focused(chat.invite_key) {
+			chat.submit_invite = !key_event.repeat;
+			return true;
+		}
+		false
+	}
+
+	fn sign_out(&mut self, ui: &mut UiContext) {
+		self.page_id = PageId::Login;
+		self.store = Store::default();
+		self.chat = ChatState::default();
+		ui.focus_on(None);
+	}
+
+	fn on_event(&mut self, event: Event, ui: &mut UiContext, renderer: &mut Renderer) {
+		match event {
+			Event::SignedOut { error } => {
+				self.sign_out(ui);
+				self.login.phase = LoginPhase::Idle;
+				self.login.error = error;
+			}
+			Event::SigningIn => {
+				self.login.phase = LoginPhase::Busy;
+				self.login.error = None;
+			}
+			Event::LoginCode { code, url } => self.login.phase = LoginPhase::Browser { code, url },
+			Event::LoginNeedsTotp { error } => {
+				self.login.phase = LoginPhase::Totp;
+				self.login.error = error;
+			}
+			Event::SignedIn { media, webapp } => {
+				self.sign_out(ui);
+				self.login.phase = LoginPhase::Idle;
+				self.login.error = None;
+				self.page_id = PageId::Chat;
+				self.chat.media = media;
+				self.chat.webapp = webapp;
+				self.chat.invite_key = Some(pages::chat::invite_key().hash());
+			}
+			// The network thread turns this one into a SignedOut.
+			Event::SessionExpired => {}
+
+			Event::Resumed => {
+				self.chat.connection = Connection::Online;
+				self.images.retry_failed();
+			}
+			Event::Disconnected { reason, retrying } => match self.page_id {
+				PageId::Login => {
+					self.login.error = Some(format!("{}\n({reason})", rust_i18n::t!("login.unreachable")));
+				}
+				PageId::Chat if retrying => self.chat.connection = Connection::Reconnecting,
+				PageId::Chat => {
+					self.chat.connection = Connection::Offline;
+					self.chat.show_toast(reason, &self.net);
+				}
+			},
+			Event::Update(update) => {
+				self.chat.before_update(&update, &self.net);
+				if matches!(update, net::types::Update::Ready(_)) {
+					self.images.retry_failed();
+				}
+				self.store.apply(update);
+			}
+
+			Event::Messages {
+				channel,
+				before,
+				result,
+			} => self.store.add_page(channel, before, result),
+			Event::Sent { channel, nonce, result } => self.store.finish_sending(channel, &nonce, result),
+			Event::DmOpened(channel) => {
+				let id = channel.id;
+				self.store.add_dm(channel);
+				self.chat.open_channel(id, &mut self.store, ui);
+			}
+			Event::InviteAccepted => self.chat.joined_community(&self.net),
+			Event::Image { url, image } => self.images.add(ui, renderer, url, image),
+			Event::Error(message) => self.chat.show_toast(message, &self.net),
+			Event::Tick => {}
+		}
 	}
 }

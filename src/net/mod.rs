@@ -1,0 +1,907 @@
+/*
+ * Copyright (C) 2026 Some1sm
+ *
+ * This file is part of Fluster.
+ *
+ * Fluster is free software: you can redistribute it and/or modify it under the
+ * terms of the GNU Affero General Public License as published by the Free
+ * Software Foundation, either version 3 of the License, or (at your option) any
+ * later version.
+ *
+ * Fluster is distributed in the hope that it will be useful, but WITHOUT ANY
+ * WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR
+ * A PARTICULAR PURPOSE. See the GNU Affero General Public License for more
+ * details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with Fluster. If not, see <https://www.gnu.org/licenses/>.
+ */
+
+//! Everything that talks to a server. It lives on its own thread, so the interface never waits for it.
+
+use std::{
+	collections::HashSet,
+	sync::{
+		Arc,
+		atomic::{AtomicU32, Ordering},
+		mpsc,
+	},
+	time::Duration,
+};
+
+use tokio::{
+	sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+	task::JoinHandle,
+	time::sleep,
+};
+
+use crate::session::{self, Session};
+use api::{Api, ApiError, LoginOutcome};
+use gateway::GatewayCommand;
+use types::{Channel, Emoji, Id, Message, Update};
+
+pub mod altcha;
+pub mod api;
+pub mod gateway;
+pub mod types;
+
+/// Something the interface wants to be done.
+#[derive(Debug)]
+pub enum Command {
+	LoginBrowser {
+		server: String,
+	},
+	LoginPassword {
+		server: String,
+		login: String,
+		password: String,
+	},
+	LoginTotp {
+		code: String,
+	},
+	CancelLogin,
+	Logout,
+	OpenRegister {
+		server: String,
+	},
+
+	Subscribe(Id),
+	RequestMembers {
+		guild: Id,
+		users: Vec<Id>,
+	},
+	LoadMessages {
+		channel: Id,
+		before: Option<Id>,
+	},
+	Send {
+		channel: Id,
+		content: String,
+		reply_to: Option<Id>,
+		nonce: String,
+	},
+	Edit {
+		channel: Id,
+		message: Id,
+		content: String,
+	},
+	Delete {
+		channel: Id,
+		message: Id,
+	},
+	React {
+		channel: Id,
+		message: Id,
+		emoji: Emoji,
+		add: bool,
+	},
+	Typing(Id),
+	Ack {
+		channel: Id,
+		message: Id,
+	},
+	OpenDm(Id),
+	AcceptInvite(String),
+	FetchImage(String),
+	/// Wake the interface up later, for things that go away by themselves.
+	TickIn(Duration),
+}
+
+/// Something the interface has to know.
+#[derive(Debug)]
+pub enum Event {
+	/// Show the login page.
+	SignedOut {
+		error: Option<String>,
+	},
+	SigningIn,
+	/// The person has to type this code into the page that was opened in their browser.
+	LoginCode {
+		code: String,
+		url: String,
+	},
+	LoginNeedsTotp {
+		error: Option<String>,
+	},
+	/// Show the main page. Its content comes later, with a Ready update.
+	SignedIn {
+		media: String,
+		webapp: String,
+	},
+	/// The token stopped working. Only used on the way from the gateway to [`Net`].
+	SessionExpired,
+
+	Resumed,
+	Disconnected {
+		reason: String,
+		retrying: bool,
+	},
+	Update(Update),
+
+	Messages {
+		channel: Id,
+		before: Option<Id>,
+		result: Result<Vec<Message>, String>,
+	},
+	Sent {
+		channel: Id,
+		nonce: String,
+		result: Result<Box<Message>, String>,
+	},
+	DmOpened(Channel),
+	InviteAccepted,
+	Image {
+		url: String,
+		image: Option<Image>,
+	},
+	Error(String),
+	/// Nothing new, but something on the screen is out of date.
+	Tick,
+}
+
+#[derive(Debug)]
+pub struct Image {
+	pub width: u32,
+	pub height: u32,
+	pub rgba: Vec<u8>,
+}
+
+/// Where events go. Each one wakes the interface up.
+#[derive(Clone)]
+pub struct Events {
+	sender: mpsc::Sender<Event>,
+	wake: Arc<dyn Fn() + Send + Sync>,
+	/// The network thread has to act on some of them itself.
+	expired: UnboundedSender<()>,
+}
+
+impl Events {
+	pub fn send(&self, event: Event) {
+		if matches!(event, Event::SessionExpired) {
+			let _ = self.expired.send(());
+			return;
+		}
+		if self.sender.send(event).is_ok() {
+			(self.wake)();
+		}
+	}
+}
+
+pub struct NetHandle {
+	commands: UnboundedSender<Command>,
+	events: mpsc::Receiver<Event>,
+}
+
+impl NetHandle {
+	pub fn send(&self, command: Command) {
+		let _ = self.commands.send(command);
+	}
+
+	pub fn next_event(&self) -> Option<Event> {
+		self.events.try_recv().ok()
+	}
+}
+
+/// Start the network thread. `wake` is called when there are events to read.
+pub fn spawn(wake: impl Fn() + Send + Sync + 'static) -> NetHandle {
+	let (command_sender, commands) = unbounded_channel();
+	let (event_sender, event_receiver) = mpsc::channel();
+	let (expired_sender, expired) = unbounded_channel();
+
+	let events = Events {
+		sender: event_sender,
+		wake: Arc::new(wake),
+		expired: expired_sender,
+	};
+
+	std::thread::Builder::new()
+		.name("network".into())
+		.spawn(move || {
+			let runtime = tokio::runtime::Builder::new_current_thread()
+				.enable_all()
+				// Image decoding and the sign-in check. The default of 512 threads is a bit much.
+				.max_blocking_threads(4)
+				.thread_keep_alive(Duration::from_secs(5))
+				.build()
+				.expect("cannot start the network runtime");
+			runtime.block_on(run(commands, expired, events));
+		})
+		.expect("cannot start the network thread");
+
+	NetHandle {
+		commands: command_sender,
+		events: event_receiver,
+	}
+}
+
+/// What login tasks report back.
+enum LoginStep {
+	Done(Arc<Api>, String),
+	Totp {
+		api: Arc<Api>,
+		server: String,
+		ticket: String,
+	},
+}
+
+struct Net {
+	http: reqwest::Client,
+	events: Events,
+	session: Session,
+
+	login_steps: UnboundedSender<LoginStep>,
+	login_task: Option<JoinHandle<()>>,
+	/// A password sign-in that waits for its two-factor code.
+	totp: Option<(Arc<Api>, String, String)>,
+
+	online: Option<Online>,
+	fetching: HashSet<String>,
+}
+
+/// What only exists while signed in.
+struct Online {
+	api: Arc<Api>,
+	/// Dropping it closes the gateway connection.
+	gateway: UnboundedSender<GatewayCommand>,
+}
+
+async fn run(mut commands: UnboundedReceiver<Command>, mut expired: UnboundedReceiver<()>, events: Events) {
+	let (login_sender, mut login_steps) = unbounded_channel();
+	let (fetched_sender, mut fetched) = unbounded_channel::<String>();
+
+	let mut net = Net {
+		http: Api::new_http_client().expect("cannot start the HTTP client"),
+		events,
+		session: session::load(),
+		login_steps: login_sender,
+		login_task: None,
+		totp: None,
+		online: None,
+		fetching: HashSet::new(),
+	};
+
+	net.restore_session();
+
+	loop {
+		tokio::select! {
+			command = commands.recv() => match command {
+				Some(command) => net.on_command(command, &fetched_sender),
+				None => return, // the window is gone
+			},
+			Some(step) = login_steps.recv() => net.on_login_step(step),
+			Some(url) = fetched.recv() => { net.fetching.remove(&url); }
+			Some(()) = expired.recv() => {
+				net.go_offline();
+				net.events.send(Event::SignedOut { error: Some("Your session has ended. Sign in again.".into()) });
+			}
+		}
+	}
+}
+
+impl Net {
+	fn restore_session(&mut self) {
+		let Some(token) = self.session.token.clone() else {
+			self.events.send(Event::SignedOut { error: None });
+			return;
+		};
+
+		self.events.send(Event::SigningIn);
+		let server = self.session.server.clone();
+		let (http, events) = (self.http.clone(), self.events.clone());
+		let steps = self.login_steps.clone();
+		self.start_login(async move {
+			let mut wait = 2;
+			// A network that isn't up yet, like right after a boot, is no reason to forget who we are.
+			let api = loop {
+				match Api::discover(http.clone(), &server).await {
+					Ok(api) => break api,
+					Err(e) => {
+						events.send(Event::Disconnected {
+							reason: e.to_string(),
+							retrying: true,
+						});
+						sleep(Duration::from_secs(wait)).await;
+						wait = (wait * 2).min(30);
+					}
+				}
+			};
+			let _ = steps.send(LoginStep::Done(api.with_token(token), server));
+		});
+	}
+
+	fn start_login(&mut self, task: impl Future<Output = ()> + Send + 'static) {
+		self.cancel_login();
+		self.login_task = Some(tokio::spawn(task));
+	}
+
+	fn cancel_login(&mut self) {
+		if let Some(task) = self.login_task.take() {
+			task.abort();
+		}
+	}
+
+	/// Forget the token, here and on disk. The server's address stays for the next time.
+	fn go_offline(&mut self) {
+		self.online = None;
+		self.session.token = None;
+		session::save(&self.session);
+	}
+
+	fn on_login_step(&mut self, step: LoginStep) {
+		match step {
+			LoginStep::Totp { api, server, ticket } => {
+				self.totp = Some((api, server, ticket));
+				self.events.send(Event::LoginNeedsTotp { error: None });
+			}
+			LoginStep::Done(api, server) => {
+				self.totp = None;
+				let session = Session {
+					server,
+					token: Some(api.token().to_owned()),
+				};
+				if session != self.session {
+					self.session = session;
+					session::save(&self.session);
+				}
+
+				self.events.send(Event::SignedIn {
+					media: api.discovery.endpoints.media.trim_end_matches('/').to_owned(),
+					webapp: api.discovery.endpoints.webapp.trim_end_matches('/').to_owned(),
+				});
+
+				let (gateway, commands) = unbounded_channel();
+				tokio::spawn(gateway::run(Arc::clone(&api), commands, self.events.clone()));
+				self.online = Some(Online { api, gateway });
+			}
+		}
+	}
+
+	fn on_command(&mut self, command: Command, fetched: &UnboundedSender<String>) {
+		let events = self.events.clone();
+
+		match command {
+			Command::LoginBrowser { server } => {
+				self.events.send(Event::SigningIn);
+				let (http, steps) = (self.http.clone(), self.login_steps.clone());
+				self.start_login(async move {
+					match login_in_browser(http, &server, &events).await {
+						Ok(api) => drop(steps.send(LoginStep::Done(api, server))),
+						Err(e) => events.send(Event::SignedOut {
+							error: Some(e.to_string()),
+						}),
+					}
+				});
+			}
+
+			Command::LoginPassword {
+				server,
+				login,
+				password,
+			} => {
+				self.events.send(Event::SigningIn);
+				let (http, steps) = (self.http.clone(), self.login_steps.clone());
+				self.start_login(async move {
+					let error = match login_with_password(http, &server, &login, &password).await {
+						Ok((api, LoginOutcome::Token(token))) => {
+							let _ = steps.send(LoginStep::Done(api.with_token(token), server));
+							return;
+						}
+						Ok((api, LoginOutcome::NeedsTotp(ticket))) => {
+							let api = Arc::new(api);
+							let _ = steps.send(LoginStep::Totp { api, server, ticket });
+							return;
+						}
+						Ok((_, LoginOutcome::NeedsBrowser)) => {
+							"This account needs a security key. Log in via browser instead.".to_owned()
+						}
+						Err(e) => e.to_string(),
+					};
+					events.send(Event::SignedOut { error: Some(error) });
+				});
+			}
+
+			Command::LoginTotp { code } => {
+				let Some((api, server, ticket)) = &self.totp else {
+					return;
+				};
+				self.events.send(Event::SigningIn);
+				let (api, server, ticket) = (Arc::clone(api), server.clone(), ticket.clone());
+				let steps = self.login_steps.clone();
+				self.start_login(async move {
+					match api.login_totp(&ticket, &code).await {
+						Ok(token) => drop(steps.send(LoginStep::Done(api.with_token(token), server))),
+						Err(e) => events.send(Event::LoginNeedsTotp {
+							error: Some(e.to_string()),
+						}),
+					}
+				});
+			}
+
+			Command::CancelLogin => {
+				self.cancel_login();
+				self.totp = None;
+				self.events.send(Event::SignedOut { error: None });
+			}
+
+			Command::Logout => {
+				self.cancel_login();
+				if let Some(Online { api, .. }) = self.online.take() {
+					tokio::spawn(async move {
+						if let Err(e) = api.logout().await {
+							tracing::warn!("The server didn't end the session: {e}");
+						}
+					});
+				}
+				self.go_offline();
+				self.events.send(Event::SignedOut { error: None });
+			}
+
+			Command::OpenRegister { server } => {
+				let http = self.http.clone();
+				tokio::spawn(async move {
+					match Api::discover(http, &server).await {
+						Ok(api) => open_in_browser(&format!("{}/register", api.discovery.endpoints.webapp)),
+						Err(e) => events.send(Event::SignedOut {
+							error: Some(e.to_string()),
+						}),
+					}
+				});
+			}
+
+			Command::TickIn(wait) => drop(tokio::spawn(async move {
+				sleep(wait).await;
+				events.send(Event::Tick);
+			})),
+
+			Command::FetchImage(url) => {
+				if self.fetching.insert(url.clone()) {
+					let (http, fetched) = (self.http.clone(), fetched.clone());
+					tokio::spawn(async move {
+						let image = fetch_image(&http, &url).await;
+						let _ = fetched.send(url.clone());
+						events.send(Event::Image { url, image });
+					});
+				}
+			}
+
+			command => {
+				if let Some(online) = &self.online {
+					online.on_command(command, events);
+				}
+			}
+		}
+	}
+}
+
+impl Online {
+	fn on_command(&self, command: Command, events: Events) {
+		let api = Arc::clone(&self.api);
+
+		// Show what went wrong, and notice when it's because the token stopped working.
+		fn report(events: &Events, what: &str, e: ApiError) {
+			match e.is_unauthorized() {
+				true => events.send(Event::SessionExpired),
+				false => events.send(Event::Error(format!("{what}: {e}"))),
+			}
+		}
+
+		match command {
+			Command::Subscribe(guild) => drop(self.gateway.send(GatewayCommand::Subscribe(guild))),
+			Command::RequestMembers { guild, users } => {
+				let _ = self.gateway.send(GatewayCommand::RequestMembers { guild, users });
+			}
+			Command::LoadMessages { channel, before } => drop(tokio::spawn(async move {
+				let result = api.messages(channel, before).await;
+				if result.as_ref().is_err_and(ApiError::is_unauthorized) {
+					events.send(Event::SessionExpired);
+				}
+				events.send(Event::Messages {
+					channel,
+					before,
+					result: result.map_err(|e| e.to_string()),
+				});
+			})),
+			Command::Send {
+				channel,
+				content,
+				reply_to,
+				nonce,
+			} => drop(tokio::spawn(async move {
+				let result = api.send_message(channel, &content, reply_to, &nonce).await;
+				if result.as_ref().is_err_and(ApiError::is_unauthorized) {
+					events.send(Event::SessionExpired);
+				}
+				events.send(Event::Sent {
+					channel,
+					nonce,
+					result: result.map(Box::new).map_err(|e| e.to_string()),
+				});
+			})),
+			Command::Edit {
+				channel,
+				message,
+				content,
+			} => drop(tokio::spawn(async move {
+				if let Err(e) = api.edit_message(channel, message, &content).await {
+					report(&events, "Could not edit the message", e);
+				}
+			})),
+			Command::Delete { channel, message } => drop(tokio::spawn(async move {
+				if let Err(e) = api.delete_message(channel, message).await {
+					report(&events, "Could not delete the message", e);
+				}
+			})),
+			Command::React {
+				channel,
+				message,
+				emoji,
+				add,
+			} => drop(tokio::spawn(async move {
+				if let Err(e) = api.react(channel, message, &emoji.api_name(), add).await {
+					report(&events, "Could not change the reaction", e);
+				}
+			})),
+			// Nobody needs to know when these two fail.
+			Command::Typing(channel) => drop(tokio::spawn(async move { api.typing(channel).await })),
+			Command::Ack { channel, message } => drop(tokio::spawn(async move {
+				if let Err(e) = api.ack(channel, message).await {
+					tracing::warn!("Could not mark a channel as read: {e}");
+				}
+			})),
+			Command::OpenDm(user) => drop(tokio::spawn(async move {
+				match api.open_dm(user).await {
+					Ok(channel) => events.send(Event::DmOpened(channel)),
+					Err(e) => report(&events, "Could not open the conversation", e),
+				}
+			})),
+			Command::AcceptInvite(code) => drop(tokio::spawn(async move {
+				match api.accept_invite(&code).await {
+					Ok(()) => events.send(Event::InviteAccepted),
+					Err(e) => report(&events, "Could not join", e),
+				}
+			})),
+			_ => {}
+		}
+	}
+}
+
+async fn login_with_password(
+	http: reqwest::Client,
+	server: &str,
+	login: &str,
+	password: &str,
+) -> Result<(Api, LoginOutcome), ApiError> {
+	let api = Api::discover(http, server).await?;
+	let outcome = api.login(login, password).await?;
+	Ok((api, outcome))
+}
+
+/// Tells the server that a sign-in was given up, also when its task is aborted.
+struct HandoffGuard {
+	api: Option<Arc<Api>>,
+	handoff: Arc<api::Handoff>,
+}
+
+impl Drop for HandoffGuard {
+	fn drop(&mut self) {
+		if let Some(api) = self.api.take() {
+			let handoff = Arc::clone(&self.handoff);
+			tokio::spawn(async move { api.handoff_cancel(&handoff).await });
+		}
+	}
+}
+
+/// The person signs in on the server's own page and types a code there, and the page hands us a token.
+/// Fluster never sees the password, and everything that the website supports works.
+async fn login_in_browser(http: reqwest::Client, server: &str, events: &Events) -> Result<Arc<Api>, ApiError> {
+	let api = Arc::new(Api::discover(http, server).await?);
+	let handoff = Arc::new(api.handoff_initiate().await?);
+	let mut guard = HandoffGuard {
+		api: Some(Arc::clone(&api)),
+		handoff: Arc::clone(&handoff),
+	};
+
+	let url = format!(
+		"{}/login?desktop_handoff=1",
+		api.discovery.endpoints.webapp.trim_end_matches('/')
+	);
+	open_in_browser(&url);
+	events.send(Event::LoginCode {
+		code: format_code(&handoff.code),
+		url,
+	});
+
+	loop {
+		sleep(Duration::from_secs(2)).await;
+		match api.handoff_poll(&handoff).await {
+			Ok(None) => {}
+			Ok(Some(token)) => {
+				guard.api = None;
+				return Ok(api.with_token(token));
+			}
+			// The connection may just be shaky. The server ends this by itself when the code expires.
+			Err(ApiError::Network(e)) => tracing::warn!("Could not check on the sign-in: {e}"),
+			Err(e) => {
+				guard.api = None;
+				return Err(e);
+			}
+		}
+	}
+}
+
+fn format_code(code: &str) -> String {
+	match code.len() {
+		8 if code.is_ascii() => format!("{}-{}", &code[..4], &code[4..]),
+		_ => code.to_owned(),
+	}
+}
+
+async fn fetch_image(http: &reqwest::Client, url: &str) -> Option<Image> {
+	let bytes = match Api::image(http, url).await {
+		Ok(bytes) => bytes,
+		Err(e) => {
+			tracing::debug!("Could not get an image: {e}");
+			return None;
+		}
+	};
+	tokio::task::spawn_blocking(move || decode_image(&bytes)).await.ok()?
+}
+
+fn decode_image(bytes: &[u8]) -> Option<Image> {
+	let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+		.with_guessed_format()
+		.ok()?;
+	let mut limits = image::Limits::default();
+	limits.max_image_width = Some(2048);
+	limits.max_image_height = Some(2048);
+	limits.max_alloc = Some(64 << 20);
+	reader.limits(limits);
+
+	let image = reader.decode().ok()?.into_rgba8();
+	Some(Image {
+		width: image.width(),
+		height: image.height(),
+		rgba: image.into_raw(),
+	})
+}
+
+/// Marks one attempt to send a message. The server answers a nonce that it has seen before with the message
+/// it already has, so they are never used twice.
+pub fn new_nonce() -> String {
+	static COUNTER: AtomicU32 = AtomicU32::new(0);
+	let count = COUNTER.fetch_add(1, Ordering::Relaxed);
+	format!("{}-{count}", jiff::Timestamp::now().as_microsecond())
+}
+
+/// Links come from other people, so only ones that a browser handles are opened.
+pub fn open_in_browser(url: &str) {
+	let is_web = reqwest::Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "http" | "https"));
+	if !is_web {
+		tracing::warn!("Refused to open something that isn't a web page.");
+		return;
+	}
+	if let Err(e) = open::that_detached(url) {
+		tracing::error!("Could not open the browser: {e}");
+	}
+}
+
+/// These need a throwaway Fluxer server with open registration, and they make accounts on it:
+///
+/// `FLUSTER_TEST_SERVER=http://localhost:8080 cargo test -- --ignored`
+///
+/// If nobody has set the server up yet, also pass the output of `fluxerd setup-token` as `FLUSTER_TEST_SETUP_TOKEN`.
+#[cfg(test)]
+mod live_tests {
+	use std::time::Instant;
+
+	use serde_json::json;
+
+	use super::*;
+
+	struct Client {
+		api: Arc<Api>,
+		gateway: UnboundedSender<GatewayCommand>,
+		events: mpsc::Receiver<Event>,
+		expired: UnboundedReceiver<()>,
+		me: Id,
+	}
+
+	impl Client {
+		async fn connect(api: Arc<Api>) -> Self {
+			let (sender, events) = mpsc::channel();
+			let (expired_sender, expired) = unbounded_channel();
+			let (gateway, commands) = unbounded_channel();
+			let sender = Events {
+				sender,
+				wake: Arc::new(|| {}),
+				expired: expired_sender,
+			};
+			tokio::spawn(gateway::run(Arc::clone(&api), commands, sender));
+
+			let mut client = Self {
+				api,
+				gateway,
+				events,
+				expired,
+				me: Id::default(),
+			};
+			client.me = client
+				.wait(|update| match update {
+					Update::Ready(ready) => Some(ready.user.id),
+					_ => None,
+				})
+				.await;
+			client
+		}
+
+		async fn wait<T>(&mut self, mut find: impl FnMut(Update) -> Option<T>) -> T {
+			let deadline = Instant::now() + Duration::from_secs(15);
+			while Instant::now() < deadline {
+				while let Ok(event) = self.events.try_recv() {
+					if let Event::Update(update) = event
+						&& let Some(found) = find(update)
+					{
+						return found;
+					}
+				}
+				sleep(Duration::from_millis(20)).await;
+			}
+			panic!("it never arrived");
+		}
+	}
+
+	/// A new server only lets people in after its first account, the admin, has finished the setup.
+	async fn finish_setup() {
+		let Ok(setup_token) = std::env::var("FLUSTER_TEST_SETUP_TOKEN") else {
+			return;
+		};
+		let admin = sign_up_with("admin", Some(setup_token)).await;
+		let body = json!({"app_public": {"setup": {"configured": true}}});
+		admin
+			.request(reqwest::Method::PATCH, "/admin/instance/config", Some(&body), None)
+			.await
+			.unwrap();
+	}
+
+	async fn sign_up(name: &str) -> Arc<Api> {
+		sign_up_with(name, None).await
+	}
+
+	async fn sign_up_with(name: &str, setup_token: Option<String>) -> Arc<Api> {
+		let server = std::env::var("FLUSTER_TEST_SERVER").expect("FLUSTER_TEST_SERVER is not set");
+		let http = Api::new_http_client().unwrap();
+		let api = Api::discover(http.clone(), &server).await.unwrap();
+
+		// Servers only allow a few new accounts an hour, so these are used again the next time.
+		let (login, password) = (format!("fluster_{name}"), "correct-horse-battery-1");
+		if let Ok((api, LoginOutcome::Token(token))) =
+			login_with_password(http.clone(), &server, &login, password).await
+		{
+			return api.with_token(token);
+		}
+		let body = json!({
+			"username": login, "password": password, "date_of_birth": "1990-01-01", "consent": true,
+			"setup_token": setup_token,
+		});
+		api.request_with_captcha("/auth/register", &body).await.unwrap();
+
+		let wrong = login_with_password(http.clone(), &server, &login, "not the password").await;
+		assert!(matches!(wrong, Err(ApiError::Server { .. })));
+
+		match login_with_password(http, &server, &login, password).await.unwrap() {
+			(api, LoginOutcome::Token(token)) => api.with_token(token),
+			_ => panic!("unexpected two-factor authentication"),
+		}
+	}
+
+	#[tokio::test]
+	#[ignore = "needs a server"]
+	async fn two_people_talk() {
+		finish_setup().await;
+		let alice = sign_up("alice").await;
+		let bob = sign_up("bob").await;
+		let guild = alice.create_guild("Test guild").await.unwrap();
+		let mut alice = Client::connect(alice).await;
+		let mut bob = Client::connect(bob).await;
+
+		let channels = alice.api.guild_channels(guild).await.unwrap();
+		let channel = channels.iter().find(|c| c.is_text()).unwrap().id;
+		let code = alice.api.create_invite(channel).await.unwrap();
+		bob.api.accept_invite(&code).await.unwrap();
+		bob.wait(|u| matches!(u, Update::GuildCreate(g) if g.id == guild).then_some(()))
+			.await;
+
+		bob.gateway.send(GatewayCommand::Subscribe(guild)).unwrap();
+		let users = vec![alice.me];
+		bob.gateway
+			.send(GatewayCommand::RequestMembers { guild, users })
+			.unwrap();
+		bob.wait(|u| matches!(u, Update::MembersSet { members, .. } if members.len() == 1).then_some(()))
+			.await;
+
+		// Reading, answering, editing, reacting, deleting.
+		let hello = alice
+			.api
+			.send_message(channel, "hello ½ 👋", None, &new_nonce())
+			.await
+			.unwrap();
+		let seen = bob
+			.wait(|u| match u {
+				Update::MessageCreate(m) if m.id == hello.id => Some(m),
+				_ => None,
+			})
+			.await;
+		assert_eq!(seen.content, "hello ½ 👋");
+		assert_eq!(seen.author.id, alice.me);
+
+		bob.api
+			.send_message(channel, "hi!", Some(hello.id), &new_nonce())
+			.await
+			.unwrap();
+		let reply = alice
+			.wait(|u| match u {
+				Update::MessageCreate(m) if m.kind == types::message_type::REPLY => Some(m),
+				_ => None,
+			})
+			.await;
+		assert_eq!(reply.referenced_message.as_ref().unwrap().content, "hello ½ 👋");
+
+		alice.api.edit_message(channel, hello.id, "hello again").await.unwrap();
+		let edited = bob
+			.wait(|u| match u {
+				Update::MessageSet(m) if m.edited_timestamp.is_some() => Some(m),
+				_ => None,
+			})
+			.await;
+		assert_eq!(edited.content, "hello again");
+
+		bob.api.react(channel, hello.id, "👍", true).await.unwrap();
+		let me = bob.me;
+		alice
+			.wait(|u| matches!(u, Update::ReactionAdd { user_id, .. } if user_id == me).then_some(()))
+			.await;
+		let history = alice.api.messages(channel, None).await.unwrap();
+		let with_reaction = history.iter().find(|m| m.id == hello.id).unwrap();
+		assert_eq!(with_reaction.reactions[0].count, 1);
+		assert!(!with_reaction.reactions[0].me);
+
+		bob.api.typing(channel).await.unwrap();
+		alice
+			.wait(|u| matches!(u, Update::Typing { user_id, .. } if user_id == me).then_some(()))
+			.await;
+
+		bob.api.ack(channel, hello.id).await.unwrap();
+		bob.wait(|u| matches!(u, Update::MessageAck(_)).then_some(())).await;
+
+		alice.api.delete_message(channel, hello.id).await.unwrap();
+		bob.wait(|u| matches!(u, Update::MessagesDelete { ids, .. } if ids == [hello.id]).then_some(()))
+			.await;
+
+		// Signing out ends the gateway session too.
+		bob.api.logout().await.unwrap();
+		tokio::time::timeout(Duration::from_secs(20), bob.expired.recv())
+			.await
+			.unwrap();
+		assert!(bob.api.messages(channel, None).await.unwrap_err().is_unauthorized());
+	}
+}

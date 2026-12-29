@@ -33,6 +33,9 @@ use winit::{
 use crate::gui::{FlusterApp, MainScene};
 
 mod gui;
+mod net;
+mod session;
+mod store;
 
 rust_i18n::i18n!("locales", fallback = "en");
 
@@ -68,16 +71,24 @@ fn main() {
 	let event_loop = EventLoop::new().unwrap();
 	event_loop.set_control_flow(ControlFlow::Wait);
 
-	let mut app = FlusterApp::new(
-		WindowAttributes::default()
-			.with_active(true)
-			.with_theme(Some(Theme::Light))
-			.with_title("Fluster")
-			.with_window_icon(Some(Icon::from_rgba(icon_img.into_bytes(), width, height).unwrap()))
-			.with_resizable(true)
-			.with_inner_size(LogicalSize::new(1280, 720)),
-		make_scene,
-	);
+	let window_attributes = WindowAttributes::default()
+		.with_active(true)
+		.with_theme(Some(Theme::Light))
+		.with_title("Fluster")
+		.with_window_icon(Some(Icon::from_rgba(icon_img.into_bytes(), width, height).unwrap()))
+		.with_resizable(true)
+		.with_inner_size(LogicalSize::new(1280, 720));
+
+	// Desktops find the launcher that a window belongs to, and its icon, with this name.
+	#[cfg(target_os = "linux")]
+	let window_attributes = {
+		use winit::platform::{wayland::WindowAttributesExtWayland, x11::WindowAttributesExtX11};
+
+		let attributes = WindowAttributesExtWayland::with_name(window_attributes, "fluster", "fluster");
+		WindowAttributesExtX11::with_name(attributes, "fluster", "fluster")
+	};
+
+	let mut app = FlusterApp::new(window_attributes, make_scene);
 
 	event_loop.run_app(&mut app).unwrap();
 }

@@ -22,6 +22,7 @@ use uing::{
 	parley::FontWeight, prelude::HUG_ROUND, wk,
 };
 
+use super::label::Label;
 use crate::gui::{
 	components::icon::{PhosphorIcon, phosphor_icon_fill},
 	theme::{FONT_SIZE_SM, SPACING_1_5, SPACING_2, SPACING_2_5, SPACING_4, TRANSPARENT_BLACK, Theme},
@@ -182,7 +183,7 @@ impl<'a> ButtonBuilder<'a> {
 
 						let mut tp = theme.tp_regular(font_size).color(fg).font_weight(weight);
 						tp.underline = is_link && container.hovered();
-						let text = ui.text(wk!([key]), label, &tp).center().build();
+						let text = ui.label(wk!([key]), label, &tp).center().build();
 						ui.add_child(subcontainer, text);
 					}
 

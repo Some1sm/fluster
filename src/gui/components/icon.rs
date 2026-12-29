@@ -25,17 +25,31 @@ use uing::{
 	glam::{Vec2, Vec4, vec2},
 };
 
+use super::label::Label;
 use crate::gui::theme::BLACK;
 
 /// Subset of Phosphor Icons, only ones used within Fluster.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PhosphorIcon {
+	ArrowBendUpLeft = 0xe024,
 	Browser = 0xe0f4,
+	CaretDown = 0xe136,
+	ChatCircle = 0xe168,
 	Check = 0xe182,
+	Control = 0xeca6,
 	Eye = 0xe220,
 	EyeSlash = 0xe224,
+	Hash = 0xe2a2,
 	Key = 0xe2d6,
-	Control = 0xeca6,
+	Megaphone = 0xe324,
+	PaperPlaneRight = 0xe396,
+	PencilSimple = 0xe3b4,
+	Plus = 0xe3d4,
+	SignOut = 0xe42a,
+	SpeakerHigh = 0xe44a,
+	Trash = 0xe4a6,
+	Users = 0xe4d6,
+	X = 0xe4f6,
 }
 
 pub fn phosphor_icon_fill(
@@ -46,7 +60,8 @@ pub fn phosphor_icon_fill(
 	color: Color,
 ) -> WidgetBuilder<'_> {
 	let s = char::from_u32(icon as u32).unwrap().to_string();
-	ui.text(key, &s, &tp_icon_fill(font_size).color(color)).not_selectable()
+	ui.label(key, &s, &tp_icon_fill(font_size).color(color))
+		.not_selectable()
 }
 
 pub fn phosphor_icon_bold(
@@ -57,7 +72,8 @@ pub fn phosphor_icon_bold(
 	color: Color,
 ) -> WidgetBuilder<'_> {
 	let s = char::from_u32(icon as u32).unwrap().to_string();
-	ui.text(key, &s, &tp_icon_bold(font_size).color(color)).not_selectable()
+	ui.label(key, &s, &tp_icon_bold(font_size).color(color))
+		.not_selectable()
 }
 
 pub const fn tp_icon_fill(font_size: f32) -> TextProps<'static> {

@@ -17,6 +17,7 @@
  * along with Fluster. If not, see <https://www.gnu.org/licenses/>.
  */
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use dioxus_devtools::subsecond;
@@ -44,6 +45,10 @@ pub struct FlusterApp {
 	graphics_context: GraphicsContext,
 
 	state: Option<WinitUingAppState>,
+	/// Presses and releases that wait for the next frame. The UI compares the buttons between frames, so
+	/// a click that starts and ends within one frame (tapping a touchpad does that) would get lost.
+	waiting_buttons: VecDeque<(bool, MouseButton)>,
+	had_button_this_frame: bool,
 	make_uing_app: fn(Arc<Window>, f32, Vec2) -> Box<dyn UingApp<KeyEvent>>,
 
 	viewport: UVec2,
@@ -61,6 +66,8 @@ impl FlusterApp {
 			graphics_context,
 
 			state: None,
+			waiting_buttons: VecDeque::new(),
+			had_button_this_frame: false,
 			make_uing_app: make_scene,
 
 			viewport: UVec2::default(),
@@ -157,7 +164,29 @@ impl ApplicationHandler for FlusterApp {
 						winit::event::MouseButton::Other(b) => MouseButton::Other(b),
 					};
 
-					s.uing_app.on_mouse_button(state == ElementState::Pressed, button);
+					let is_pressed = state == ElementState::Pressed;
+					if self.had_button_this_frame {
+						self.waiting_buttons.push_back((is_pressed, button));
+					} else {
+						self.had_button_this_frame = true;
+						s.uing_app.on_mouse_button(is_pressed, button);
+					}
+				}
+			}
+
+			// On Wayland, the real scale is only known after the window is shown.
+			WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+				if let Some(state) = self.state.as_mut() {
+					state.scale_factor = scale_factor as f32;
+					state.uing_app.ui_mut().set_scale_factor(state.scale_factor);
+					(state.renderer).resize(self.viewport.x as i32, self.viewport.y as i32, state.scale_factor);
+					state.window.request_redraw();
+				}
+			}
+
+			WindowEvent::Focused(_) => {
+				if let Some(state) = self.state.as_ref() {
+					state.window.request_redraw();
 				}
 			}
 
@@ -213,6 +242,13 @@ impl ApplicationHandler for FlusterApp {
 					(state.uing_app).on_redraw(&mut state.renderer, viewport, scale_factor);
 
 					self.graphics_context.swap_buffers();
+
+					self.had_button_this_frame = false;
+					if let Some((is_pressed, button)) = self.waiting_buttons.pop_front() {
+						self.had_button_this_frame = true;
+						state.uing_app.on_mouse_button(is_pressed, button);
+						state.window.request_redraw();
+					}
 
 					if state.uing_app.ui_mut().next_frame_requested() {
 						state.window.request_redraw();
