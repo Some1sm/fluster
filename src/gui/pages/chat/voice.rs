@@ -29,7 +29,7 @@ use uing::{
 };
 use winit::window::CursorIcon;
 
-use super::{Action, View, composer, messages, sidebar::user_avatar};
+use super::{Action, View, composer, details, messages, sidebar::user_avatar};
 use crate::gui::components::label::Label;
 use crate::{
 	call::{Call, Phase, Problem},
@@ -468,7 +468,6 @@ struct Tile<'a> {
 	stream: StreamId,
 }
 
-/// Everyone in a voice channel or a call.
 /// How wide the messages next to a call are.
 pub const CHAT_WIDTH: f32 = 400.0;
 
@@ -486,6 +485,7 @@ pub fn chat_panel(view: &View, ui: &mut UiContext, channel: &Channel) -> (Widget
 		)
 		.clip_content()
 		.build();
+	details::tabs(view, ui, panel.id(), true);
 	let list = messages::message_list(view, ui, channel);
 	ui.add_child(panel, list);
 	let (footer, input) = composer::composer(view, ui, channel);

@@ -43,19 +43,20 @@ use crate::{
 		SceneState,
 		format::{self, Format},
 		images::Images,
-		keys,
+		keys, set_text_input,
 		text::{self, StoreNames},
 		theme::{FONT_SIZE_SM, SPACING_1_5, SPACING_4, Theme},
 		videos::Videos,
 	},
 	net::{
-		Command, Friendship, NetHandle,
+		ChannelChanges, Command, Friendship, Invite, Moderation, NetHandle, Person,
 		api::SearchResults,
 		desktop::{DesktopKeys, ListenForKeys, Notification, NotificationAction},
 		new_nonce, open_in_browser,
-		types::{Channel, Emoji, Id, Message, Status, Update, channel_type, message_type},
+		types::{Channel, Emoji, Id, Message, Overwrite, Quiet, Status, Update, channel_type, message_type},
 		upload::{MAX_FILES, Upload},
 	},
+	poke,
 	settings::{KeyAction, Settings},
 	store::{Page, Pending, Store},
 	voice::{
@@ -64,10 +65,14 @@ use crate::{
 	},
 };
 
+mod channel_menu;
 mod composer;
+mod details;
+mod edit_channel;
 mod home;
 mod members;
 pub use home::invite_key;
+mod menu;
 mod messages;
 mod search;
 pub use search::search_key;
@@ -103,11 +108,37 @@ pub enum Action {
 	OpenGuild(Option<Id>),
 	OpenChannel(Id),
 	OpenDm(Id),
-	/// What can be done about someone.
-	OpenMenu(person::Menu),
+	/// What can be done about someone or something.
+	OpenMenu(menu::Menu),
 	CloseMenu,
 	ChangeFriendship(Id, Friendship),
-	CopyName(String),
+	Copy(String),
+	/// With what is typed in the menu.
+	Poke(Person),
+	Moderate {
+		guild: Id,
+		who: Person,
+		what: Moderation,
+	},
+
+	MarkChannelRead(Id),
+	/// Make a link to a channel, for someone or to copy it.
+	Invite(Id, Invite, Option<Person>),
+	/// One of [`notify_about`](crate::net::types::notify_about).
+	NotifyAbout(Id, u32),
+	/// All flags of our membership.
+	NotifyAboutThread(Id, u32),
+	MuteChannel(Id, Quiet),
+	SetOverwrite(Id, Overwrite),
+	EditChannel(Id),
+	ChangeEditor(edit_channel::Editor),
+	CloseEditor,
+	ChangeChannel(Id, ChannelChanges),
+	DeleteChannel(Id),
+	/// Go to a channel, and show what there is to know about it.
+	ShowDetails(Id),
+	ToggleDetails,
+	CloseDetails,
 	OpenUrl(String),
 	Toast(String),
 	AcceptInvite,
@@ -275,8 +306,20 @@ pub struct ChatState {
 	pub fullscreen: Option<StreamId>,
 	/// The dialog about what the others hear, with the programs to choose from.
 	pub share: Option<Programs>,
-	/// The menu after a right click on someone.
-	pub menu: Option<person::Menu>,
+	/// The menu after a right click on someone or something.
+	pub menu: Option<menu::Menu>,
+	/// Move the cursor to the text field in the menu.
+	focus_menu: bool,
+	/// The dialog that changes a channel.
+	pub editor: Option<edit_channel::Editor>,
+	/// Enter was pressed in the text field of one of them.
+	pub submit_menu: bool,
+	/// Whether there is something about the open channel next to it.
+	show_details: bool,
+	/// When we last poked someone, and when we last heard someone's poke.
+	sent_pokes: HashMap<Id, Instant>,
+	heard_pokes: HashMap<Id, Instant>,
+	poke_sound: Option<(Ringtone, Instant)>,
 	/// Where the mouse is, and since when.
 	mouse: Option<(Vec2, Instant)>,
 	ringtone: Option<Ringtone>,
@@ -336,6 +379,14 @@ impl<'a> View<'a> {
 		let threads = self.chat.threads.as_ref()?;
 		let parent = self.store.channel(threads.parent)?;
 		(self.chat.channel != Some(parent.id) || !parent.is_forum()).then_some((threads, parent))
+	}
+
+	/// Only channels of communities have any.
+	fn shows_details(&self) -> bool {
+		self.chat.show_details
+			&& self.chat.search.is_none()
+			&& self.shown_threads().is_none()
+			&& (self.chat.channel.and_then(|id| self.store.channel(id))).is_some_and(|c| c.guild_id.is_some())
 	}
 
 	fn names(&self) -> StoreNames<'a> {
@@ -430,6 +481,11 @@ pub fn chat(state: &mut SceneState, ui: &mut UiContext) -> WidgetReaction {
 			let panel = threads::panel(&view, ui, threads, parent);
 			ui.add_child(window_frame, panel);
 			thread_input = ui.widgets.get_id_from_key_hash(thread_key().hash());
+		} else if view.shows_details()
+			&& let Some(channel) = view.chat.channel.and_then(|id| view.store.channel(id))
+		{
+			let panel = details::panel(&view, ui, channel);
+			ui.add_child(window_frame, panel);
 		} else if let Some(channel) = view.chat.channel.and_then(|id| view.store.channel(id))
 			&& channel.is_voice()
 			&& view.chat.shows_messages(channel)
@@ -460,8 +516,15 @@ pub fn chat(state: &mut SceneState, ui: &mut UiContext) -> WidgetReaction {
 		ui.add_child(root, dialog);
 	}
 
+	if let Some(editor) = &view.chat.editor
+		&& let Some(channel) = view.store.channel(editor.channel)
+	{
+		let dialog = edit_channel::dialog(&view, ui, editor, channel);
+		ui.add_child(root, dialog);
+	}
+
 	if let Some(menu) = &view.chat.menu {
-		let menu = person::menu(&view, ui, menu);
+		let menu = menu::menu(&view, ui, menu);
 		ui.add_child(root, menu);
 	}
 
@@ -472,6 +535,7 @@ pub fn chat(state: &mut SceneState, ui: &mut UiContext) -> WidgetReaction {
 	chat.submit_invite = false;
 	chat.submit_thread = false;
 	chat.submit_setting = false;
+	chat.submit_menu = false;
 	chat.submit_search = false;
 	chat.cancel_search = false;
 	chat.cancel = false;
@@ -507,6 +571,30 @@ pub fn chat(state: &mut SceneState, ui: &mut UiContext) -> WidgetReaction {
 	if chat.focus_thread && thread_input.is_some() {
 		ui.focus_on(thread_input);
 		chat.focus_thread = false;
+	}
+	if std::mem::take(&mut chat.focus_menu) {
+		// What was typed there the last time was for someone else.
+		set_text_input(ui, menu::menu_input_key(), "");
+		ui.focus_on(ui.widgets.get_id_from_key_hash(menu::menu_input_key().hash()));
+	}
+	if let Some(editor) = &mut chat.editor
+		&& std::mem::take(&mut editor.is_new)
+		&& let Some(channel) = store.channel(editor.channel)
+	{
+		set_text_input(
+			ui,
+			edit_channel::name_key(),
+			channel.name.as_deref().unwrap_or_default(),
+		);
+		set_text_input(
+			ui,
+			edit_channel::topic_key(),
+			channel.topic.as_deref().unwrap_or_default(),
+		);
+		// Whoever wants another name can type it right away.
+		let key = edit_channel::name_key().hash();
+		ui.focus_on(ui.widgets.get_id_from_key_hash(key));
+		ui.select_input_text(key, 0..channel.name.as_deref().unwrap_or_default().len());
 	}
 
 	if !actions.is_empty() {
@@ -599,6 +687,8 @@ impl ChatState {
 		if self.calls.current.is_none() {
 			self.share = None;
 		}
+		(self.poke_sound).take_if(|(_, start)| start.elapsed() >= Ringtone::ONCE);
+		self.editor.take_if(|editor| store.channel(editor.channel).is_none());
 	}
 
 	/// Whether the mouse only is in the way of a picture that covers everything.
@@ -792,6 +882,7 @@ impl ChatState {
 				title: store.channel_name(channel),
 				body: t!("call.calls_you").into_owned(),
 				is_call: true,
+				is_urgent: false,
 				// That's the ringtone.
 				has_sound: false,
 			}));
@@ -802,11 +893,73 @@ impl ChatState {
 	/// Whether the messages of the open channel are on the screen. In voice channels, they share their place.
 	fn shows_messages(&self, channel: &Channel) -> bool {
 		channel.is_text()
-			|| (channel.is_voice() && self.settings.show_voice_chat && self.search.is_none() && self.threads.is_none())
+			|| (channel.is_voice()
+				&& self.settings.show_voice_chat
+				&& self.search.is_none()
+				&& self.threads.is_none()
+				&& !self.show_details)
+	}
+
+	/// Whether there is a text field in front of the page.
+	pub fn has_menu_input(&self) -> bool {
+		self.editor.is_some() || self.menu.is_some_and(|menu| menu.page == menu::Page::Poke)
+	}
+
+	/// Someone pokes us, unless it's an ordinary message or happens too often. Returns whether that was news enough.
+	fn hear_poke(&mut self, message: &Message, store: &Store, net: &NetHandle) -> bool {
+		let author = message.author.id;
+		let is_private = (store.channel(message.channel_id)).is_some_and(|channel| channel.kind == channel_type::DM);
+		let Some(text) = poke::read(&message.content).filter(|_| is_private && self.settings.notifications.pokes)
+		else {
+			return false;
+		};
+		let is_new = (self.heard_pokes.get(&author)).is_none_or(|last| last.elapsed() >= poke::PAUSE);
+		if !is_new || !store.should_notify(message) {
+			return false;
+		}
+		self.heard_pokes.insert(author, Instant::now());
+
+		let title = t!("poke.received", name => store.user_name(None, author));
+		self.poke_sound = (Ringtone::poke(&self.settings.sound))
+			.inspect_err(|e| tracing::warn!("Cannot make the sound of a poke: {e}"))
+			.ok()
+			.map(|sound| (sound, Instant::now()));
+		let names = StoreNames { store, guild: None };
+		let toast = match text.is_empty() {
+			true => title.clone().into_owned(),
+			false => format!("{title} {}", text::preview(text, &names)),
+		};
+		self.show_toast(toast, net);
+		self.notified.insert(message.channel_id);
+		net.send(Command::Notify(Notification {
+			channel: message.channel_id,
+			title: title.into_owned(),
+			body: match self.settings.notifications.show_text {
+				true => text::preview(text, &names),
+				false => String::new(),
+			},
+			is_call: false,
+			is_urgent: true,
+			has_sound: false,
+		}));
+		true
+	}
+
+	/// There's a new link to one of our channels.
+	pub fn on_invite(&mut self, code: &str, net: &NetHandle, ui: &mut UiContext) {
+		let link = format!("{}/invite/{code}", self.webapp);
+		let text = match ui.copy_to_clipboard(&link, false) {
+			true => t!("invite.copied", link => link),
+			false => link.into(),
+		};
+		self.show_toast(text.into_owned(), net);
 	}
 
 	/// Tell the desktop about a new message, unless the person is looking at it already.
 	pub fn notify(&mut self, message: &Message, store: &Store, net: &NetHandle, is_window_focused: bool) {
+		if self.hear_poke(message, store, net) {
+			return;
+		}
 		let is_shown = self.settings_page.is_none()
 			&& self.channel == Some(message.channel_id)
 			&& (store.channel(message.channel_id)).is_some_and(|channel| self.shows_messages(channel));
@@ -847,6 +1000,7 @@ impl ChatState {
 				false => messages::system_text(message, author),
 			},
 			is_call: false,
+			is_urgent: false,
 			has_sound: wanted.sound,
 		}));
 	}
@@ -1242,12 +1396,98 @@ impl ChatState {
 				}
 			}
 			Action::OpenChannel(channel) => self.open_channel(channel, store, ui),
-			Action::OpenMenu(menu) => self.menu = Some(menu),
+			Action::OpenMenu(menu) => {
+				self.focus_menu = menu.page == menu::Page::Poke;
+				if let menu::About::Person(user) = menu.about
+					&& let Some(guild) = self.guild
+					// What can be done depends on their roles.
+					&& store.guild(guild).is_some_and(|guild| !guild.members.contains_key(&user))
+					&& self.requested_members.insert((guild, user))
+				{
+					let users = vec![user];
+					net.send(Command::RequestMembers { guild, users });
+				}
+				self.menu = Some(menu);
+			}
 			Action::CloseMenu => self.menu = None,
 			Action::ChangeFriendship(user, change) => net.send(Command::ChangeFriendship(user, change)),
-			Action::CopyName(name) => {
-				if ui.copy_to_clipboard(&name, false) {
+			Action::Copy(text) => {
+				if ui.copy_to_clipboard(&text, false) {
 					self.show_toast(t!("person.copied").into_owned(), net);
+				}
+			}
+			Action::Poke(who) => {
+				let text = ui.get_text_input_content(menu::menu_input_key().hash());
+				let text = text.unwrap_or_default().to_owned();
+				let is_allowed = (self.sent_pokes.get(&who.id)).is_none_or(|last| last.elapsed() >= poke::PAUSE);
+				if is_allowed {
+					self.sent_pokes.insert(who.id, Instant::now());
+					net.send(Command::Poke { who, text });
+				} else {
+					self.show_toast(t!("poke.too_soon", name => who.name).into_owned(), net);
+				}
+			}
+			Action::Moderate { guild, who, what } => net.send(Command::Moderate { guild, who, what }),
+
+			Action::MarkChannelRead(channel) => {
+				if let Some(message) = store.mark_read(channel) {
+					net.send(Command::Ack { channel, message });
+					self.close_notification(channel, net);
+				}
+			}
+			Action::Invite(channel, invite, to) => net.send(Command::Invite { channel, invite, to }),
+			Action::NotifyAbout(channel, what) => {
+				if let Some(channel) = store.channel(channel) {
+					let mut level = store.notification_level(channel);
+					level.message_notifications = what;
+					let levels = store.notification_levels_with(channel, level);
+					net.send(Command::SetNotifications(channel.guild_id, levels));
+				}
+			}
+			Action::NotifyAboutThread(thread, flags) => net.send(Command::SetThreadNotifications {
+				thread,
+				flags: Some(flags),
+				quiet: None,
+			}),
+			Action::MuteChannel(channel, quiet) => {
+				let Some(channel) = store.channel(channel) else { return };
+				if channel.is_thread() {
+					let (thread, quiet) = (channel.id, Some(quiet));
+					let flags = None;
+					net.send(Command::SetThreadNotifications { thread, flags, quiet });
+				} else {
+					let mut level = store.notification_level(channel);
+					level.mute(quiet);
+					let levels = store.notification_levels_with(channel, level);
+					net.send(Command::SetNotifications(channel.guild_id, levels));
+				}
+			}
+			Action::SetOverwrite(channel, overwrite) => net.send(Command::SetOverwrite(channel, overwrite)),
+			Action::EditChannel(channel) => {
+				self.editor = store.channel(channel).map(edit_channel::Editor::new);
+			}
+			Action::ChangeEditor(editor) => self.editor = Some(editor),
+			Action::CloseEditor => self.editor = None,
+			Action::ChangeChannel(channel, changes) => net.send(Command::ChangeChannel(channel, changes)),
+			Action::DeleteChannel(channel) => net.send(Command::DeleteChannel(channel)),
+			Action::ShowDetails(channel) => {
+				self.open_channel(channel, store, ui);
+				self.close_search(net);
+				self.threads = None;
+				self.show_details = true;
+			}
+			Action::ToggleDetails => {
+				// Behind one of the others, they weren't visible.
+				let was_shown = self.show_details && self.search.is_none() && self.threads.is_none();
+				self.close_search(net);
+				self.threads = None;
+				self.show_details = !was_shown;
+			}
+			Action::CloseDetails => {
+				self.show_details = false;
+				if (self.channel.and_then(|id| store.channel(id))).is_some_and(Channel::is_voice) {
+					// The messages would be in the same place.
+					self.show_voice_chat(false, net);
 				}
 			}
 			Action::OpenDm(user) => match store.dm_with(user) {
@@ -1348,6 +1588,7 @@ impl ChatState {
 				title: t!("settings.test_title").into_owned(),
 				body: t!("settings.test_body").into_owned(),
 				is_call: false,
+				is_urgent: false,
 				has_sound: self.settings.notifications.sound,
 			})),
 
@@ -1592,8 +1833,11 @@ impl ChatState {
 					.channel
 					.and_then(|id| store.channel(id))
 					.is_some_and(Channel::is_voice);
-				let is_hidden =
-					self.search.is_some() || self.threads.is_some() || (is_voice && settings.show_voice_chat);
+				let is_hidden = self.search.is_some()
+					|| self.threads.is_some()
+					|| self.show_details
+					|| (is_voice && settings.show_voice_chat);
+				self.show_details = false;
 				if is_voice {
 					self.show_voice_chat(false, net);
 				}
@@ -1662,6 +1906,7 @@ impl ChatState {
 		if show {
 			self.close_search(net);
 			self.threads = None;
+			self.show_details = false;
 		}
 		let mut settings = self.settings.clone();
 		settings.show_voice_chat = show;

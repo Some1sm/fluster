@@ -296,6 +296,12 @@ pub fn describe(message: &Message, names: &impl Names) -> String {
 	}
 }
 
+/// All of a text without its markup.
+pub fn plain(content: &str, names: &impl Names) -> String {
+	let (text, _) = hide_spoilers(content, false);
+	format::read(&replace_tags(&text, names)).0
+}
+
 /// The beginning of a text in one line, for places that only have room for that.
 pub fn preview(content: &str, names: &impl Names) -> String {
 	let (text, _) = hide_spoilers(content, false);

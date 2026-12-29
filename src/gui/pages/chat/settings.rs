@@ -45,8 +45,8 @@ use crate::{
 	},
 	net::{desktop::DesktopKeys, types::Status},
 	settings::{
-		Codec, KeyAction, MAX_BITRATE, MAX_NOISE_STRENGTH, MAX_VOLUME, MAX_ZOOM, MIN_BITRATE, MIN_ZOOM, NoiseFilter,
-		Settings, SharedSound, SoundSettings, VoiceMode,
+		Codec, KeyAction, MAX_BITRATE, MAX_NOISE_STRENGTH, MAX_TALK_RELEASE, MAX_VOLUME, MAX_ZOOM, MIN_BITRATE,
+		MIN_ZOOM, NoiseFilter, Settings, SharedSound, SoundSettings, VoiceMode,
 	},
 	voice::{CameraTest, Devices, Ringtone, SoundTest, StreamId, TestPhase},
 };
@@ -658,7 +658,10 @@ impl Content<'_> {
 			.collect();
 		let (automatic, chosen) = (t!("settings.default_device"), sound.microphone.as_deref());
 		if let Some(id) = self.picker(ui, wk!(), Picker::Microphone, &automatic, &choices, chosen) {
-			self.change(|settings| settings.sound.microphone = id);
+			self.change(|settings| settings.use_microphone(id));
+		}
+		if !choices.is_empty() {
+			self.note(ui, wk!(), &t!("settings.each_device"), theme.text_tertiary);
 		}
 		let label = t!("settings.microphone_volume");
 		let volume = self.volume(ui, wk!(), &label, sound.microphone_volume);
@@ -674,7 +677,7 @@ impl Content<'_> {
 			.collect();
 		let chosen = sound.speakers.as_deref();
 		if let Some(id) = self.picker(ui, wk!(), Picker::Speakers, &automatic, &choices, chosen) {
-			self.change(|settings| settings.sound.speakers = id);
+			self.change(|settings| settings.use_speakers(id));
 		}
 		let volume = self.volume(ui, wk!(), &t!("settings.speaker_volume"), sound.speaker_volume);
 		self.change(|settings| settings.sound.speaker_volume = volume);
@@ -754,6 +757,13 @@ impl Content<'_> {
 			if !has_key && !is_choosing {
 				self.note(ui, wk!(), &t!("settings.no_key"), self.theme().text_warning);
 			}
+			let show = |time| match time {
+				0 => t!("settings.release_at_once").into_owned(),
+				_ => format!("{time} ms"),
+			};
+			let (name, range) = (t!("settings.release"), (0, MAX_TALK_RELEASE));
+			let release = self.number(ui, wk!(), &name, sound.talk_release, range, 50, show);
+			self.change(|settings| settings.sound.talk_release = release);
 			self.keys_everywhere(ui, wk!());
 			if self.is_desktop_ready() {
 				let text = match self.view.chat.desktop_key_name(KeyAction::Talk) {
@@ -1190,6 +1200,9 @@ impl Content<'_> {
 		let (name, about) = (t!("settings.call_sounds"), t!("settings.call_sounds_about"));
 		let is_on = self.switch(ui, wk!(), &name, &about, chosen.call_sounds);
 		self.change(|settings| settings.notifications.call_sounds = is_on);
+		let (name, about) = (t!("settings.pokes"), t!("settings.pokes_about"));
+		let is_on = self.switch(ui, wk!(), &name, &about, chosen.pokes);
+		self.change(|settings| settings.notifications.pokes = is_on);
 		self.divider(ui, wk!());
 		let label = t!("settings.test_notification");
 		self.button(ui, wk!(), PhosphorIcon::Bell, &label, Action::TestNotification);

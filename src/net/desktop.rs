@@ -42,6 +42,8 @@ pub struct Notification {
 	pub title: String,
 	pub body: String,
 	pub is_call: bool,
+	/// It stays there until someone looks at it.
+	pub is_urgent: bool,
 	pub has_sound: bool,
 }
 
@@ -253,6 +255,7 @@ mod linux {
 				title,
 				body,
 				is_call,
+				is_urgent,
 				has_sound,
 			} = notification;
 			let server = self.server.get_or_try_init(|| self.connect()).await?;
@@ -277,8 +280,8 @@ mod linux {
 					Value::from(if is_call { "call.incoming" } else { "im.received" }),
 				),
 			]);
-			if is_call {
-				// It stays there while it rings.
+			if is_call || is_urgent {
+				// It stays there until someone does something about it.
 				hints.insert("urgency", Value::from(2_u8));
 			}
 			match has_sound {
@@ -287,7 +290,7 @@ mod linux {
 			};
 
 			let previous = self.shown.lock().unwrap().get(&channel).copied().unwrap_or(0);
-			let timeout = if is_call { 0 } else { -1 };
+			let timeout = if is_call || is_urgent { 0 } else { -1 };
 			let id = (server.proxy)
 				.notify("Fluster", previous, "fluster", &title, &body, &actions, hints, timeout)
 				.await?;

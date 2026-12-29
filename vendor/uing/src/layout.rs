@@ -1177,7 +1177,7 @@ mod tests {
 	use crate::EmptyPlatformInteractions;
 	use crate::prelude::{FILL, HUG_ROUND};
 	use crate::wk;
-	use crate::{UiContext, WidgetRect};
+	use crate::{UiContext, Widget, WidgetFlags as Wf, WidgetRect};
 
 	#[test]
 	fn ui_layout_first_computation_nested_fills() {
@@ -1294,5 +1294,31 @@ mod tests {
 			ui.widgets[below.id()].solved_rect(),
 			WidgetRect::xywh(0.0, 90.0, 10.0, 10.0)
 		);
+	}
+
+	#[test]
+	fn ui_lists_of_widgets_end_after_a_new_order() {
+		let mut ui = UiContext::new(Box::new(EmptyPlatformInteractions), 1.0, vec2(100.0, 100.0));
+
+		// The one that was first comes last in the next frame, like when a menu goes away and another one opens.
+		for order in [[0, 1, 2], [2, 1, 0], [1, 0, 2]] {
+			ui.start_frame();
+			let column = ui.build_widget(wk!()).size_fill().flex_col(0.0).build();
+			let mut ids = Vec::new();
+			for i in order {
+				let flags = Wf::FOCUSABLE | Wf::DRAW_TEXT | Wf::SELECTABLE;
+				let child = ui.build_widget(wk!(i)).flags(flags).size_fixed(10.0, 10.0).build();
+				ui.add_child(column, child);
+				ids.push(child.id());
+			}
+			ui.solve_layout(1.0);
+			ui.react();
+
+			for next in [|w: &Widget| w.focus_next, |w: &Widget| w.selectable_text_next] {
+				let list = std::iter::successors(Some(ids[0]), |id| next(&ui.widgets[*id]));
+				assert_eq!(list.take(10).collect::<Vec<_>>(), ids);
+			}
+			ui.end_frame();
+		}
 	}
 }

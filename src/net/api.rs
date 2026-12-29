@@ -19,16 +19,20 @@
 
 //! The HTTP side of the Fluxer API.
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use reqwest::{Method, StatusCode, header};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
-	Friendship,
+	ChannelChanges, Friendship, Invite, Moderation,
 	altcha::{self, AltchaError},
-	types::{Channel, Discovery, Id, Message, Status, ThreadList, channel_type, parse_list, relationship},
+	new_nonce,
+	types::{
+		Channel, Discovery, Id, Message, NotificationLevel, Overwrite, Quiet, Status, ThreadList, channel_type,
+		parse_list, relationship,
+	},
 	upload::{self, Progress, Upload},
 };
 use crate::{
@@ -562,6 +566,111 @@ impl Api {
 		Ok(())
 	}
 
+	/// Returns the code of the new link.
+	pub async fn create_invite(&self, channel: Id, invite: Invite) -> Result<String, ApiError> {
+		// 0 means that there's no end.
+		let body = json!({
+			"max_age": invite.lasts.map_or(0, |time| time.as_secs()), "max_uses": u32::from(invite.is_for_one),
+			// Otherwise, the server could give us an old one that is just like it.
+			"unique": invite.is_for_one, "temporary": false,
+		});
+		let path = format!("/channels/{channel}/invites");
+		let invite = self.request(Method::POST, &path, Some(&body), None).await?;
+		(invite["code"].as_str().map(str::to_owned)).ok_or(ApiError::Address("The server didn't send the new link."))
+	}
+
+	/// Send a private message, without showing it here first.
+	pub async fn write_to(&self, user: Id, text: &str) -> Result<(), ApiError> {
+		let channel = self.open_dm(user).await?.id;
+		let nothing = Progress::new(&[], |_| {});
+		self.send_message(channel, text, None, &new_nonce(), &[], nothing)
+			.await?;
+		Ok(())
+	}
+
+	pub async fn moderate(&self, guild: Id, user: Id, what: &Moderation) -> Result<(), ApiError> {
+		let member = format!("/guilds/{guild}/members/{user}");
+		let (method, path, body) = match what {
+			Moderation::Role(role, true) => (Method::PUT, format!("{member}/roles/{role}"), None),
+			Moderation::Role(role, false) => (Method::DELETE, format!("{member}/roles/{role}"), None),
+			Moderation::Timeout(time) => {
+				let until = time.map(|time| jiff::Timestamp::now() + time);
+				(
+					Method::PATCH,
+					member,
+					Some(json!({"communication_disabled_until": until})),
+				)
+			}
+			Moderation::Mute(is_mute) => (Method::PATCH, member, Some(json!({"mute": is_mute}))),
+			Moderation::Deafen(is_deaf) => (Method::PATCH, member, Some(json!({"deaf": is_deaf}))),
+			Moderation::Move(channel) => (Method::PATCH, member, Some(json!({"channel_id": channel}))),
+			Moderation::Kick => (Method::DELETE, member, None),
+			// What they wrote stays there.
+			Moderation::Ban => {
+				let path = format!("/guilds/{guild}/bans/{user}");
+				(Method::PUT, path, Some(json!({"delete_message_days": 0})))
+			}
+		};
+		self.request(method, &path, body.as_ref(), None).await?;
+		Ok(())
+	}
+
+	pub async fn change_channel(&self, channel: Id, changes: &ChannelChanges) -> Result<(), ApiError> {
+		let body = json!(changes);
+		(self.request(Method::PATCH, &format!("/channels/{channel}"), Some(&body), None)).await?;
+		Ok(())
+	}
+
+	pub async fn delete_channel(&self, channel: Id) -> Result<(), ApiError> {
+		(self.request(Method::DELETE, &format!("/channels/{channel}"), None, None)).await?;
+		Ok(())
+	}
+
+	pub async fn set_overwrite(&self, channel: Id, overwrite: &Overwrite) -> Result<(), ApiError> {
+		let Overwrite { id, kind, allow, deny } = overwrite;
+		let path = format!("/channels/{channel}/permissions/{id}");
+		if (*allow, *deny) == (0, 0) {
+			self.request(Method::DELETE, &path, None, None).await?;
+		} else {
+			let body = json!({"type": kind, "allow": allow.to_string(), "deny": deny.to_string()});
+			self.request(Method::PUT, &path, Some(&body), None).await?;
+		}
+		Ok(())
+	}
+
+	pub async fn set_notifications(
+		&self,
+		guild: Option<Id>,
+		levels: &HashMap<Id, NotificationLevel>,
+	) -> Result<(), ApiError> {
+		let path = match guild {
+			Some(guild) => format!("/users/@me/guilds/{guild}/settings"),
+			None => "/users/@me/guilds/@me/settings".to_owned(),
+		};
+		let body = json!({"channel_overrides": levels});
+		self.request(Method::PATCH, &path, Some(&body), None).await?;
+		Ok(())
+	}
+
+	pub async fn set_thread_notifications(
+		&self,
+		thread: Id,
+		flags: Option<u32>,
+		quiet: Option<Quiet>,
+	) -> Result<(), ApiError> {
+		let mut body = json!({});
+		if let Some(flags) = flags {
+			body["flags"] = json!(flags);
+		}
+		if let Some(quiet) = quiet {
+			body["muted"] = json!(quiet.is_on());
+			body["mute_config"] = json!(quiet.config());
+		}
+		let path = format!("/channels/{thread}/thread-members/@me/settings");
+		self.request(Method::PATCH, &path, Some(&body), None).await?;
+		Ok(())
+	}
+
 	/// The bots that belong to this account. Applications without a bot are left out.
 	pub async fn bots(&self) -> Result<Vec<Bot>, ApiError> {
 		let applications = (self.request(Method::GET, "/oauth2/applications/@me", None, None)).await?;
@@ -626,13 +735,6 @@ impl Api {
 			.request(Method::GET, &format!("/guilds/{guild}/channels"), None, None)
 			.await?;
 		Ok(serde_json::from_value(channels)?)
-	}
-
-	#[cfg(test)]
-	pub async fn create_invite(&self, channel: Id) -> Result<String, ApiError> {
-		let path = format!("/channels/{channel}/invites");
-		let invite = self.request(Method::POST, &path, Some(&json!({})), None).await?;
-		Ok(invite["code"].as_str().unwrap_or_default().to_owned())
 	}
 
 	/// Images are public, so the token stays out of these requests.

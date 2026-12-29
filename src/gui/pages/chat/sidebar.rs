@@ -32,6 +32,8 @@ use winit::window::CursorIcon;
 
 use super::{
 	Action, Connection, Section, View,
+	details::channel_icon,
+	menu::About,
 	settings::{status_color, status_name},
 	voice,
 };
@@ -337,6 +339,7 @@ fn channel_row(view: &View, ui: &mut UiContext, channel: &Channel) -> WidgetReac
 	if channel.kind == channel_type::GUILD_CATEGORY {
 		let row = (ui.build_widget(key))
 			.size_wh(FILL, HUG_ROUND)
+			.clickable()
 			.pad_trbl(SPACING_4, SPACING_2, SPACING_1, SPACING_2)
 			.clip_content()
 			.build();
@@ -345,6 +348,7 @@ fn channel_row(view: &View, ui: &mut UiContext, channel: &Channel) -> WidgetReac
 			.font_weight(FontWeight::SEMI_BOLD);
 		let text = ui.label(wk!([key]), &name, &tp).not_selectable().build();
 		ui.add_child(row, text);
+		view.offer_menu_about(ui, &row, About::Channel(channel.id));
 		return row;
 	}
 
@@ -363,14 +367,6 @@ fn channel_row(view: &View, ui: &mut UiContext, channel: &Channel) -> WidgetReac
 			_ if is_unread || row.hovered() => theme.text_primary,
 			_ => theme.text_tertiary,
 		};
-		let icon = match channel.kind {
-			channel_type::GUILD_VOICE | channel_type::GUILD_STAGE_VOICE => PhosphorIcon::SpeakerHigh,
-			channel_type::GUILD_ANNOUNCEMENT => PhosphorIcon::Megaphone,
-			channel_type::GUILD_LINK => PhosphorIcon::Browser,
-			_ if is_thread || channel.is_forum() => PhosphorIcon::Chats,
-			_ => PhosphorIcon::Hash,
-		};
-
 		let label = ui
 			.build_widget(wk!([key]))
 			.size_hug_round()
@@ -382,7 +378,9 @@ fn channel_row(view: &View, ui: &mut UiContext, channel: &Channel) -> WidgetReac
 				true => (15.0, FONT_SIZE_SM),
 				false => (18.0, FONT_SIZE_MD),
 			};
-			let icon = phosphor_icon(ui, wk!([key]), icon, icon_size, color).center().build();
+			let icon = phosphor_icon(ui, wk!([key]), channel_icon(channel), icon_size, color)
+				.center()
+				.build();
 			ui.add_child(label, icon);
 
 			let weight = if is_unread {
@@ -414,6 +412,7 @@ fn channel_row(view: &View, ui: &mut UiContext, channel: &Channel) -> WidgetReac
 			_ => Action::Toast(t!("chat.kind_unsupported").into_owned()),
 		});
 	}
+	view.offer_menu_about(ui, &row, About::Channel(channel.id));
 	row
 }
 
@@ -432,8 +431,9 @@ fn dm_row(view: &View, ui: &mut UiContext, channel: &Channel) -> WidgetReaction 
 	if row.l_clicked() {
 		view.act(Action::OpenChannel(channel.id));
 	}
-	if person != channel.id {
-		view.offer_menu(ui, &row, person);
+	match person == channel.id {
+		true => view.offer_menu_about(ui, &row, About::Channel(channel.id)),
+		false => view.offer_menu(ui, &row, person),
 	}
 	row
 }

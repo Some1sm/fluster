@@ -284,13 +284,12 @@ struct Gate {
 impl Gate {
 	/// Pauses between words are shorter than this.
 	const VOICE_HOLD: u32 = 35;
-	/// People let go of the key while they still say the last word.
-	const KEY_HOLD: u32 = 20;
 
 	/// Whether it's sent, and whether someone speaks.
 	fn step(&mut self, probability: f32, level: f32, settings: &SoundSettings, is_held: bool) -> (bool, bool) {
 		self.key_left = match is_held {
-			true => Self::KEY_HOLD,
+			// People let go of the key while they still say the last word. One is for the block that comes right now.
+			true => settings.talk_release / 10 + 1,
 			false => self.key_left.saturating_sub(1),
 		};
 
@@ -834,11 +833,21 @@ mod tests {
 		};
 		let is_held = |block| (100..200).contains(&block);
 		let (output, heard) = run(&settings, &talk, is_held);
-		let hold = Gate::KEY_HOLD as usize;
-		assert_eq!(open_at(&heard), [(100, 199 + hold)]);
+		let hold = settings.talk_release as usize / 10;
+		assert_eq!(open_at(&heard), [(100, 200 + hold)]);
 		assert!(output[..100 * BLOCK].iter().all(|sample| *sample == 0));
 		assert!(volume(&output[101 * BLOCK..198 * BLOCK]) > -30.0);
-		assert!(output[(200 + hold) * BLOCK..].iter().all(|sample| *sample == 0));
+		assert!(output[(201 + hold) * BLOCK..].iter().all(|sample| *sample == 0));
+
+		// It can also end at once, or much later.
+		for talk_release in [0, 500] {
+			let settings = SoundSettings {
+				talk_release,
+				..settings.clone()
+			};
+			let (_, heard) = run(&settings, &talk, is_held);
+			assert_eq!(open_at(&heard), [(100, 200 + talk_release as usize / 10)]);
+		}
 
 		// Together with voice activation, holding the key isn't enough.
 		let settings = SoundSettings {
@@ -847,7 +856,7 @@ mod tests {
 		};
 		let half = [vec![0; 150 * BLOCK], voice(150)].concat();
 		let (start, end) = open_at(&run(&settings, &half, is_held).1)[0];
-		assert!((150..165).contains(&start) && end == 199 + hold, "{start} {end}");
+		assert!((150..165).contains(&start) && end == 200 + hold, "{start} {end}");
 	}
 
 	#[test]

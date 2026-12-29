@@ -294,7 +294,7 @@ impl Mixer {
 	}
 }
 
-/// The sound of an incoming call, until it's dropped.
+/// A sound that isn't part of a call, until it's dropped.
 pub struct Ringtone {
 	_stream: Stream,
 }
@@ -305,13 +305,24 @@ impl Ringtone {
 	/// After this time, it was heard once.
 	pub const ONCE: Duration = Duration::from_millis(1500);
 
+	/// Someone calls us.
 	pub fn start(settings: &SoundSettings) -> Result<Self, String> {
+		Self::play(settings, ring, Self::PERIOD * RATE)
+	}
+
+	/// Someone pokes us. It's only heard once.
+	pub fn poke(settings: &SoundSettings) -> Result<Self, String> {
+		Self::play(settings, poke, u32::MAX)
+	}
+
+	/// The tune gets the time in seconds. It starts over after this many samples.
+	fn play(settings: &SoundSettings, tune: fn(f32) -> f32, period: u32) -> Result<Self, String> {
 		let mut position = 0;
 		let volume = gain(settings.speaker_volume);
 		let stream = play(settings.speakers.as_deref(), move |block| {
 			for frame in block {
-				let sample = volume * ring(position as f32 / RATE as f32);
-				position = (position + 1) % (Self::PERIOD * RATE);
+				let sample = volume * tune(position as f32 / RATE as f32);
+				position = (position + 1) % period;
 				*frame = [sample, sample];
 			}
 		})?;
@@ -370,6 +381,12 @@ impl Chimes {
 fn ring(time: f32) -> f32 {
 	const NOTES: [f32; 4] = [659.3, 880.0, 659.3, 880.0];
 	play_notes(&NOTES, 0.22, time).unwrap_or_default()
+}
+
+/// Twice up, quick and high, so that nobody takes it for something else.
+fn poke(time: f32) -> f32 {
+	const NOTES: [f32; 7] = [1046.5, 1318.5, 1568.0, 0.0, 1046.5, 1318.5, 1568.0];
+	1.6 * play_notes(&NOTES, 0.1, time).unwrap_or_default()
 }
 
 /// Notes that fade out, one after another. Nothing means that they are over. The times are in seconds.

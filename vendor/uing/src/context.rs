@@ -462,6 +462,8 @@ impl UiContext {
 
 				if let Some(prev_focus_last) = self.focus_last.replace(wid) {
 					widgets[wid].focus_prev = Some(prev_focus_last);
+					// It can still have the one from the last frame, and then the list would go in circles.
+					widgets[wid].focus_next = None;
 					widgets[prev_focus_last].focus_next = Some(wid);
 				} else {
 					let widget = &mut widgets[wid];
@@ -481,6 +483,7 @@ impl UiContext {
 
 				if let Some(prev_focus_last) = self.selectable_text_last.replace(wid) {
 					widgets[wid].selectable_text_prev = Some(prev_focus_last);
+					widgets[wid].selectable_text_next = None;
 					widgets[prev_focus_last].selectable_text_next = Some(wid);
 				} else {
 					let widget = &mut widgets[wid];

@@ -571,6 +571,15 @@ impl SceneState {
 			self.settle_frames = SETTLE_FRAMES;
 			return true;
 		}
+		if chat.editor.is_some() && key_event.logical_key == Key::Named(NamedKey::Escape) {
+			chat.editor = None;
+			self.settle_frames = SETTLE_FRAMES;
+			return true;
+		}
+		if chat.has_menu_input() && is_enter {
+			chat.submit_menu = !key_event.repeat;
+			return true;
+		}
 		if chat.menu.is_some() && key_event.logical_key == Key::Named(NamedKey::Escape) {
 			chat.menu = None;
 			self.settle_frames = SETTLE_FRAMES;
@@ -816,7 +825,8 @@ impl SceneState {
 			Event::OldThreads { parent, result } => self.chat.on_old_threads(parent, result, &mut self.store),
 			Event::InviteAccepted => self.chat.joined_community(&self.net),
 			Event::Image { url, image } => self.images.add(ui, renderer, url, image),
-			Event::Error(message) => self.chat.show_toast(message, &self.net),
+			Event::InviteReady(code) => self.chat.on_invite(&code, &self.net, ui),
+			Event::Error(message) | Event::Done(message) => self.chat.show_toast(message, &self.net),
 			Event::Tick => {}
 		}
 	}

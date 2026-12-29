@@ -242,6 +242,14 @@ pub fn header(view: &View, ui: &mut UiContext, channel: &Channel) -> WidgetReact
 			};
 			tool(ui, wk!(), PhosphorIcon::MagnifyingGlass, idle, action);
 		}
+		if channel.guild_id.is_some() {
+			let style = if view.shows_details() {
+				ButtonStyle::Secondary
+			} else {
+				idle
+			};
+			tool(ui, wk!(), PhosphorIcon::Info, style, Action::ToggleDetails);
+		}
 		if channel.guild_id.is_some() && !channel.is_thread() {
 			tool(ui, wk!(), PhosphorIcon::Users, idle, Action::ToggleMembers);
 		}

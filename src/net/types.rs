@@ -22,7 +22,7 @@
 //! Everything here is lenient on purpose: servers of different versions add and
 //! drop fields all the time, and one odd field must not make a channel unreadable.
 
-use std::{collections::HashMap, fmt};
+use std::{collections::HashMap, fmt, time::Duration};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::DeserializeOwned};
 use serde_json::Value;
@@ -68,6 +68,14 @@ impl<'de> Deserialize<'de> for Id {
 /// `null` counts as the default value, like a missing field does.
 fn nullable<'de, D: Deserializer<'de>, T: Default + Deserialize<'de>>(d: D) -> Result<T, D::Error> {
 	Ok(Option::deserialize(d)?.unwrap_or_default())
+}
+
+/// Permissions are more bits than some languages have in a number, so they come as text.
+fn bits<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+	Ok(match Value::deserialize(d)? {
+		Value::String(text) => text.parse().unwrap_or_default(),
+		value => value.as_u64().unwrap_or_default(),
+	})
 }
 
 /// Read a list, and skip the items that can't be read instead of losing the whole list.
@@ -154,6 +162,15 @@ pub struct Member {
 	pub nick: Option<String>,
 	#[serde(default, deserialize_with = "nullable")]
 	pub roles: Vec<Id>,
+	/// They can't say anything before this.
+	#[serde(default)]
+	pub communication_disabled_until: Option<jiff::Timestamp>,
+}
+
+impl Member {
+	pub fn is_timed_out(&self) -> bool {
+		(self.communication_disabled_until).is_some_and(|until| until > jiff::Timestamp::now())
+	}
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -165,6 +182,68 @@ pub struct Role {
 	pub color: u32,
 	#[serde(default, deserialize_with = "nullable")]
 	pub position: i32,
+	/// See [`permission`].
+	#[serde(default, deserialize_with = "bits")]
+	pub permissions: u64,
+}
+
+/// What people can be allowed to do. Each one is a bit.
+pub mod permission {
+	pub const CREATE_INVITE: u64 = 1;
+	pub const KICK_MEMBERS: u64 = 1 << 1;
+	pub const BAN_MEMBERS: u64 = 1 << 2;
+	pub const ADMINISTRATOR: u64 = 1 << 3;
+	pub const MANAGE_CHANNELS: u64 = 1 << 4;
+	pub const ADD_REACTIONS: u64 = 1 << 6;
+	pub const STREAM: u64 = 1 << 9;
+	pub const VIEW_CHANNEL: u64 = 1 << 10;
+	pub const SEND_MESSAGES: u64 = 1 << 11;
+	pub const ATTACH_FILES: u64 = 1 << 15;
+	pub const READ_HISTORY: u64 = 1 << 16;
+	pub const CONNECT: u64 = 1 << 20;
+	pub const SPEAK: u64 = 1 << 21;
+	pub const MUTE_MEMBERS: u64 = 1 << 22;
+	pub const DEAFEN_MEMBERS: u64 = 1 << 23;
+	pub const MOVE_MEMBERS: u64 = 1 << 24;
+	pub const MANAGE_ROLES: u64 = 1 << 28;
+	pub const MODERATE_MEMBERS: u64 = 1 << 40;
+}
+
+/// What is different in one channel, for a role or for one person.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+pub struct Overwrite {
+	pub id: Id,
+	/// One of these two.
+	#[serde(rename = "type", default, deserialize_with = "nullable")]
+	pub kind: u32,
+	#[serde(default, deserialize_with = "bits")]
+	pub allow: u64,
+	#[serde(default, deserialize_with = "bits")]
+	pub deny: u64,
+}
+
+impl Overwrite {
+	pub const ROLE: u32 = 0;
+	pub const MEMBER: u32 = 1;
+
+	/// Whether it allows or denies something. Nothing means that it doesn't say.
+	pub fn get(&self, permission: u64) -> Option<bool> {
+		match () {
+			_ if self.allow & permission != 0 => Some(true),
+			_ if self.deny & permission != 0 => Some(false),
+			_ => None,
+		}
+	}
+
+	pub fn set(&mut self, permission: u64, is_allowed: Option<bool>) {
+		self.allow &= !permission;
+		self.deny &= !permission;
+		match is_allowed {
+			Some(true) => self.allow |= permission,
+			Some(false) => self.deny |= permission,
+			None => {}
+		}
+	}
 }
 
 pub mod channel_type {
@@ -206,6 +285,15 @@ pub struct Channel {
 	pub last_message_id: Option<Id>,
 	#[serde(default, deserialize_with = "lenient")]
 	pub recipients: Vec<User>,
+	#[serde(default, deserialize_with = "lenient")]
+	pub permission_overwrites: Vec<Overwrite>,
+
+	/// Of voice, in bits per second.
+	#[serde(default)]
+	pub bitrate: Option<u32>,
+	/// How many people can be in there. With 0, it doesn't matter.
+	#[serde(default, deserialize_with = "nullable")]
+	pub user_limit: u32,
 
 	/// Only threads have these three.
 	#[serde(default)]
@@ -256,6 +344,10 @@ pub mod thread_flags {
 impl ThreadMember {
 	pub fn is_muted(&self) -> bool {
 		is_muted(self.muted, self.mute_config.as_ref())
+	}
+
+	pub fn muted_until(&self) -> Option<jiff::Timestamp> {
+		self.mute_config.as_ref()?.end_time
 	}
 
 	/// One of [`notify_about`], or [`None`] for mentions.
@@ -318,6 +410,9 @@ pub struct GuildProperties {
 	pub name: String,
 	#[serde(default)]
 	pub icon: Option<String>,
+	/// They can do everything.
+	#[serde(default)]
+	pub owner_id: Option<Id>,
 	/// What members are notified about if they didn't choose anything. One of [`notify_about`].
 	#[serde(default, deserialize_with = "nullable")]
 	pub default_message_notifications: u32,
@@ -509,6 +604,7 @@ pub struct GuildFolder {
 
 pub mod notify_about {
 	pub const EVERYTHING: u32 = 0;
+	pub const ONLY_MENTIONS: u32 = 1;
 	pub const NOTHING: u32 = 2;
 	/// Whatever applies to what this is a part of.
 	pub const INHERIT: u32 = 3;
@@ -534,7 +630,7 @@ pub struct GuildSettings {
 	pub channel_overrides: HashMap<Id, NotificationLevel>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NotificationLevel {
 	#[serde(default = "inherit")]
 	pub message_notifications: u32,
@@ -542,17 +638,72 @@ pub struct NotificationLevel {
 	muted: bool,
 	#[serde(default)]
 	mute_config: Option<MuteConfig>,
+	/// The rest isn't used here. The server forgets it if it isn't sent back.
+	#[serde(default, deserialize_with = "nullable")]
+	collapsed: bool,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	unread_badges: Option<u32>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	flags: Option<u32>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-struct MuteConfig {
+impl Default for NotificationLevel {
+	fn default() -> Self {
+		Self {
+			message_notifications: notify_about::INHERIT,
+			muted: false,
+			mute_config: None,
+			collapsed: false,
+			unread_badges: None,
+			flags: None,
+		}
+	}
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MuteConfig {
 	#[serde(default)]
 	end_time: Option<jiff::Timestamp>,
+	/// How long it was going to be, in seconds. The website shows it, and has -1 for things without an end.
+	#[serde(default, deserialize_with = "nullable")]
+	selected_time_window: i64,
+}
+
+/// For how long something should stay quiet.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Quiet {
+	No,
+	For(Duration),
+	Always,
+}
+
+impl Quiet {
+	pub fn is_on(self) -> bool {
+		self != Self::No
+	}
+
+	pub fn config(self) -> Option<MuteConfig> {
+		let Self::For(time) = self else { return None };
+		Some(MuteConfig {
+			end_time: Some(jiff::Timestamp::now() + time),
+			selected_time_window: time.as_secs() as i64,
+		})
+	}
 }
 
 impl NotificationLevel {
 	pub fn is_muted(&self) -> bool {
 		is_muted(self.muted, self.mute_config.as_ref())
+	}
+
+	pub fn mute(&mut self, quiet: Quiet) {
+		self.muted = quiet.is_on();
+		self.mute_config = quiet.config();
+	}
+
+	/// When it stops being quiet. Nothing if that isn't known.
+	pub fn muted_until(&self) -> Option<jiff::Timestamp> {
+		self.mute_config.as_ref()?.end_time
 	}
 }
 

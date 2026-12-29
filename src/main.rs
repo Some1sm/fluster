@@ -39,6 +39,7 @@ mod bots;
 mod call;
 mod gui;
 mod net;
+mod poke;
 mod session;
 mod settings;
 mod store;

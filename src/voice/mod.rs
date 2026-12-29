@@ -603,6 +603,7 @@ impl Call {
 		}
 		self.people.lock().unwrap().clone_from(&settings.people);
 		self.settings = settings;
+		self.subscribe();
 		if let Some(mut audio) = self.audio.take() {
 			audio.change(&self.settings.sound);
 			self.report_problems(&audio);
@@ -820,6 +821,10 @@ impl Call {
 				connection: connection_of(&participant.identity()),
 				is_screen: true,
 			}),
+			TrackSource::Camera => {
+				let user = user_of(&participant.identity());
+				!user.is_some_and(|user| self.settings.person(user).is_hidden)
+			}
 			_ => true,
 		}
 	}

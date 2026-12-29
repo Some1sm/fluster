@@ -35,7 +35,17 @@ small changes, are in [vendor](vendor). Each one has a Readme.md that says what 
 - **Formatting**: select text and choose code, bold, italic and more, see [below](#formatting).
 - **Who is there**: the members of a community, next to the chat. The button at the top right hides them.
 - **A right click on someone**, anywhere: make their voice or their shared screen louder or quieter, mute them only for
-  yourself, write to them, send or answer a friend request, or block them.
+  yourself, hide their camera, write to them, send or answer a friend request, or block them. With the permission for it,
+  also: move them to another channel, mute or deafen them for everyone, take them out of the call, time out, kick, ban, and
+  change their roles and what they may do in a channel.
+- **Poke** someone, also with a right click. They get a direct message that starts with `🔔 **[POKE]**`. Fluster plays a loud
+  sound for it and keeps it on the screen, and other clients just show the message. You can poke the same person every 10
+  seconds, and pokes can be turned off in the settings.
+- **A right click on a channel**: details, invite people with a link (for one person or for everyone, for a day, a week or
+  forever) or by sending it to a friend, notifications (all messages, only mentions, nothing, or muted for a while), copy
+  the link, and edit, permissions per role and delete if you may. Threads can be joined, left and muted there.
+- **Details of a channel**, next to it: the topic, who is in the call, the voice quality and more. In voice channels,
+  details and chat are two tabs in the same place.
 - **Voice and video**: voice channels, and calls in direct messages and groups with ringing. With your camera,
   screen sharing with sound, and watching what others share, also in fullscreen, all end-to-end encrypted if the server wants that.
 - **Sending files**: with the paperclip, by pasting files or a picture, or by dropping them on the window.
@@ -60,8 +70,8 @@ small changes, are in [vendor](vendor). Each one has a Readme.md that says what 
 - Stages. In forums you can read posts and answer them, but new posts have to be made on the website.
 - Private threads can't be made, older private ones aren't listed, and there's no list of who is in a thread.
 - Headings and lists are shown as they were typed. Custom emoji are shown by their name.
-- Making an account, and changing your name, picture, password or what a community notifies you about, happen on
-  the website.
+- Making an account, changing your name, picture or password, and making channels and roles happen on the website.
+- Invites can't be tied to a role, because Fluxer's servers don't have that.
 
 Calls:
 
@@ -80,7 +90,6 @@ Calls:
 Files and notifications:
 
 - Notifications only come while Fluster runs. There is no tray icon, so closing the window ends it.
-- Dropping files only works on X11. On Wayland, paste them.
 - The camera, the file dialog and notifications only exist on Linux. Fluster isn't tested on anything else.
 
 It is young, so expect bugs, and keep the official app around for the rest.
@@ -108,12 +117,15 @@ block of code, Enter starts a new line and Ctrl+Enter sends the message.
 All of this is in the settings, below *Voice and video*, and works in the middle of a call:
 
 - **Push to talk**, with a key or a mouse button. That one works while you're in Fluster's window. For other windows and
-  games, choose a key in the settings of your desktop, see [below](#keys).
+  games, choose a key in the settings of your desktop, see [below](#keys). The microphone can stay on for up to a second after
+  you let go.
 - **Voice activation**: what counts is whether it sounds like a voice, whether it's louder than the knob on the meter,
   or both. Together with push to talk, you have to hold the key *and* speak.
 - **Noise removal** in four strengths, with the one from WebRTC or with a small neural network
   ([RNNoise](https://github.com/jneem/nnnoiseless)).
 - **Echo removal**, **automatic volume**, and muting the keyboard while you type.
+- Every microphone and every pair of speakers or headphones keeps its own settings, and gets them back when you choose it
+  again.
 - For what you hear: the same volume for everyone, others get quieter while you speak, and comfort noise.
 
 Voice activation, the neural network and muting the keyboard delay your voice by 30 ms, because they have to hear a bit

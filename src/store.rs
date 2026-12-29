@@ -31,8 +31,8 @@ use crate::net::{
 	api::PAGE_SIZE,
 	types::{
 		Call, Channel, Emoji, GuildReady, GuildSettings, Id, ListedMember, Member, MemberGroup, MemberListUpdate,
-		Message, NotificationLevel, Reaction, Ready, Relationship, Role, Status, ThreadMember, Update, User,
-		UserSettings, VoiceState, channel_type, message_type, notify_about,
+		Message, NotificationLevel, Overwrite, Reaction, Ready, Relationship, Role, Status, ThreadMember, Update, User,
+		UserSettings, VoiceState, channel_type, message_type, notify_about, permission,
 	},
 	upload::Upload,
 };
@@ -55,6 +55,7 @@ pub struct Guild {
 	/// Only the members that something needed so far.
 	pub members: HashMap<Id, Member>,
 	pub unavailable: bool,
+	pub owner: Option<Id>,
 	/// What members are told about if they didn't choose anything.
 	default_notifications: u32,
 }
@@ -304,6 +305,79 @@ impl Store {
 		ids
 	}
 
+	/// What someone is allowed to do in a channel, or in the whole community. See [`permission`].
+	pub fn permissions_of(&self, user: Id, guild: Id, channel: Option<&Channel>) -> u64 {
+		let Some(guild) = self.guild(guild) else { return 0 };
+		if guild.owner == Some(user) {
+			return u64::MAX;
+		}
+		let roles = guild.members.get(&user).map_or(&[][..], |member| &member.roles);
+		// Everyone has the role with the number of the community.
+		let has_role = |id: Id| id == guild.id || roles.contains(&id);
+		let mut allowed = (guild.roles.iter())
+			.filter(|role| has_role(role.id))
+			.fold(0, |all, role| all | role.permissions);
+		if allowed & permission::ADMINISTRATOR != 0 {
+			return u64::MAX;
+		}
+		// Threads have what the channel has that they are in.
+		let channel = match channel {
+			Some(channel) if channel.is_thread() => channel.parent_id.and_then(|id| self.channel(id)),
+			channel => channel,
+		};
+		let overwrites = channel.map_or(&[][..], |channel| &channel.permission_overwrites);
+		let mut change = |applies: &dyn Fn(&Overwrite) -> bool| {
+			let (mut allow, mut deny) = (0, 0);
+			for overwrite in overwrites.iter().filter(|overwrite| applies(overwrite)) {
+				allow |= overwrite.allow;
+				deny |= overwrite.deny;
+			}
+			allowed = (allowed & !deny) | allow;
+		};
+		// The more it is about the person, the more it counts.
+		change(&|o| o.kind == Overwrite::ROLE && o.id == guild.id);
+		change(&|o| o.kind == Overwrite::ROLE && o.id != guild.id && has_role(o.id));
+		change(&|o| o.kind == Overwrite::MEMBER && o.id == user);
+		allowed
+	}
+
+	/// Whether we are allowed to do something. Outside of communities, there's nothing like that.
+	pub fn is_allowed(&self, channel: &Channel, what: u64) -> bool {
+		(channel.guild_id).is_some_and(|guild| self.permissions_of(self.me.id, guild, Some(channel)) & what == what)
+	}
+
+	/// The position of the highest role that someone has.
+	fn rank(&self, guild: &Guild, user: Id) -> i32 {
+		if guild.owner == Some(user) {
+			return i32::MAX;
+		}
+		let roles = guild.members.get(&user).map_or(&[][..], |member| &member.roles);
+		(guild.roles.iter())
+			.filter(|role| roles.contains(&role.id))
+			.map(|role| role.position)
+			.max()
+			.unwrap_or(0)
+	}
+
+	/// Moderators can only do something about people below them.
+	pub fn is_above(&self, guild: Id, user: Id) -> bool {
+		(self.guild(guild))
+			.is_some_and(|guild| user != self.me.id && self.rank(guild, self.me.id) > self.rank(guild, user))
+	}
+
+	/// The roles that we can give and take, the highest ones first.
+	pub fn roles_below(&self, guild: Id) -> Vec<&Role> {
+		let Some(guild) = self.guild(guild) else {
+			return Vec::new();
+		};
+		let rank = self.rank(guild, self.me.id);
+		let mut roles: Vec<&Role> = (guild.roles.iter())
+			.filter(|role| role.id != guild.id && role.position < rank)
+			.collect();
+		roles.sort_by_key(|role| (Reverse(role.position), role.id));
+		roles
+	}
+
 	/// The color of the highest role that has one.
 	pub fn user_color(&self, guild: Option<Id>, user: Id) -> Option<u32> {
 		let guild = self.guild(guild?)?;
@@ -362,6 +436,27 @@ impl Store {
 		(places.into_iter().flatten())
 			.filter_map(move |id| overrides?.get(&id))
 			.chain(settings.map(|settings| &settings.level))
+	}
+
+	/// What the person chose for exactly this channel.
+	pub fn notification_level(&self, channel: &Channel) -> NotificationLevel {
+		(self.guild_settings.get(&channel.guild_id))
+			.and_then(|settings| settings.channel_overrides.get(&channel.id).cloned())
+			.unwrap_or_default()
+	}
+
+	/// Everything that the person chose for the channels in one place, with this change. The server only takes all of it.
+	pub fn notification_levels_with(
+		&self,
+		channel: &Channel,
+		level: NotificationLevel,
+	) -> HashMap<Id, NotificationLevel> {
+		let settings = self.guild_settings.get(&channel.guild_id);
+		let mut levels = settings
+			.map(|settings| settings.channel_overrides.clone())
+			.unwrap_or_default();
+		levels.insert(channel.id, level);
+		levels
 	}
 
 	pub fn is_muted(&self, channel: &Channel) -> bool {
@@ -440,7 +535,10 @@ impl Store {
 	}
 
 	fn set_voice_state(&mut self, state: VoiceState) {
-		if let (Some(guild), Some(member)) = (state.guild_id, &state.member) {
+		// Whoever leaves the call because they left the community isn't a member anymore, and this comes after that.
+		if state.channel_id.is_some()
+			&& let (Some(guild), Some(member)) = (state.guild_id, &state.member)
+		{
 			self.remember_members(guild, vec![member.clone()]);
 		}
 		match state.channel_id {
@@ -890,6 +988,7 @@ impl Store {
 		if let Some(properties) = properties {
 			guild.name = properties.name;
 			guild.icon = properties.icon;
+			guild.owner = properties.owner_id;
 			guild.default_notifications = properties.default_message_notifications;
 		}
 		if !unavailable {
@@ -1007,6 +1106,7 @@ impl Store {
 				if let Some(guild) = self.guild_mut(update.id) {
 					guild.name = update.properties.name;
 					guild.icon = update.properties.icon;
+					guild.owner = update.properties.owner_id.or(guild.owner);
 					guild.default_notifications = update.properties.default_message_notifications;
 				}
 			}
@@ -1265,7 +1365,7 @@ mod tests {
 	use serde_json::{Value, json};
 
 	use super::*;
-	use crate::net::types::parse_dispatch;
+	use crate::net::types::{Quiet, parse_dispatch};
 
 	const ME: u64 = 1;
 	const BOB: u64 = 2;
@@ -1573,10 +1673,21 @@ mod tests {
 		assert_eq!(store.user_color(guild, Id(BOB)), None);
 
 		let member = json!({"guild_id": "10", "user": {"id": "2", "username": "bob"}, "nick": "Bobby", "roles": ["5", "6", "7"]});
-		apply(&mut store, "GUILD_MEMBER_UPDATE", member);
+		apply(&mut store, "GUILD_MEMBER_UPDATE", member.clone());
 		assert_eq!(store.user_name(guild, Id(BOB)), "Bobby");
 		assert_eq!(store.user_name(None, Id(BOB)), "bob");
 		assert_eq!(store.user_color(guild, Id(BOB)), Some(255));
+
+		// They leave the community in the middle of a call.
+		apply(
+			&mut store,
+			"GUILD_MEMBER_REMOVE",
+			json!({"guild_id": "10", "user": {"id": "2"}}),
+		);
+		let left =
+			json!({"guild_id": "10", "user_id": "2", "channel_id": null, "connection_id": "x", "member": member});
+		apply(&mut store, "VOICE_STATE_UPDATE", left);
+		assert!(!store.guilds[0].members.contains_key(&Id(BOB)));
 	}
 
 	#[test]
@@ -1851,6 +1962,77 @@ mod tests {
 		assert!(!store.has_call(Id(30)));
 		apply(&mut store, "CALL_DELETE", json!({"channel_id": "30"}));
 		assert!(!store.calls.contains_key(&Id(30)));
+	}
+
+	#[test]
+	fn permissions() {
+		use permission::*;
+
+		let role = |id: &str, position: i32, permissions: u64| json!({"id": id, "name": id, "position": position, "permissions": permissions.to_string()});
+		let overwrite = |id: &str, kind: u32, allow: u64, deny: u64| json!({"id": id, "type": kind, "allow": allow.to_string(), "deny": deny.to_string()});
+		let member = |id: u64, roles: &[&str]| json!({"user": {"id": id.to_string(), "username": "x"}, "roles": roles});
+		let guild = json!({
+			"id": "10", "properties": {"name": "Guild", "owner_id": "3"},
+			"roles": [
+				role("10", 0, VIEW_CHANNEL | CONNECT), role("11", 1, MOVE_MEMBERS), role("12", 2, 0),
+				role("13", 3, ADMINISTRATOR),
+			],
+			"members": [member(ME, &["11", "12"]), member(BOB, &["11"]), member(3, &[]), member(4, &["13"])],
+			"channels": [
+				{"id": "20", "type": 2, "name": "voice", "permission_overwrites": [
+					overwrite("10", 0, SPEAK, VIEW_CHANNEL | CONNECT), overwrite("11", 0, VIEW_CHANNEL, SPEAK),
+					overwrite("12", 0, SPEAK, 0), overwrite("2", 1, CONNECT, MOVE_MEMBERS),
+				]},
+				{"id": "21", "type": 11, "name": "thread", "parent_id": "20"},
+			],
+		});
+		let mut store = Store::default();
+		let ready = json!({"session_id": "s", "user": {"id": ME.to_string(), "username": "me"}, "guilds": [guild]});
+		apply(&mut store, "READY", ready);
+
+		let of = |user: u64, channel: u64| store.permissions_of(Id(user), Id(10), store.channel(Id(channel)));
+		assert_eq!(of(ME, 0), VIEW_CHANNEL | CONNECT | MOVE_MEMBERS);
+		// One role says no and the other one yes, so it's yes.
+		assert_eq!(of(ME, 20), VIEW_CHANNEL | SPEAK | MOVE_MEMBERS);
+		assert_eq!(of(ME, 21), of(ME, 20));
+		assert_eq!(of(BOB, 20), VIEW_CHANNEL | CONNECT);
+		assert_eq!((of(3, 20), of(4, 20)), (u64::MAX, u64::MAX));
+		// Someone that we know nothing about.
+		assert_eq!(of(99, 0), VIEW_CHANNEL | CONNECT);
+		assert!(store.is_allowed(store.channel(Id(20)).unwrap(), SPEAK | MOVE_MEMBERS));
+		assert!(!store.is_allowed(store.channel(Id(20)).unwrap(), SPEAK | CONNECT));
+
+		let above = [ME, BOB, 3, 4].map(|user| store.is_above(Id(10), Id(user)));
+		assert_eq!(above, [false, true, false, false]);
+		let below: Vec<u64> = store.roles_below(Id(10)).iter().map(|role| role.id.0).collect();
+		assert_eq!(below, [11]);
+	}
+
+	#[test]
+	fn changing_notifications_keeps_the_others() {
+		let mut store = store_with_threads();
+		let other = json!({"collapsed": true, "message_notifications": 1, "muted": false, "flags": 4});
+		let settings = json!({"guild_id": "10", "message_notifications": 3, "channel_overrides": {"21": other}});
+		apply(&mut store, "USER_GUILD_SETTINGS_UPDATE", settings);
+		let channel = store.channel(Id(20)).unwrap();
+		let mut level = store.notification_level(channel);
+		assert!(!level.is_muted());
+		level.message_notifications = notify_about::NOTHING;
+		level.mute(Quiet::For(Duration::from_secs(900)));
+		let sent = serde_json::to_value(store.notification_levels_with(channel, level)).unwrap();
+		assert_eq!(sent["21"]["collapsed"], true);
+		assert_eq!(sent["21"]["flags"], 4);
+		assert_eq!(sent["20"]["message_notifications"], 2);
+		assert_eq!(sent["20"]["mute_config"]["selected_time_window"], 900);
+
+		// It comes back the way that it was sent.
+		apply(
+			&mut store,
+			"USER_GUILD_SETTINGS_UPDATE",
+			json!({"guild_id": "10", "channel_overrides": sent}),
+		);
+		let level = store.notification_level(store.channel(Id(20)).unwrap());
+		assert!(level.is_muted() && level.muted_until().is_some());
 	}
 
 	#[test]

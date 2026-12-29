@@ -198,6 +198,7 @@ settings:
 
   default_device: Same as the desktop
   default_camera: The first one that works
+  each_device: Volume, noise removal and voice activation are remembered for each microphone.
   device_missing: Not connected. Using the default until it's back
   choice_missing: It is gone. Choose another one
   microphone: Microphone
@@ -215,6 +216,8 @@ settings:
   heard_with_both: "In a call, others hear you when you speak while you hold this key: %{key}"
   push_to_talk: Push to talk
   push_to_talk_about: The microphone is only on while you hold a key or a mouse button.
+  release: Keep the microphone on after letting go
+  release_at_once: "Off"
   choose_key: Choose a key
   press_key: Press a key or a mouse button now…
   other_key: "%{key}, choose another one"
@@ -298,6 +301,8 @@ settings:
   ringtone_about: The notification about the call is there either way.
   call_sounds: Play a sound when someone joins or leaves
   call_sounds_about: Only for the call that you are in.
+  pokes: Pokes
+  pokes_about: Someone who pokes you is loud and stays on the screen. Turned off, pokes are ordinary messages.
   test_notification: Show one now
   test_title: Fluster
   test_body: Notifications work!
@@ -321,6 +326,121 @@ person:
   sure: Click again to be sure
   copy: Copy the username
   copied: Copied.
+  hide_camera: Hide their camera
+  show_camera: Show their camera
+
+poke:
+  poke: Poke
+  title: "Poke %{name}"
+  text: What do you want to say?
+  about: They get a message with a loud sound. People who don't use Fluster only see the message.
+  sent: "You poked %{name}."
+  received: "%{name} pokes you."
+  too_soon: "You just poked %{name}. Give them a moment."
+
+moderate:
+  title: Moderate
+  roles: Roles
+  roles_of: "Roles of %{name}"
+  move: Move to another channel
+  mute: Mute for everyone
+  unmute: Unmute for everyone
+  deafen: Deafen for everyone
+  undeafen: Undeafen for everyone
+  disconnect: Remove from the call
+  timeout: Time out
+  timeout_about: They can't write or talk in this community for that long.
+  end_timeout: End their time-out
+  kick: Kick
+  ban: Ban
+  timed_out: "%{name} is timed out."
+  not_timed_out: "%{name} isn't timed out anymore."
+  kicked: "%{name} was kicked."
+  banned: "%{name} is banned."
+
+time:
+  minute: 1 minute
+  minutes: "%{count} minutes"
+  hour: 1 hour
+  day: 1 day
+  week: 1 week
+
+channel:
+  muted: Muted
+  mark_read: Mark as read
+  details: Details
+  invite: Invite people
+  invited: "%{name} got an invite."
+  notifications: Notifications
+  copy_link: Copy the link
+  edit: Edit the channel
+  edit_category: Edit the category
+  delete: Delete the channel
+  delete_category: Delete the category
+
+invite:
+  once: For one person, 1 day
+  day: For everyone, 1 day
+  week: For everyone, 1 week
+  forever: For everyone, no end
+  about: The link is copied, so that you can paste it wherever you want.
+  friend: Send it to a friend
+  friend_about: They get a message with a link that only works once.
+  copied: "Copied: %{link}"
+
+notify:
+  usual: Like everywhere else
+  same_community: Same as the community
+  same_category: Same as the category
+  same_channel: Same as the channel
+  everything: All messages
+  mentions: Only mentions
+  nothing: Nothing
+  mute_minutes: "Mute for %{count} minutes"
+  mute_hour: Mute for 1 hour
+  mute_hours: "Mute for %{count} hours"
+  mute_day: Mute for 1 day
+  mute_always: Mute until I change it
+  unmute: Unmute
+  until: "Muted until %{time}."
+
+permissions:
+  title: Permissions
+  here: Permissions in this channel
+  of: "%{name} in %{channel}"
+  about: What people with a role can do in this channel.
+  three: Click to go from yes to no to nothing. With nothing, it's the same as in the rest of the community.
+  owner: This is the community's owner, who can do everything.
+  view: See the channel
+  connect: Join the call
+  speak: Talk
+  stream: Show camera and screen
+  write: Write messages
+  history: Read old messages
+  files: Send files
+  react: Add reactions
+
+details:
+  title: Details
+  chat: Chat
+  topic: Topic
+  no_topic: This channel has no topic.
+  category: Category
+  channel: Channel
+  created: Created
+  quality: Voice quality
+  kilobits: "%{number} kbit/s"
+  people: In the call
+  no_limit: "%{count}, with no limit"
+  limit: "%{count} of up to %{limit}"
+
+edit:
+  title: "Edit %{name}"
+  name: Name
+  topic_hint: What is this channel about?
+  limit: Most people in the call
+  no_limit: No limit
+  save: Save
 
 members:
   online: Online

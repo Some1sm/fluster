@@ -20,7 +20,7 @@
 //! Everything that talks to a server. It lives on its own thread, so the interface never waits for it.
 
 use std::{
-	collections::HashSet,
+	collections::{HashMap, HashSet},
 	sync::{
 		Arc,
 		atomic::{AtomicU32, Ordering},
@@ -29,6 +29,8 @@ use std::{
 	time::Duration,
 };
 
+use rust_i18n::t;
+use serde::Serialize;
 use tokio::{
 	sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
 	task::JoinHandle,
@@ -37,6 +39,7 @@ use tokio::{
 
 use crate::{
 	bots::{Bot, Proof, ProofKind, Token},
+	poke,
 	session::{self, Session},
 	settings::KeyAction,
 	store::Page,
@@ -45,7 +48,7 @@ use crate::{
 use api::{Api, ApiError, LoginOutcome, ResetError, SearchQuery, SearchResults};
 use desktop::{Desktop, DesktopKeys, ListenForKeys, Notification, NotificationAction};
 use gateway::{GatewayCommand, OwnVoiceState};
-use types::{Channel, Emoji, Id, Message, Status, Update};
+use types::{Channel, Emoji, Id, Message, NotificationLevel, Overwrite, Quiet, Status, Update};
 
 pub mod altcha;
 pub mod api;
@@ -128,6 +131,33 @@ pub enum Command {
 	OpenDm(Id),
 	ChangeFriendship(Id, Friendship),
 	AcceptInvite(String),
+	/// Make a link that leads to this channel. If it's for someone, they get it in a message.
+	Invite {
+		channel: Id,
+		invite: Invite,
+		to: Option<Person>,
+	},
+	Poke {
+		who: Person,
+		text: String,
+	},
+	Moderate {
+		guild: Id,
+		who: Person,
+		what: Moderation,
+	},
+	ChangeChannel(Id, ChannelChanges),
+	DeleteChannel(Id),
+	/// What is different in this channel. If nothing is, it's removed.
+	SetOverwrite(Id, Overwrite),
+	/// For all channels of a community, or for the conversations outside of them.
+	SetNotifications(Option<Id>, HashMap<Id, NotificationLevel>),
+	/// Without flags, those stay as they are.
+	SetThreadNotifications {
+		thread: Id,
+		flags: Option<u32>,
+		quiet: Option<Quiet>,
+	},
 
 	/// In this channel, and about this message if there is one.
 	CreateThread {
@@ -183,6 +213,50 @@ pub enum Command {
 	FetchImage(String),
 	/// Wake the interface up later, for things that go away by themselves.
 	TickIn(Duration),
+}
+
+/// Someone, and what to call them when there's something to say about them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Person {
+	pub id: Id,
+	pub name: String,
+}
+
+/// What a new link is like.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Invite {
+	/// When it stops working. Nothing means never.
+	pub lasts: Option<Duration>,
+	/// Whether it stops working after one person used it.
+	pub is_for_one: bool,
+}
+
+/// What moderators can do.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Moderation {
+	Role(Id, bool),
+	/// They can't say anything for this time. Nothing means that they can again.
+	Timeout(Option<Duration>),
+	/// In all voice channels, for everyone.
+	Mute(bool),
+	Deafen(bool),
+	/// Into another voice channel, or out of all of them.
+	Move(Option<Id>),
+	Kick,
+	Ban,
+}
+
+/// Only what is different.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct ChannelChanges {
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub name: Option<String>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub topic: Option<String>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub bitrate: Option<u32>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub user_limit: Option<u32>,
 }
 
 /// What can be done about someone else.
@@ -278,11 +352,15 @@ pub enum Event {
 		result: Result<(Vec<Channel>, bool), String>,
 	},
 	InviteAccepted,
+	/// The code of a new link.
+	InviteReady(String),
 	Image {
 		url: String,
 		image: Option<Image>,
 	},
 	Error(String),
+	/// Something worked that can't be seen otherwise.
+	Done(String),
 	/// Nothing new, but something on the screen is out of date.
 	Tick,
 }
@@ -701,7 +779,7 @@ impl Net {
 			Command::PickFiles(channel) => {
 				let window = self.window.clone();
 				tokio::spawn(async move {
-					let title = rust_i18n::t!("chat.pick_files");
+					let title = t!("chat.pick_files");
 					match desktop::pick_files(&window, &title).await {
 						Ok(paths) => add_files(channel, &paths, &events),
 						Err(e) => events.send(Event::Error(format!("Could not open the file dialog: {e}"))),
@@ -795,7 +873,7 @@ impl Online {
 						let is_indexing = result.as_ref().is_ok_and(|results| results.indexing);
 						let result = result.map_err(|e| match &e {
 							ApiError::Server { code, .. } if code == "FEATURE_TEMPORARILY_DISABLED" => {
-								rust_i18n::t!("search.unavailable").into_owned()
+								t!("search.unavailable").into_owned()
 							}
 							_ => e.to_string(),
 						});
@@ -891,6 +969,67 @@ impl Online {
 					Err(e) => report(&events, "Could not join", e),
 				}
 			})),
+			Command::Invite { channel, invite, to } => drop(tokio::spawn(async move {
+				let result = async {
+					let code = api.create_invite(channel, invite).await?;
+					let Some(to) = to else {
+						return Ok(Event::InviteReady(code));
+					};
+					let link = format!("{}/invite/{code}", api.discovery.endpoints.webapp.trim_end_matches('/'));
+					api.write_to(to.id, &link).await?;
+					Ok(Event::Done(t!("channel.invited", name => to.name).into_owned()))
+				};
+				match result.await {
+					Ok(event) => events.send(event),
+					Err(e) => report(&events, "That didn't work", e),
+				}
+			})),
+			Command::Poke { who, text } => drop(tokio::spawn(async move {
+				match api.write_to(who.id, &poke::write(&text)).await {
+					Ok(()) => events.send(Event::Done(t!("poke.sent", name => who.name).into_owned())),
+					Err(e) => report(&events, "That didn't work", e),
+				}
+			})),
+			Command::Moderate { guild, who, what } => drop(tokio::spawn(async move {
+				if let Err(e) = api.moderate(guild, who.id, &what).await {
+					return report(&events, "That didn't work", e);
+				}
+				// The other things can be seen.
+				let done = match what {
+					Moderation::Timeout(Some(_)) => t!("moderate.timed_out", name => who.name),
+					Moderation::Timeout(None) => t!("moderate.not_timed_out", name => who.name),
+					Moderation::Kick => t!("moderate.kicked", name => who.name),
+					Moderation::Ban => t!("moderate.banned", name => who.name),
+					_ => return,
+				};
+				events.send(Event::Done(done.into_owned()));
+			})),
+			Command::ChangeChannel(channel, changes) => drop(tokio::spawn(async move {
+				// If it works, the gateway tells us what is different now. That's also true for the next ones.
+				if let Err(e) = api.change_channel(channel, &changes).await {
+					report(&events, "Could not change the channel", e);
+				}
+			})),
+			Command::DeleteChannel(channel) => drop(tokio::spawn(async move {
+				if let Err(e) = api.delete_channel(channel).await {
+					report(&events, "Could not delete the channel", e);
+				}
+			})),
+			Command::SetOverwrite(channel, overwrite) => drop(tokio::spawn(async move {
+				if let Err(e) = api.set_overwrite(channel, &overwrite).await {
+					report(&events, "Could not change the permission", e);
+				}
+			})),
+			Command::SetNotifications(guild, levels) => drop(tokio::spawn(async move {
+				if let Err(e) = api.set_notifications(guild, &levels).await {
+					report(&events, "Could not change the notifications", e);
+				}
+			})),
+			Command::SetThreadNotifications { thread, flags, quiet } => drop(tokio::spawn(async move {
+				if let Err(e) = api.set_thread_notifications(thread, flags, quiet).await {
+					report(&events, "Could not change the notifications", e);
+				}
+			})),
 			Command::LoadBots => drop(tokio::spawn(async move {
 				let bots = explain_bots(&events, api.bots().await);
 				events.send(Event::Bots(BotAnswer::List(bots)));
@@ -940,9 +1079,9 @@ fn explain_bots<T>(events: &Events, result: Result<T, ApiError>) -> Result<T, St
 		};
 		let detail = body["errors"][0]["code"].as_str().unwrap_or(code);
 		match detail {
-			"INVALID_PASSWORD" => rust_i18n::t!("bots.wrong_password").into_owned(),
-			"BOT_ALREADY_IN_GUILD" => rust_i18n::t!("bots.already_there").into_owned(),
-			"MISSING_PERMISSIONS" => rust_i18n::t!("bots.not_allowed").into_owned(),
+			"INVALID_PASSWORD" => t!("bots.wrong_password").into_owned(),
+			"BOT_ALREADY_IN_GUILD" => t!("bots.already_there").into_owned(),
+			"MISSING_PERMISSIONS" => t!("bots.not_allowed").into_owned(),
 			_ => e.to_string(),
 		}
 	})
@@ -1245,7 +1384,7 @@ mod live_tests {
 			panic!("any password works");
 		};
 		let wrong = explain_bots::<()>(&events, Err(wrong)).unwrap_err();
-		assert_eq!(wrong, rust_i18n::t!("bots.wrong_password"));
+		assert_eq!(wrong, t!("bots.wrong_password"));
 		let second = reset(Some("correct-horse-battery-1")).await.unwrap();
 		assert_ne!(first, second);
 
@@ -1266,13 +1405,10 @@ mod live_tests {
 		add(&alice, &bot).await.unwrap();
 		assert!(!as_bot(&second).guild_channels(guild).await.unwrap().is_empty());
 
-		assert_eq!(
-			add(&alice, &bot).await.unwrap_err(),
-			rust_i18n::t!("bots.already_there")
-		);
+		assert_eq!(add(&alice, &bot).await.unwrap_err(), t!("bots.already_there"));
 		// Someone else's community.
 		let (other, _) = bob.create_bot("Other").await.unwrap();
-		assert_eq!(add(&bob, &other).await.unwrap_err(), rust_i18n::t!("bots.not_allowed"));
+		assert_eq!(add(&bob, &other).await.unwrap_err(), t!("bots.not_allowed"));
 	}
 	#[tokio::test]
 	#[ignore = "needs a server"]
@@ -1428,7 +1564,7 @@ mod live_tests {
 		let channels = alice.guild_channels(guild).await.unwrap();
 		let text = channels.iter().find(|c| c.is_text()).unwrap().id;
 		let voice = channels.iter().find(|c| c.is_voice()).unwrap().id;
-		bob.accept_invite(&alice.create_invite(text).await.unwrap())
+		bob.accept_invite(&alice.create_invite(text, Invite::default()).await.unwrap())
 			.await
 			.unwrap();
 
@@ -1483,7 +1619,7 @@ mod live_tests {
 
 		let channels = alice.api.guild_channels(guild).await.unwrap();
 		let channel = channels.iter().find(|c| c.is_text()).unwrap().id;
-		let code = alice.api.create_invite(channel).await.unwrap();
+		let code = alice.api.create_invite(channel, Invite::default()).await.unwrap();
 		bob.api.accept_invite(&code).await.unwrap();
 		bob.wait(|u| matches!(u, Update::GuildCreate(g) if g.id == guild).then_some(()))
 			.await;
