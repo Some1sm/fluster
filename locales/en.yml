@@ -40,7 +40,12 @@ chat:
   no_channel: Pick a channel on the left.
   no_dms: No conversations yet.
   friends: Friends
-  no_friends: You have no friends here yet. You can add them on the website.
+  no_friends: You have no friends here yet. Right-click someone to send a friend request.
+  request: "%{name} wants to be your friend."
+  accept: Accept
+  decline: Decline
+  waiting: Not answered yet
+  cancel_request: Cancel
   join_title: Join a community
   join_placeholder: Paste an invite link
   join: Join
@@ -271,6 +276,23 @@ settings:
 
   zoom: Zoom
   zoom_about: Ctrl and +, − or 0 work everywhere in Fluster.
+
+person:
+  volume: Volume
+  screen_volume: Volume of the screen
+  mute: Mute for me
+  unmute: Unmute
+  write: Send a message
+  add: Add friend
+  accept: Accept the friend request
+  decline: Decline the friend request
+  cancel: Cancel the friend request
+  remove: Remove friend
+  block: Block
+  unblock: Unblock
+  sure: Click again to be sure
+  copy: Copy the username
+  copied: Copied.
 
 members:
   online: Online

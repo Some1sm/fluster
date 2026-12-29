@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
 	bots::MusicBotSettings,
+	net::types::Id,
 	voice::{Wanted, Which},
 };
 
@@ -62,9 +63,32 @@ pub struct Settings {
 	pub shared_volume: u32,
 	/// The same for single programs. The others have 100.
 	pub shared_volumes: BTreeMap<String, u32>,
+	/// How we hear others in calls, for the ones where something was changed.
+	pub people: BTreeMap<Id, PersonSound>,
 	pub keys: KeySettings,
 	pub notifications: NotificationSettings,
 	pub music_bot: MusicBotSettings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PersonSound {
+	/// Of the voice, in percent.
+	pub volume: u32,
+	/// Of what they share with their screen, in percent.
+	pub screen_volume: u32,
+	/// Only for us, and only the voice.
+	pub is_muted: bool,
+}
+
+impl Default for PersonSound {
+	fn default() -> Self {
+		Self {
+			volume: 100,
+			screen_volume: 100,
+			is_muted: false,
+		}
+	}
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
@@ -235,6 +259,7 @@ impl Default for Settings {
 			shared_programs: Vec::new(),
 			shared_volume: 100,
 			shared_volumes: BTreeMap::new(),
+			people: BTreeMap::new(),
 			keys: KeySettings::default(),
 			notifications: NotificationSettings::default(),
 			music_bot: MusicBotSettings::default(),
@@ -319,6 +344,10 @@ impl Settings {
 		}
 	}
 
+	pub fn person(&self, user: Id) -> PersonSound {
+		self.people.get(&user).copied().unwrap_or_default()
+	}
+
 	/// Which programs others should hear with our screen, if any.
 	pub fn wanted_sound(&self) -> Option<Wanted> {
 		let programs = self.shared_programs.clone();
@@ -387,6 +416,10 @@ fn load_from(path: &Path) -> Option<Settings> {
 	for volume in settings.shared_volumes.values_mut() {
 		*volume = (*volume).min(MAX_VOLUME);
 	}
+	for person in settings.people.values_mut() {
+		person.volume = person.volume.min(MAX_VOLUME);
+		person.screen_volume = person.screen_volume.min(MAX_VOLUME);
+	}
 	sound.noise_strength = sound.noise_strength.clamp(1, MAX_NOISE_STRENGTH);
 	sound.threshold = sound.threshold.min(100);
 	sound.ducking = sound.ducking.min(100);
@@ -427,6 +460,12 @@ mod tests {
 		settings.notifications.sound = false;
 		settings.screen.codec = Codec::H264;
 		settings.screen.max_height = None;
+		let quiet = PersonSound {
+			volume: 30,
+			is_muted: true,
+			..PersonSound::default()
+		};
+		settings.people.insert(Id(1523499834597638144), quiet);
 		save_to(&path, &settings).unwrap();
 		assert_eq!(load_from(&path), Some(settings));
 

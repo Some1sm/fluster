@@ -223,6 +223,7 @@ fn person(view: &View, ui: &mut UiContext, guild: &Guild, row: &Row, listed: Opt
 		ui.add_child(widget, circle);
 		return widget;
 	};
+	view.offer_menu(ui, &widget, listed.user);
 	let is_here = listed.status.is_some();
 	let name = view.store.user_name(Some(guild.id), listed.user);
 

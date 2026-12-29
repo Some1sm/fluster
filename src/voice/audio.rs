@@ -228,18 +228,13 @@ impl Voice {
 		Self { id, mixer }
 	}
 
-	/// Samples for left and right take turns.
-	pub fn play(&self, samples: &[i16]) {
-		self.play_at(samples, 1.0);
-	}
-
-	/// Louder or quieter than it is.
-	pub fn play_at(&self, samples: &[i16], gain: f32) {
+	/// Samples for left and right take turns. The gain says how much louder or quieter they are for us.
+	pub fn play(&self, samples: &[i16], gain: f32) {
 		let mut mixer = self.mixer.lock().unwrap();
 		let queue = mixer.voices.entry(self.id).or_default();
+		queue.gain = gain;
 		let frames = samples.chunks_exact(usize::from(VOICE_CHANNELS));
-		let sample = |sample: i16| gain * sample.to_sample::<f32>();
-		(queue.frames).extend(frames.map(|frame| [sample(frame[0]), sample(frame[1])]));
+		(queue.frames).extend(frames.map(|frame| [frame[0].to_sample(), frame[1].to_sample()]));
 		if queue.frames.len() > TOO_MUCH {
 			let excess = queue.frames.len() - START_AT;
 			queue.frames.drain(..excess);
@@ -262,6 +257,8 @@ pub struct Mixer {
 struct Queue {
 	frames: VecDeque<Frame>,
 	is_playing: bool,
+	/// Whoever listens chose this, so it comes after making everyone equally loud.
+	gain: f32,
 	/// Only people have one.
 	leveler: Option<Leveler>,
 }
@@ -281,8 +278,8 @@ impl Mixer {
 				None => {}
 			}
 			for (sum, [left, right]) in block.iter_mut().zip(queue.frames.drain(..count)) {
-				sum[0] += left;
-				sum[1] += right;
+				sum[0] += queue.gain * left;
+				sum[1] += queue.gain * right;
 			}
 			// After a gap, it needs some time in advance again.
 			queue.is_playing = count == block.len();
@@ -879,10 +876,10 @@ mod tests {
 		let samples = |blocks: usize| vec![i16::MAX / 4; 2 * blocks * BLOCK];
 
 		let (a, b) = (voice(), voice());
-		a.play(&samples(2));
+		a.play(&samples(2), 1.0);
 		assert_eq!(mixed(), [0, 0], "it waits until there is enough");
-		a.play(&samples(1));
-		b.play(&samples(3));
+		a.play(&samples(1), 1.0);
+		b.play(&samples(3), 1.0);
 		assert_eq!(mixed(), [50, 50]);
 		drop(b);
 		assert_eq!(mixed(), [25, 25]);
@@ -890,8 +887,27 @@ mod tests {
 		assert_eq!(mixed(), [0, 0]);
 
 		// A delay doesn't stay.
-		a.play(&samples(100));
+		a.play(&samples(100), 1.0);
 		assert_eq!(mixer.lock().unwrap().voices[&a.id].frames.len(), START_AT);
+	}
+
+	#[test]
+	fn volumes_of_people() {
+		let mixer = Arc::new(Mutex::new(Mixer::default()));
+		let voice = Voice::new(Arc::clone(&mixer), true);
+		// Making everyone equally loud must not undo what was chosen.
+		let loudness = |gain: f32| {
+			let mut block = [[0.0; 2]; BLOCK];
+			for _ in 0..300 {
+				voice.play(&vec![i16::MAX / 4; 2 * BLOCK], gain);
+				mixer.lock().unwrap().mix(&mut block, true);
+			}
+			block[BLOCK - 1][0]
+		};
+		let normal = loudness(1.0);
+		assert!(normal > 0.01);
+		assert!((loudness(0.25) / normal - 0.25).abs() < 0.01);
+		assert_eq!(loudness(0.0), 0.0);
 	}
 
 	#[test]

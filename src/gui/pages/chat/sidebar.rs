@@ -46,7 +46,7 @@ use crate::{
 		images::{avatar_url, guild_icon_url},
 		theme::*,
 	},
-	net::types::{Channel, Id, channel_type},
+	net::types::{Channel, Id, channel_type, relationship},
 	store::Guild,
 };
 
@@ -60,7 +60,9 @@ pub fn guild_list(view: &View, ui: &mut UiContext) -> WidgetReaction {
 		.build();
 	{
 		let is_open = view.chat.guild.is_none();
-		let mentions = view.store.dm_mentions();
+		// Someone waits for an answer there.
+		let requests = view.store.related(relationship::INCOMING).len() as u32;
+		let mentions = view.store.dm_mentions() + requests;
 		let home = guild_button(view, ui, wk!(), is_open, false, mentions, |ui, key| {
 			let theme = view.theme;
 			let icon = (ui.build_widget(wk!([key])))
@@ -407,6 +409,9 @@ fn dm_row(view: &View, ui: &mut UiContext, channel: &Channel) -> WidgetReaction 
 	let row = person_row(view, ui, wk!(channel.id.0), person, &name, is_open, is_unread, mentions);
 	if row.l_clicked() {
 		view.act(Action::OpenChannel(channel.id));
+	}
+	if person != channel.id {
+		view.offer_menu(ui, &row, person);
 	}
 	row
 }

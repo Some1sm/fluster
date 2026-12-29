@@ -391,7 +391,7 @@ mod linux {
 				{
 					let samples = bytes.as_chunks().0.iter().map(|sample| i16::from_le_bytes(*sample));
 					let gain = self.wanted.lock().unwrap().gain(name);
-					voice.play_at(&samples.collect::<Vec<_>>(), gain);
+					voice.play(&samples.collect::<Vec<_>>(), gain);
 				}
 			}
 		}

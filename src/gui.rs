@@ -564,6 +564,11 @@ impl SceneState {
 			self.settle_frames = SETTLE_FRAMES;
 			return true;
 		}
+		if chat.menu.is_some() && key_event.logical_key == Key::Named(NamedKey::Escape) {
+			chat.menu = None;
+			self.settle_frames = SETTLE_FRAMES;
+			return true;
+		}
 		if chat.fullscreen.is_some() && key_event.logical_key == Key::Named(NamedKey::Escape) {
 			chat.fullscreen = None;
 			self.settle_frames = SETTLE_FRAMES;

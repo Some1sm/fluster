@@ -49,7 +49,7 @@ use crate::{
 		videos::Videos,
 	},
 	net::{
-		Command, NetHandle,
+		Command, Friendship, NetHandle,
 		api::SearchResults,
 		desktop::{DesktopKeys, ListenForKeys, Notification, NotificationAction},
 		new_nonce, open_in_browser,
@@ -73,6 +73,7 @@ mod search;
 pub use search::search_key;
 mod settings;
 pub use settings::{BotAction, Bots, Section, SettingsPage, zoom_in, zoom_out};
+mod person;
 mod share;
 mod sidebar;
 mod voice;
@@ -100,6 +101,11 @@ pub enum Action {
 	OpenGuild(Option<Id>),
 	OpenChannel(Id),
 	OpenDm(Id),
+	/// What can be done about someone.
+	OpenMenu(person::Menu),
+	CloseMenu,
+	ChangeFriendship(Id, Friendship),
+	CopyName(String),
 	OpenUrl(String),
 	Toast(String),
 	AcceptInvite,
@@ -251,6 +257,8 @@ pub struct ChatState {
 	pub fullscreen: Option<StreamId>,
 	/// The dialog about what the others hear, with the programs to choose from.
 	pub share: Option<Programs>,
+	/// The menu after a right click on someone.
+	pub menu: Option<person::Menu>,
 	/// Where the mouse is, and since when.
 	mouse: Option<(Vec2, Instant)>,
 	ringtone: Option<Ringtone>,
@@ -403,6 +411,11 @@ pub fn chat(state: &mut SceneState, ui: &mut UiContext) -> WidgetReaction {
 		ui.add_child(root, dialog);
 	}
 
+	if let Some(menu) = &view.chat.menu {
+		let menu = person::menu(&view, ui, menu);
+		ui.add_child(root, menu);
+	}
+
 	let actions = view.actions.into_inner();
 	let SceneState { store, chat, net, .. } = state;
 	// Keys only count once.
@@ -540,6 +553,7 @@ impl ChatState {
 		let is_for_calls = (settings.sound != now.sound || settings.camera != now.camera)
 			|| settings.screen != now.screen
 			|| settings.wanted_sound() != now.wanted_sound()
+			|| settings.people != now.people
 			|| settings.notifications.call_sounds != now.notifications.call_sounds;
 		if is_for_calls && let Some(engine) = &self.engine {
 			engine.send(VoiceCommand::Change(Box::new(settings.clone())));
@@ -1059,6 +1073,14 @@ impl ChatState {
 				}
 			}
 			Action::OpenChannel(channel) => self.open_channel(channel, store, ui),
+			Action::OpenMenu(menu) => self.menu = Some(menu),
+			Action::CloseMenu => self.menu = None,
+			Action::ChangeFriendship(user, change) => net.send(Command::ChangeFriendship(user, change)),
+			Action::CopyName(name) => {
+				if ui.copy_to_clipboard(&name, false) {
+					self.show_toast(t!("person.copied").into_owned(), net);
+				}
+			}
 			Action::OpenDm(user) => match store.dm_with(user) {
 				Some(channel) => self.open_channel(channel, store, ui),
 				None => net.send(Command::OpenDm(user)),

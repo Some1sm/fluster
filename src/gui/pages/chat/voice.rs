@@ -317,7 +317,9 @@ pub fn participant_row(view: &View, ui: &mut UiContext, key: WidgetKey, state: &
 		.size_wh(FILL, fixed(28.0))
 		.pad_trbl(0.0, SPACING_2, 0.0, SPACING_8)
 		.clip_content()
+		.clickable()
 		.build();
+	view.offer_menu(ui, &row, state.user_id);
 	{
 		let label = (ui.build_widget(wk!([key])))
 			.size_hug_round()
@@ -354,7 +356,9 @@ pub fn participant_row(view: &View, ui: &mut UiContext, key: WidgetKey, state: &
 			.color(theme.background_secondary)
 			.center_right()
 			.build();
-		for (i, icon) in state_icons(state).into_iter().enumerate() {
+		let is_quiet = view.chat.settings.person(state.user_id).is_muted;
+		let muted = is_quiet.then_some(PhosphorIcon::SpeakerSlash);
+		for (i, icon) in muted.into_iter().chain(state_icons(state)).enumerate() {
 			let icon = phosphor_icon(ui, wk!([key], i), icon, 14.0, theme.text_tertiary)
 				.center()
 				.build();
@@ -600,14 +604,14 @@ fn tile_box(
 		.size_fixed(width, height)
 		.color(theme.background_tertiary)
 		.border(border, Vec4::splat(2.0), Vec4::splat(RADIUS_LG))
-		.clip_content();
+		.clip_content()
+		.clickable();
 	let tile = match picture.is_some() {
-		true => (tile.cursor_icons(CursorIcon::Pointer, CursorIcon::Pointer))
-			.clickable()
-			.build(),
+		true => tile.cursor_icons(CursorIcon::Pointer, CursorIcon::Pointer).build(),
 		false => tile.build(),
 	};
-	if tile.l_clicked() {
+	view.offer_menu(ui, &tile, state.user_id);
+	if tile.l_clicked() && picture.is_some() {
 		view.act(Action::FocusTile(stream.clone()));
 	}
 

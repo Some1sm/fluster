@@ -126,6 +126,7 @@ pub enum Command {
 	},
 	SetStatus(Status),
 	OpenDm(Id),
+	ChangeFriendship(Id, Friendship),
 	AcceptInvite(String),
 
 	/// All of these are answered with a [`BotAnswer`].
@@ -165,6 +166,17 @@ pub enum Command {
 	FetchImage(String),
 	/// Wake the interface up later, for things that go away by themselves.
 	TickIn(Duration),
+}
+
+/// What can be done about someone else.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Friendship {
+	/// Send a friend request.
+	Ask,
+	Accept,
+	Block,
+	/// The end of whatever there was: a friendship, a request in either direction, or being blocked.
+	Remove,
 }
 
 /// Something the interface has to know.
@@ -822,6 +834,12 @@ impl Online {
 				match api.open_dm(user).await {
 					Ok(channel) => events.send(Event::DmOpened(channel)),
 					Err(e) => report(&events, "Could not open the conversation", e),
+				}
+			})),
+			Command::ChangeFriendship(user, change) => drop(tokio::spawn(async move {
+				// If it works, the gateway tells us what is different now.
+				if let Err(e) = api.change_relationship(user, change).await {
+					report(&events, "That didn't work", e);
 				}
 			})),
 			Command::AcceptInvite(code) => drop(tokio::spawn(async move {

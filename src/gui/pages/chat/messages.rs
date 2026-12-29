@@ -489,7 +489,9 @@ fn message_row(
 				0.0,
 				SPACING_4,
 			)
+			.clickable()
 			.build();
+		view.offer_menu(ui, &holder, message.author.id);
 		let name = message.author.display_name();
 		let picture = user_avatar(view, ui, wk!([key]), message.author.id, name, AVATAR_SIZE);
 		ui.add_child(holder, picture);
@@ -596,8 +598,11 @@ fn message_header(view: &View, ui: &mut UiContext, key: WidgetKey, message: &Mes
 		true => message.author.display_name(),
 		false => view.store.user_name(view.chat.guild, author),
 	};
+	let holder = (ui.build_widget(wk!([key]))).size_hug_round().clickable().build();
+	view.offer_menu(ui, &holder, author);
 	let name = ui.label(wk!([key]), name, &tp).build();
-	ui.add_child(header, name);
+	ui.add_child(holder, name);
+	ui.add_child(header, holder);
 
 	if message.author.bot {
 		let badge = (ui.build_widget(wk!([key])))

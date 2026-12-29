@@ -31,8 +31,8 @@ use crate::net::{
 	api::PAGE_SIZE,
 	types::{
 		Call, Channel, Emoji, GuildReady, GuildSettings, Id, ListedMember, Member, MemberGroup, MemberListUpdate,
-		Message, NotificationLevel, RELATIONSHIP_FRIEND, Reaction, Ready, Relationship, Role, Status, Update, User,
-		UserSettings, VoiceState, channel_type, notify_about,
+		Message, NotificationLevel, Reaction, Ready, Relationship, Role, Status, Update, User, UserSettings,
+		VoiceState, channel_type, notify_about,
 	},
 	upload::Upload,
 };
@@ -156,7 +156,8 @@ pub struct Store {
 	/// How the person sorted them.
 	guild_order: Vec<Id>,
 	pub dms: Vec<Channel>,
-	pub friends: Vec<Id>,
+	/// How we stand to others, see [`crate::net::types::relationship`].
+	pub relationships: HashMap<Id, u32>,
 	pub users: HashMap<Id, User>,
 	read_marks: HashMap<Id, ReadMark>,
 	logs: HashMap<Id, Log>,
@@ -372,6 +373,11 @@ impl Store {
 		states
 	}
 
+	/// Where this person is in a call right now, with each of their devices.
+	pub fn voice_states_of(&self, user: Id) -> impl Iterator<Item = &VoiceState> + Clone {
+		self.voice_states.values().filter(move |state| state.user_id == user)
+	}
+
 	/// Whether the person doesn't want to be disturbed.
 	pub fn is_busy(&self) -> bool {
 		self.status == Status::DoNotDisturb
@@ -560,6 +566,16 @@ impl Store {
 		ids.dedup();
 		ids.truncate(100); // the most that the gateway takes
 		ids
+	}
+
+	/// Everyone that we have this relationship with, by name.
+	pub fn related(&self, kind: u32) -> Vec<Id> {
+		let mut users: Vec<Id> = (self.relationships.iter())
+			.filter(|(_, theirs)| **theirs == kind)
+			.map(|(user, _)| *user)
+			.collect();
+		users.sort_by_cached_key(|user| (self.user_name(None, *user).to_lowercase(), *user));
+		users
 	}
 
 	pub fn dm_with(&self, user: Id) -> Option<Id> {
@@ -843,16 +859,13 @@ impl Store {
 		if let Some(user) = user {
 			self.remember_user(&user);
 		}
-		self.friends.retain(|friend| *friend != id);
-		if kind == RELATIONSHIP_FRIEND {
-			self.friends.push(id);
-		}
+		self.relationships.insert(id, kind);
 	}
 
 	fn on_ready(&mut self, ready: Ready) {
 		self.guilds.clear();
 		self.dms.clear();
-		self.friends.clear();
+		self.relationships.clear();
 		self.read_marks.clear();
 		self.typing.clear();
 		self.voice_states.clear();
@@ -903,7 +916,9 @@ impl Store {
 			}
 			Update::SettingsSet(settings) => self.set_settings(settings),
 			Update::RelationshipSet(relationship) => self.set_relationship(relationship),
-			Update::RelationshipRemove(id) => self.friends.retain(|friend| *friend != id),
+			Update::RelationshipRemove(id) => {
+				self.relationships.remove(&id);
+			}
 
 			Update::GuildCreate(guild) => self.set_guild(*guild),
 			Update::GuildUpdate(update) => {
@@ -1298,7 +1313,8 @@ mod tests {
 	fn reads_ready() {
 		let store = store();
 		assert_eq!(store.me.username, "me");
-		assert_eq!(store.friends, [Id(BOB)]);
+		assert_eq!(store.related(crate::net::types::relationship::FRIEND), [Id(BOB)]);
+		assert_eq!(store.related(crate::net::types::relationship::BLOCKED), [Id(3)]);
 		assert_eq!(store.guilds.len(), 2);
 		// The odd channel is skipped and the rest survives.
 		assert_eq!(store.guilds[0].channels.len(), 1);

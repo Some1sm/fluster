@@ -22,7 +22,7 @@
 //! whether they are muted, comes from the gateway and isn't known here.
 
 use std::{
-	collections::{HashMap, HashSet},
+	collections::{BTreeMap, HashMap, HashSet},
 	sync::{Arc, Mutex},
 	time::{Duration, Instant},
 };
@@ -54,8 +54,8 @@ use tokio::{
 };
 
 use crate::{
-	net::{Event, Events, Image},
-	settings::{Codec, Settings},
+	net::{Event, Events, Image, types::Id},
+	settings::{Codec, PersonSound, Settings},
 };
 use audio::{Audio, Chime};
 pub use audio::{Ringtone, SoundDevice, SoundTest, TestPhase};
@@ -416,6 +416,7 @@ async fn run(
 	}
 
 	let (captured, mut capture_events) = unbounded_channel();
+	let people = Arc::new(Mutex::new(settings.people.clone()));
 	let mut call = Call {
 		room,
 		output,
@@ -429,6 +430,7 @@ async fn run(
 		watching: HashSet::new(),
 		receiving: HashMap::new(),
 		meter: Meter::default(),
+		people,
 	};
 	call.start_audio(is_deaf, talk_key).await;
 	call.subscribe();
@@ -480,6 +482,8 @@ struct Call {
 	/// The tasks that read what comes in. Pictures also have a stream that they belong to.
 	receiving: HashMap<TrackSid, (JoinHandle<()>, Option<StreamId>)>,
 	meter: Meter,
+	/// What was changed about how we hear others.
+	people: Arc<Mutex<BTreeMap<Id, PersonSound>>>,
 }
 
 /// A camera or a screen that is being sent.
@@ -536,6 +540,7 @@ impl Call {
 		{
 			sending.capture.change(settings.screen.clone());
 		}
+		self.people.lock().unwrap().clone_from(&settings.people);
 		self.settings = settings;
 		if let Some(mut audio) = self.audio.take() {
 			audio.change(&self.settings.sound);
@@ -835,9 +840,16 @@ impl Call {
 				};
 				let mut frames =
 					NativeAudioStream::new(track.rtc_track(), audio::RATE as i32, i32::from(audio::VOICE_CHANNELS));
+				let (user, people) = (user_of(&participant.identity()), Arc::clone(&self.people));
 				let task = async move {
 					while let Some(frame) = frames.next().await {
-						speaker.play(&frame.data);
+						let sound = user.and_then(|user| people.lock().unwrap().get(&user).copied());
+						let volume = match (sound.unwrap_or_default(), is_person) {
+							(sound, true) if sound.is_muted => 0,
+							(sound, true) => sound.volume,
+							(sound, false) => sound.screen_volume,
+						};
+						speaker.play(&frame.data, processing::gain(volume));
 					}
 				};
 				(tokio::spawn(task), None)
@@ -885,6 +897,10 @@ fn connection_of(identity: &ParticipantIdentity) -> String {
 	identity.splitn(3, '_').nth(2).unwrap_or(identity).to_owned()
 }
 
+fn user_of(identity: &ParticipantIdentity) -> Option<Id> {
+	identity.as_str().split('_').nth(1)?.parse().ok().map(Id)
+}
+
 fn explain(reason: DisconnectReason) -> &'static str {
 	match reason {
 		DisconnectReason::DuplicateIdentity => "you joined from somewhere else",
@@ -906,6 +922,8 @@ mod tests {
 		let connection = |identity: &str| connection_of(&identity.to_owned().into());
 		assert_eq!(connection("user_123_ab_c-d"), "ab_c-d");
 		assert_eq!(connection("someone"), "someone");
+		let user = |identity: &str| user_of(&identity.to_owned().into());
+		assert_eq!((user("user_123_ab_c-d"), user("someone")), (Some(Id(123)), None));
 	}
 
 	#[test]

@@ -262,7 +262,15 @@ pub struct ReadState {
 	pub last_message_id: Option<Id>,
 }
 
-pub const RELATIONSHIP_FRIEND: u32 = 1;
+/// How we stand to someone else.
+pub mod relationship {
+	pub const FRIEND: u32 = 1;
+	pub const BLOCKED: u32 = 2;
+	/// They want to be our friend.
+	pub const INCOMING: u32 = 3;
+	/// We want to be their friend.
+	pub const OUTGOING: u32 = 4;
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Relationship {

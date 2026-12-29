@@ -26,8 +26,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
+	Friendship,
 	altcha::{self, AltchaError},
-	types::{Channel, Discovery, Id, Message, Status, parse_list},
+	types::{Channel, Discovery, Id, Message, Status, parse_list, relationship},
 	upload::{self, Progress, Upload},
 };
 use crate::{
@@ -490,6 +491,18 @@ impl Api {
 			.request(Method::POST, "/users/@me/channels", Some(&body), None)
 			.await?;
 		Ok(serde_json::from_value(channel)?)
+	}
+
+	pub async fn change_relationship(&self, user: Id, change: Friendship) -> Result<(), ApiError> {
+		let (method, body) = match change {
+			Friendship::Ask => (Method::POST, Some(json!({}))),
+			Friendship::Accept => (Method::PUT, Some(json!({"type": relationship::FRIEND}))),
+			Friendship::Block => (Method::PUT, Some(json!({"type": relationship::BLOCKED}))),
+			Friendship::Remove => (Method::DELETE, None),
+		};
+		let path = format!("/users/@me/relationships/{user}");
+		self.request(method, &path, body.as_ref(), None).await?;
+		Ok(())
 	}
 
 	pub async fn accept_invite(&self, code: &str) -> Result<(), ApiError> {

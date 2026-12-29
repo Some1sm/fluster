@@ -30,6 +30,8 @@ small changes, are in [vendor](vendor). Each one has a Readme.md that says what 
 - Reading and writing messages: history, replies, edits, deleting, reactions, typing indicators.
 - **Formatting**: select text and choose code, bold, italic and more, see [below](#formatting).
 - **Who is there**: the members of a community, next to the chat. The button at the top right hides them.
+- **A right click on someone**, anywhere: make their voice or their shared screen louder or quieter, mute them only for
+  yourself, write to them, send or answer a friend request, or block them.
 - **Voice and video**: voice channels, and calls in direct messages and groups with ringing. With your camera,
   screen sharing with sound, and watching what others share, also in fullscreen, all end-to-end encrypted if the server wants that.
 - **Sending files**: with the paperclip, by pasting files or a picture, or by dropping them on the window.
@@ -60,7 +62,6 @@ Calls:
 
 - They need a server that uses LiveKit. Fluxer's newer voice server and calls directly between two devices
   aren't supported. Fluster tells you when a channel needs the official app.
-- There are no volume controls for single people.
 - In encrypted calls, the screen is always shared with VP8 or VP9. H.264 and AV1 don't work reliably with the
   encryption of LiveKit's library.
 - On X11, screen sharing always shows the first screen. On Wayland, your desktop asks which screen or window you want
