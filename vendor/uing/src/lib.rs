@@ -162,6 +162,14 @@ pub enum TextInputAction {
 	MoveUpParagraph,
 	/// Move the caret one paragraph down.
 	MoveDownParagraph,
+	/// Move the caret to the start of the line.
+	MoveLineStart,
+	/// Move the caret to the end of the line.
+	MoveLineEnd,
+	/// Move the caret to the start of the text.
+	MoveTextStart,
+	/// Move the caret to the end of the text.
+	MoveTextEnd,
 	/// Delete one character to the left.
 	DeleteLeftChar,
 	/// Delete one character to the right.

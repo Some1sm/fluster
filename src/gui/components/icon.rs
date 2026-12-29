@@ -35,8 +35,14 @@ pub enum PhosphorIcon {
 	Bell = 0xe0ce,
 	Browser = 0xe0f4,
 	CaretDown = 0xe136,
+	CaretUp = 0xe13c,
+	CellSignalFull = 0xe142,
+	CellSignalLow = 0xe146,
+	CellSignalMedium = 0xe148,
 	ChatCircle = 0xe168,
 	Check = 0xe182,
+	Code = 0xe1bc,
+	CodeBlock = 0xeafe,
 	Control = 0xeca6,
 	Copy = 0xe1ca,
 	CornersIn = 0xe1ce,
@@ -63,10 +69,15 @@ pub enum PhosphorIcon {
 	PhoneDisconnect = 0xe3bc,
 	Play = 0xe3d0,
 	Plus = 0xe3d4,
+	Quotes = 0xe660,
 	Robot = 0xe762,
 	SignOut = 0xe42a,
 	SpeakerHigh = 0xe44a,
 	Stop = 0xe46c,
+	TextB = 0xe5be,
+	TextItalic = 0xe5c0,
+	TextStrikethrough = 0xe5c2,
+	TextUnderline = 0xe5c4,
 	Trash = 0xe4a6,
 	User = 0xe4c2,
 	Users = 0xe4d6,
@@ -85,7 +96,15 @@ pub fn phosphor_icon(
 ) -> WidgetBuilder<'_> {
 	match icon {
 		// Filled, these are only a disc with a few lines in it.
-		PhosphorIcon::MagnifyingGlass | PhosphorIcon::Paperclip => phosphor_icon_bold(ui, key, icon, font_size, color),
+		PhosphorIcon::MagnifyingGlass
+		| PhosphorIcon::Paperclip
+		| PhosphorIcon::Code
+		| PhosphorIcon::CodeBlock
+		| PhosphorIcon::Quotes
+		| PhosphorIcon::TextB
+		| PhosphorIcon::TextItalic
+		| PhosphorIcon::TextStrikethrough
+		| PhosphorIcon::TextUnderline => phosphor_icon_bold(ui, key, icon, font_size, color),
 		_ => phosphor_icon_fill(ui, key, icon, font_size, color),
 	}
 }

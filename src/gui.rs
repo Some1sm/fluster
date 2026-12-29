@@ -35,6 +35,7 @@ use winit::{
 
 use crate::{
 	gui::{
+		format::Format,
 		images::Images,
 		pages::{
 			chat::{ChatState, Connection, zoom_in, zoom_out},
@@ -53,6 +54,7 @@ use crate::{
 pub use context::*;
 
 mod context;
+mod format;
 mod images;
 mod keys;
 mod text;
@@ -150,12 +152,15 @@ impl MainScene {
 		const TWEMOJI_COLR: &[u8] = include_bytes!("../assets/fonts/TwemojiCOLRv0.trimmed.ttf");
 		// const NOTO_COLOR_EMOJI: &[u8] = include_bytes!("../assets/fonts/NotoColorEmoji.trimmed.ttf");
 		const IBM_PLEX_SANS: &[u8] = include_bytes!("../assets/fonts/IBMPlexSans-VariableFont_wdth,wght.ttf");
+		const IBM_PLEX_SANS_ITALIC: &[u8] =
+			include_bytes!("../assets/fonts/IBMPlexSans-Italic-VariableFont_wdth,wght.ttf");
 		const BRICOLAGE_GROTESQUE: &[u8] = include_bytes!("../assets/fonts/BricolageGrotesque-ExtraBold.trimmed.ttf");
 		const PHOSPHOR_FILL_ICONS: &[u8] = include_bytes!("../assets/fonts/Phosphor-Fill.trimmed.ttf");
 		const PHOSPHOR_BOLD_ICONS: &[u8] = include_bytes!("../assets/fonts/Phosphor-Bold.trimmed.ttf");
 		ui.register_font(Arc::new(TWEMOJI_COLR));
 		// ui.register_font(Arc::new(NOTO_COLOR_EMOJI));
 		ui.register_font(Arc::new(IBM_PLEX_SANS));
+		ui.register_font(Arc::new(IBM_PLEX_SANS_ITALIC));
 		ui.register_font(Arc::new(BRICOLAGE_GROTESQUE));
 		ui.register_font(Arc::new(PHOSPHOR_FILL_ICONS));
 		ui.register_font(Arc::new(PHOSPHOR_BOLD_ICONS));
@@ -294,6 +299,14 @@ impl UingApp<KeyEvent> for MainScene {
 					true => TextInputAction::MoveDownParagraph,
 					false => TextInputAction::MoveDownLine,
 				},
+				(ElementState::Pressed, Key::Named(NamedKey::Home)) => match ui.modifier_ctrl() {
+					true => TextInputAction::MoveTextStart,
+					false => TextInputAction::MoveLineStart,
+				},
+				(ElementState::Pressed, Key::Named(NamedKey::End)) => match ui.modifier_ctrl() {
+					true => TextInputAction::MoveTextEnd,
+					false => TextInputAction::MoveLineEnd,
+				},
 				(ElementState::Pressed, Key::Named(NamedKey::Enter)) if ui.modifier_shift() => TextInputAction::NewLine,
 				(ElementState::Pressed, Key::Named(NamedKey::Enter)) => TextInputAction::SubmitPress,
 				(ElementState::Released, Key::Named(NamedKey::Enter)) => TextInputAction::SubmitRelease,
@@ -382,6 +395,22 @@ fn set_text_input(ui: &mut UiContext, key: WidgetKey, text: &str) {
 		input.editor.set_text(text);
 	}
 	ui.request_next_frame();
+}
+
+/// The usual keys for the looks of a text.
+fn format_for_key(key: &str, ui: &UiContext) -> Option<Format> {
+	if !ui.modifier_ctrl() || ui.modifier_alt() {
+		return None;
+	}
+	Some(match (key.to_lowercase().as_str(), ui.modifier_shift()) {
+		("b", false) => Format::Bold,
+		("i", false) => Format::Italic,
+		("u", false) => Format::Underline,
+		("e", false) => Format::Code,
+		("e", true) => Format::CodeBlock,
+		("x", true) => Format::Strikethrough,
+		_ => return None,
+	})
 }
 
 impl SceneState {
@@ -567,6 +596,9 @@ impl SceneState {
 		if is_focused(chat.composer_key) {
 			match &key_event.logical_key {
 				Key::Character(key) if key == "v" && ui.modifier_ctrl() => return self.paste_files(),
+				Key::Character(key) if let Some(format) = format_for_key(key, ui) => chat.format = Some(format),
+				// A block of code has more than one line.
+				_ if is_enter && !ui.modifier_ctrl() && chat.is_writing_code(ui) => return false,
 				// Holding the key down must not send the same thing over and over.
 				_ if is_enter => chat.submit = !key_event.repeat,
 				Key::Named(NamedKey::Escape) => chat.cancel = true,
@@ -684,6 +716,7 @@ impl SceneState {
 			Event::DesktopKeys(keys) => self.chat.desktop_keys = Some(keys),
 			Event::Bots(answer) => self.chat.bots.on_answer(answer, ui),
 
+			Event::Ping(time) => self.chat.ping = Some(time),
 			Event::Resumed => {
 				self.chat.connection = Connection::Online;
 				self.images.retry_failed();

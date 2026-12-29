@@ -504,10 +504,18 @@ fn user_area(view: &View, ui: &mut UiContext) -> WidgetReaction {
 					Connection::Reconnecting => (t!("chat.connecting"), theme.status_warning),
 					Connection::Offline => (t!("chat.offline"), theme.status_danger),
 				};
+				let line = (ui.build_widget(wk!())).size_hug_round().flex_row(SPACING_1_5).build();
 				let status = ui
 					.label(wk!(), &status, &theme.tp_regular(FONT_SIZE_XS).color(color))
 					.build();
-				ui.add_child(labels, status);
+				ui.add_child(line, status);
+				if let Some(ping) = view.chat.ping.filter(|_| view.chat.connection == Connection::Online) {
+					let ping = t!("connection.milliseconds", number => ping.as_millis().max(1));
+					let tp = theme.tp_regular(FONT_SIZE_XS).color(theme.text_tertiary);
+					let ping = ui.label(wk!(), &ping, &tp).build();
+					ui.add_child(line, ping);
+				}
+				ui.add_child(labels, line);
 			}
 			ui.add_child(person, labels);
 		}

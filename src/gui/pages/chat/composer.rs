@@ -35,6 +35,7 @@ use crate::{
 			button::{ButtonBuilder, ButtonSize, ButtonStyle},
 			icon::{PhosphorIcon, phosphor_icon},
 		},
+		format::Format,
 		text,
 		theme::*,
 	},
@@ -54,11 +55,19 @@ pub fn composer(view: &View, ui: &mut UiContext, channel: &Channel) -> (WidgetRe
 		.build();
 
 	compose_banner(view, ui, footer.id());
+	let key = wk!();
+	let has_selection =
+		(ui.get_text_input(key.hash())).is_some_and(|input| !input.editor.raw_selection().is_collapsed());
+	if view.chat.show_formats || has_selection {
+		format_buttons(view, ui, footer.id());
+	}
+	if let Some(format) = view.chat.format {
+		view.act(Action::Format(format));
+	}
 	if view.chat.editing.is_none() {
 		chosen_files(view, ui, footer.id());
 	}
 
-	let key = wk!();
 	let text_height = (ui.get_text_input(key.hash()))
 		.and_then(|input| input.editor.try_layout())
 		.map_or(0.0, |layout| layout.height() / ui.scale_factor());
@@ -88,6 +97,18 @@ pub fn composer(view: &View, ui: &mut UiContext, channel: &Channel) -> (WidgetRe
 		}
 		ui.add_child(row, attach);
 	}
+	let formats = ButtonBuilder::new()
+		.style(match view.chat.show_formats {
+			true => ButtonStyle::Secondary,
+			false => ButtonStyle::GhostMuted,
+		})
+		.icon_start(Some(PhosphorIcon::Code))
+		.anchorigin(uing::Anchor::BOTTOM_LEFT)
+		.build(ui, theme, wk!());
+	if formats.l_clicked() {
+		view.act(Action::ToggleFormats);
+	}
+	ui.add_child(row, formats);
 	let input = ui.text_input(
 		key,
 		|b| {
@@ -125,7 +146,8 @@ pub fn composer(view: &View, ui: &mut UiContext, channel: &Channel) -> (WidgetRe
 	}
 
 	let typing = ui.build_widget(wk!()).size_wh(FILL, fixed(24.0)).clip_content().build();
-	if let Some(who) = typing_text(view, channel) {
+	let hint = view.chat.is_writing_code(ui).then(|| t!("format.in_code").into_owned());
+	if let Some(who) = hint.or_else(|| typing_text(view, channel)) {
 		let tp = theme.tp_regular(FONT_SIZE_XS).color(theme.text_tertiary);
 		let who = ui.label(wk!(), &who, &tp).center_left().build();
 		ui.add_child(typing, who);
@@ -133,6 +155,38 @@ pub fn composer(view: &View, ui: &mut UiContext, channel: &Channel) -> (WidgetRe
 	ui.add_child(footer, typing);
 
 	(footer, (key, input.id()))
+}
+
+/// For the selected text, or for what is typed next.
+fn format_buttons(view: &View, ui: &mut UiContext, footer: WidgetId) {
+	let row = (ui.build_widget(wk!()))
+		.size_wh(FILL, HUG_ROUND)
+		.flex_row_wrap(SPACING_1)
+		.pad_hv(0.0, SPACING_1)
+		.build();
+	for (i, format) in Format::ALL.into_iter().enumerate() {
+		let (icon, label) = match format {
+			Format::CodeBlock => (PhosphorIcon::CodeBlock, Some(t!("format.code_block"))),
+			Format::Code => (PhosphorIcon::Code, Some(t!("format.code"))),
+			Format::Bold => (PhosphorIcon::TextB, None),
+			Format::Italic => (PhosphorIcon::TextItalic, None),
+			Format::Underline => (PhosphorIcon::TextUnderline, None),
+			Format::Strikethrough => (PhosphorIcon::TextStrikethrough, None),
+			Format::Spoiler => (PhosphorIcon::EyeSlash, Some(t!("format.spoiler"))),
+			Format::Quote => (PhosphorIcon::Quotes, Some(t!("format.quote"))),
+		};
+		let button = (ButtonBuilder::new())
+			.style(ButtonStyle::GhostMuted)
+			.size(ButtonSize::Small)
+			.icon_start(Some(icon))
+			.label(label.as_deref())
+			.build(ui, view.theme, wk!(i));
+		if button.l_clicked() {
+			view.act(Action::Format(format));
+		}
+		ui.add_child(row, button);
+	}
+	ui.add_child(footer, row);
 }
 
 /// The files that the next message is going to have.

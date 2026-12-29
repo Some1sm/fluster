@@ -19,11 +19,14 @@
 
 //! Turns the text of messages into something that can be drawn.
 //!
-//! A text widget has a single style, so this only does what makes a difference for understanding a
-//! message: names instead of IDs, code, links and spoilers. Other markup stays the way it was typed.
+//! What messages look like: names instead of IDs, styles, code, quotes, links and spoilers. Other markup stays the
+//! way it was typed.
 
 use jiff::{Timestamp, Zoned, tz::TimeZone};
 
+use uing::TextSpan;
+
+use super::format;
 use crate::{
 	net::types::{Id, Message},
 	store::Store,
@@ -31,7 +34,8 @@ use crate::{
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Block {
-	Text(String),
+	Text(String, Vec<TextSpan>),
+	Quote(String, Vec<TextSpan>),
 	Code(String),
 	Link(String),
 	/// Something behind it is hidden until the person asks for it.
@@ -98,29 +102,40 @@ fn text_blocks(text: &str, names: &impl Names, reveal: bool, blocks: &mut Vec<Bl
 	let mut lines: Vec<&str> = Vec::new();
 	let mut links: Vec<String> = Vec::new();
 
-	let mut flush = |lines: &mut Vec<&str>, links: &mut Vec<String>| {
+	let mut is_quote = false;
+	let mut flush = |lines: &mut Vec<&str>, links: &mut Vec<String>, is_quote: bool| {
 		let text = lines.join("\n");
 		if !text.trim().is_empty() {
-			blocks.push(Block::Text(text.trim_matches('\n').to_owned()));
+			let (text, spans) = format::read(text.trim_matches('\n'));
+			blocks.push(match is_quote {
+				true => Block::Quote(text, spans),
+				false => Block::Text(text, spans),
+			});
 		}
 		lines.clear();
 		blocks.extend(links.drain(..).map(Block::Link));
 	};
 
 	for line in text.split('\n') {
+		let quoted = line.strip_prefix("> ");
+		if quoted.is_some() != is_quote {
+			flush(&mut lines, &mut links, is_quote);
+			is_quote = quoted.is_some();
+		}
+		let line = quoted.unwrap_or(line);
 		let found = find_links(line);
 		if let [link] = &found[..]
 			&& line.trim().trim_matches(['<', '>']) == link
 		{
-			flush(&mut lines, &mut links);
+			flush(&mut lines, &mut links, is_quote);
 			links.push(link.clone());
-			flush(&mut lines, &mut links);
+			flush(&mut lines, &mut links, is_quote);
 		} else {
 			lines.push(line);
 			links.extend(found);
 		}
 	}
-	flush(&mut lines, &mut links);
+	flush(&mut lines, &mut links, is_quote);
 
 	if has_spoiler && !reveal {
 		blocks.push(Block::Spoiler);
@@ -288,6 +303,7 @@ pub fn preview(content: &str, names: &impl Names) -> String {
 		.split_whitespace()
 		.collect::<Vec<_>>()
 		.join(" ");
+	let (line, _) = format::read(&line);
 	match line.char_indices().nth(120) {
 		Some((end, _)) => format!("{}…", &line[..end]),
 		None => line,
@@ -317,11 +333,19 @@ mod tests {
 	}
 
 	fn text(s: &str) -> Block {
-		Block::Text(s.into())
+		Block::Text(s.into(), Vec::new())
 	}
 
 	fn link(s: &str) -> Block {
 		Block::Link(s.into())
+	}
+
+	#[test]
+	fn quotes() {
+		let quote = |s: &str| Block::Quote(s.into(), Vec::new());
+		assert_eq!(parse("> a\n> b\nc\n> d"), [quote("a\nb"), text("c"), quote("d")]);
+		assert_eq!(parse(">a > b"), [text(">a > b")]);
+		assert_eq!(preview("**a** `b`", &TestNames), "a b");
 	}
 
 	#[test]

@@ -323,6 +323,68 @@ impl Status {
 	}
 }
 
+/// A part of the list of everyone who can see a channel. The server sorts it, and only sends what we asked for.
+#[derive(Debug, Clone, Deserialize)]
+pub struct MemberListUpdate {
+	pub guild_id: Id,
+	pub channel_id: Id,
+	#[serde(default, deserialize_with = "lenient")]
+	pub groups: Vec<MemberGroup>,
+	#[serde(default, deserialize_with = "lenient")]
+	pub ops: Vec<MemberListChange>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct MemberGroup {
+	/// A role, `online` or `offline`.
+	pub id: String,
+	#[serde(default, deserialize_with = "nullable")]
+	pub count: u32,
+}
+
+/// These items are now at these places.
+#[derive(Debug, Clone, Deserialize)]
+pub struct MemberListChange {
+	/// Both ends belong to it.
+	pub range: (u32, u32),
+	#[serde(default, deserialize_with = "nullable")]
+	pub items: Vec<MemberListItem>,
+}
+
+/// The titles of the groups are items too. They have no member, and are the same as in the list of groups.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct MemberListItem {
+	#[serde(default)]
+	pub member: Option<ListedMember>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ListedMember {
+	#[serde(flatten)]
+	pub member: Member,
+	#[serde(default)]
+	pub presence: Option<Presence>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Presence {
+	#[serde(default, deserialize_with = "nullable")]
+	pub status: String,
+	#[serde(default)]
+	pub custom_status: Option<CustomStatus>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct CustomStatus {
+	#[serde(default, deserialize_with = "nullable")]
+	pub text: String,
+	/// An emoji, or the name of a custom one.
+	#[serde(default, deserialize_with = "nullable")]
+	pub emoji_name: String,
+	#[serde(default)]
+	pub emoji_id: Option<Id>,
+}
+
 /// The settings of the account that are used here.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct UserSettings {
@@ -640,6 +702,11 @@ pub enum Update {
 		guild_id: Id,
 		members: Vec<Member>,
 	},
+	MemberRemove {
+		guild_id: Id,
+		user_id: Id,
+	},
+	MemberList(Box<MemberListUpdate>),
 	ChannelsSet(Vec<Channel>),
 	ChannelDelete(Channel),
 	RecipientAdd {
@@ -702,7 +769,6 @@ pub const IGNORED_EVENTS: &[&str] = &[
 	"PRESENCE_UPDATE",
 	"SESSIONS_REPLACE",
 	"USER_NOTE_UPDATE",
-	"GUILD_MEMBER_LIST_UPDATE",
 	"GUILD_EMOJIS_UPDATE",
 	"GUILD_STICKERS_UPDATE",
 	"GUILD_AUDIT_LOG_ENTRY_CREATE",
@@ -743,6 +809,11 @@ pub fn parse_dispatch(event: &str, d: Value) -> serde_json::Result<Option<Update
 		guild_id: Id,
 		#[serde(flatten)]
 		member: Member,
+	}
+	#[derive(Deserialize)]
+	struct MemberRemove {
+		guild_id: Id,
+		user: OnlyId,
 	}
 	#[derive(Deserialize)]
 	struct MembersChunk {
@@ -832,6 +903,14 @@ pub fn parse_dispatch(event: &str, d: Value) -> serde_json::Result<Option<Update
 			let MembersChunk { guild_id, members } = from_value(d)?;
 			Update::MembersSet { guild_id, members }
 		}
+		"GUILD_MEMBER_REMOVE" => {
+			let MemberRemove { guild_id, user } = from_value(d)?;
+			Update::MemberRemove {
+				guild_id,
+				user_id: user.id,
+			}
+		}
+		"GUILD_MEMBER_LIST_UPDATE" => Update::MemberList(from_value(d)?),
 		"CHANNEL_CREATE" | "CHANNEL_UPDATE" => Update::ChannelsSet(vec![from_value(d)?]),
 		"CHANNEL_UPDATE_BULK" => Update::ChannelsSet(from_value::<ChannelsBulk>(d)?.channels),
 		"CHANNEL_DELETE" => Update::ChannelDelete(from_value(d)?),

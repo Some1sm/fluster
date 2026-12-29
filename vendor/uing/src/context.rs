@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 use std::f32::consts::TAU;
 use std::fmt::Write as _;
-use std::hash::Hasher;
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
@@ -13,7 +13,9 @@ use arboard::Clipboard;
 use cursor_icon::CursorIcon;
 use frienderer::glam::{UVec2, Vec2, Vec2Swizzles, Vec4, dvec2, uvec2, vec2};
 use frienderer::parley::fontique::{Blob, FontInfoOverride};
-use frienderer::parley::{self, Affinity, FontContext, Selection};
+use frienderer::parley::{
+	self, Affinity, FontContext, FontFamily, FontStyle, FontWeight, Selection, StyleProperty,
+};
 use rustc_hash::{FxHashMap, FxHasher};
 
 use frienderer::{
@@ -154,6 +156,8 @@ pub struct UiContext {
 	focus_current: Option<WidgetId>,
 	focus_pressed: (bool, bool),
 	had_focus_before_frame: bool,
+	/// Whether something got the focus since the mouse was pressed. Letting go doesn't take it away then.
+	got_focus_since_press: bool,
 
 	// Intrusive linked list to keep track of selectable text elements.
 	// Is reset every frame.
@@ -282,6 +286,7 @@ impl UiContext {
 			focus_current: None,
 			focus_pressed: (false, false),
 			had_focus_before_frame: false,
+			got_focus_since_press: false,
 
 			text_context,
 			text_layouts: FxHashMap::default(),
@@ -956,7 +961,7 @@ impl UiContext {
 			self.curr_cursor_icon = CursorIcon::Cell;
 		}
 
-		if self.mouse.l_pressed_end() && self.had_focus_before_frame {
+		if self.mouse.l_pressed_end() && self.had_focus_before_frame && !self.got_focus_since_press {
 			self.focus_current = None;
 		}
 	}
@@ -1410,6 +1415,7 @@ impl UiContext {
 		self.mouse.m_pressed.0 = is_pressed && button == M::Middle;
 
 		if self.mouse.l_pressed_start() {
+			self.got_focus_since_press = false;
 			let start_press_instant = Instant::now();
 
 			let fudge: f32 = 4.0 * self.scale_factor;
@@ -1770,6 +1776,7 @@ impl UiContext {
 	/// Focus on this widget. Use `None` to unfocus.
 	pub fn focus_on(&mut self, id: Option<WidgetId>) {
 		self.focus_current = id;
+		self.got_focus_since_press = id.is_some();
 
 		if let Some(id) = id {
 			let widget = &self.widgets[id];
@@ -1854,6 +1861,7 @@ impl UiContext {
 					| ((text_props.underline as u8) << 2)
 					| ((text_props.strikethrough as u8) << 3),
 			);
+			text_props.spans.hash(&mut hasher);
 			WidgetTextKey(hasher.finish())
 		};
 
@@ -1862,6 +1870,24 @@ impl UiContext {
 			text_layout: (self.text_context).build_text(text_props.align, text_props.color, text, |builder| {
 				for style_property in text_props.into_style_properties() {
 					builder.push_default(style_property);
+				}
+				for span in text_props.spans {
+					if span.monospace {
+						let family = FontFamily::Source("'JetBrainsMono Nerd Font', 'JetBrains Mono', monospace".into());
+						builder.push(StyleProperty::FontFamily(family), span.range.clone());
+					}
+					if span.bold {
+						builder.push(StyleProperty::FontWeight(FontWeight::BOLD), span.range.clone());
+					}
+					if span.italic {
+						builder.push(StyleProperty::FontStyle(FontStyle::Italic), span.range.clone());
+					}
+					if span.underline {
+						builder.push(StyleProperty::Underline(true), span.range.clone());
+					}
+					if span.strikethrough {
+						builder.push(StyleProperty::Strikethrough(true), span.range.clone());
+					}
 				}
 			}),
 		});
@@ -1976,6 +2002,14 @@ impl UiContext {
 		}
 	}
 
+	/// Select a part of a text input. The range is in bytes. An empty one moves the caret.
+	pub fn select_input_text(&mut self, key: WidgetKeyHash, range: std::ops::Range<usize>) {
+		let Some(tis) = self.text_inputs.get_mut(&key) else { return };
+		let (font_ctx, layout_ctx) = self.text_context.contexts_mut();
+		(tis.editor.driver(font_ctx, layout_ctx)).select_byte_range(range.start, range.end);
+		self.request_next_frame();
+	}
+
 	/// Process a text input action.
 	///
 	/// `uing` is keyboard-shortcut-agnostic, you are responsible for matching
@@ -2034,6 +2068,15 @@ impl UiContext {
 			TextInputAction::MoveRightChar => driver.move_right(),
 			TextInputAction::MoveRightWord if is_password => driver.move_to_line_end(),
 			TextInputAction::MoveRightWord => driver.move_word_right(),
+
+			TextInputAction::MoveLineStart if is_selecting => driver.select_to_line_start(),
+			TextInputAction::MoveLineEnd if is_selecting => driver.select_to_line_end(),
+			TextInputAction::MoveTextStart if is_selecting => driver.select_to_text_start(),
+			TextInputAction::MoveTextEnd if is_selecting => driver.select_to_text_end(),
+			TextInputAction::MoveLineStart => driver.move_to_line_start(),
+			TextInputAction::MoveLineEnd => driver.move_to_line_end(),
+			TextInputAction::MoveTextStart => driver.move_to_text_start(),
+			TextInputAction::MoveTextEnd => driver.move_to_text_end(),
 
 			TextInputAction::MoveUpLine if is_selecting => driver.select_up(),
 			TextInputAction::MoveDownLine if is_selecting => driver.select_down(),

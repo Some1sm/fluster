@@ -28,7 +28,7 @@ use crate::{
 		gateway::OwnVoiceState,
 		types::{Id, Update, VoiceServer},
 	},
-	voice::{Grant, StreamId, VoiceCommand, VoiceEvent},
+	voice::{Grant, Quality, StreamId, VoiceCommand, VoiceEvent},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -51,6 +51,8 @@ pub struct Call {
 	pub screen: bool,
 	/// The connections that are talking right now.
 	pub speaking: Vec<String>,
+	/// Of the connection to the voice server.
+	pub quality: Quality,
 	/// Everything that has pictures to show.
 	pub streams: Vec<StreamId>,
 	/// The screens of others that we look at.
@@ -117,6 +119,7 @@ impl Calls {
 			camera: false,
 			screen: false,
 			speaking: Vec::new(),
+			quality: Quality::default(),
 			streams: Vec::new(),
 			watching: Vec::new(),
 		});
@@ -347,6 +350,7 @@ impl Calls {
 			VoiceEvent::Reconnecting => call.phase = Phase::Reconnecting,
 			VoiceEvent::Speaking(speaking) => call.speaking = speaking,
 			VoiceEvent::Streams(streams) => call.streams = streams,
+			VoiceEvent::Quality(quality) => call.quality = quality,
 			VoiceEvent::Problem(problem) => return vec![Effect::Problem(Problem::Other(problem))],
 			VoiceEvent::Ended(reason) => {
 				let mut effects = self.leave(&[]);

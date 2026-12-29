@@ -24,7 +24,7 @@
 use std::{
 	collections::{HashMap, HashSet},
 	sync::{Arc, Mutex},
-	time::Duration,
+	time::{Duration, Instant},
 };
 
 use futures_util::StreamExt;
@@ -61,6 +61,8 @@ use audio::{Audio, Chime};
 pub use audio::{Ringtone, SoundDevice, SoundTest, TestPhase};
 use capture::{Capture, CaptureEvent, Source};
 pub use processing::{KeySource, TalkKey};
+use quality::Meter;
+pub use quality::{Quality, Rating, Route};
 use screen_sound::ScreenSound;
 pub use screen_sound::{Programs, Wanted};
 
@@ -68,6 +70,7 @@ mod audio;
 mod camera;
 mod capture;
 mod processing;
+mod quality;
 mod screen;
 mod screen_sound;
 
@@ -119,6 +122,7 @@ pub enum VoiceEvent {
 	},
 	/// The call goes on, but something is missing.
 	Problem(String),
+	Quality(Quality),
 }
 
 /// The newest picture of each stream.
@@ -424,6 +428,7 @@ async fn run(
 		captured,
 		watching: HashSet::new(),
 		receiving: HashMap::new(),
+		meter: Meter::default(),
 	};
 	call.start_audio(is_deaf, talk_key).await;
 	call.subscribe();
@@ -432,6 +437,8 @@ async fn run(
 		call.on_command(command).await;
 	}
 
+	let mut next_measurement = tokio::time::interval(quality::INTERVAL);
+	next_measurement.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 	loop {
 		tokio::select! {
 			command = commands.recv() => match command {
@@ -448,6 +455,7 @@ async fn run(
 				None => break,
 			},
 			Some(event) = capture_events.recv() => call.on_capture(event).await,
+			_ = next_measurement.tick() => call.measure().await,
 		}
 	}
 
@@ -471,6 +479,7 @@ struct Call {
 	watching: HashSet<StreamId>,
 	/// The tasks that read what comes in. Pictures also have a stream that they belong to.
 	receiving: HashMap<TrackSid, (JoinHandle<()>, Option<StreamId>)>,
+	meter: Meter,
 }
 
 /// A camera or a screen that is being sent.
@@ -502,6 +511,14 @@ impl Call {
 		match us.publish_track(LocalTrack::Audio(track.clone()), options).await {
 			Ok(_) => self.microphone = Some(track),
 			Err(e) => self.output.problem("The others can't hear you", e),
+		}
+	}
+
+	/// Nothing is said while there's no connection.
+	async fn measure(&mut self) {
+		if let Ok(Ok(stats)) = timeout(quality::INTERVAL, self.room.get_stats()).await {
+			let quality = (self.meter).measure(&stats.publisher_stats, &stats.subscriber_stats, Instant::now());
+			self.output.send(VoiceEvent::Quality(quality));
 		}
 	}
 

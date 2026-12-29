@@ -41,6 +41,7 @@ use crate::{
 	call::{Calls, Effect},
 	gui::{
 		SceneState,
+		format::{self, Format},
 		images::Images,
 		keys,
 		text::{self, StoreNames},
@@ -65,6 +66,7 @@ use crate::{
 
 mod composer;
 mod home;
+mod members;
 pub use home::invite_key;
 mod messages;
 mod search;
@@ -167,6 +169,14 @@ pub enum Action {
 	React(Id, Emoji),
 	RevealSpoilers(Id),
 
+	/// These places of a member list are on the screen.
+	WatchMembers(Option<WatchedMembers>),
+	/// Show or hide the list of members.
+	ToggleMembers,
+	/// Show or hide the details about the connection of the call.
+	ToggleConnection,
+	ToggleFormats,
+	Format(Format),
 	Submit,
 	PickFiles,
 	RemoveFile(usize),
@@ -176,9 +186,22 @@ pub enum Action {
 	DiscardUnsent(String),
 }
 
+/// The community, the channel, and the places in its list. The ends belong to them.
+type WatchedMembers = (Id, Id, Vec<(u32, u32)>);
+
 #[derive(Default)]
 pub struct ChatState {
 	pub connection: Connection,
+	/// How long the chat server took to answer the last time.
+	pub ping: Option<Duration>,
+	/// Whether the details about the connection of the call are shown.
+	show_connection: bool,
+	/// What the server keeps us up to date about.
+	watched_members: Option<WatchedMembers>,
+	/// Whether the buttons for bold text and so on are shown all the time.
+	show_formats: bool,
+	/// A key for one of them was pressed.
+	pub format: Option<Format>,
 	/// Base URLs of the server.
 	pub media: String,
 	pub webapp: String,
@@ -270,6 +293,14 @@ impl<'a> View<'a> {
 		self.actions.borrow_mut().push(action);
 	}
 
+	/// Ask for this part of the member list, unless we already did.
+	fn act_if_new_members(&self, guild: Id, channel: Id, ranges: Vec<(u32, u32)>) {
+		let watched = Some((guild, channel, ranges));
+		if self.chat.watched_members != watched {
+			self.act(Action::WatchMembers(watched));
+		}
+	}
+
 	fn names(&self) -> StoreNames<'a> {
 		StoreNames {
 			store: self.store,
@@ -351,6 +382,12 @@ pub fn chat(state: &mut SceneState, ui: &mut UiContext) -> WidgetReaction {
 			let panel = search::panel(&view, ui, search);
 			ui.add_child(window_frame, panel);
 			search_input = ui.widgets.get_id_from_key_hash(search_key().hash());
+		} else if view.chat.settings.show_members
+			&& let Some(guild) = view.chat.guild.and_then(|id| view.store.guild(id))
+			&& let Some(channel) = view.chat.channel
+		{
+			let panel = members::panel(&view, ui, guild, channel);
+			ui.add_child(window_frame, panel);
 		}
 	}
 
@@ -377,6 +414,7 @@ pub fn chat(state: &mut SceneState, ui: &mut UiContext) -> WidgetReaction {
 	chat.cancel = false;
 	chat.edit_last = false;
 	chat.typed = false;
+	chat.format = None;
 	chat.composer_key = composer.map(|(key, _)| key.hash());
 	if let (Some((_, id)), Some(text)) = (composer, &chat.compose) {
 		ui.focus_on(Some(id));
@@ -830,6 +868,7 @@ impl ChatState {
 			Update::Ready(_) => {
 				self.connection = Connection::Online;
 				self.requested_members.clear();
+				self.watched_members = None;
 				// The new session doesn't know what the old one was subscribed to.
 				if let Some(guild) = self.guild {
 					net.send(Command::Subscribe(guild));
@@ -929,6 +968,27 @@ impl ChatState {
 		self.list.take();
 	}
 
+	/// Put something like ** around the selected text, or where the cursor is.
+	fn format_text(&self, format: Format, ui: &mut UiContext) {
+		let Some(key) = self.composer_key else { return };
+		let Some(input) = ui.get_text_input(key) else { return };
+		let selection = input.editor.raw_selection().text_range();
+		let change = format::apply(format, input.editor.raw_text(), selection);
+		ui.focus_on(ui.widgets.get_id_from_key_hash(key));
+		ui.select_input_text(key, change.replaced);
+		ui.on_text_input_action(TextInputAction::Commit, false, &change.new, None);
+		ui.select_input_text(key, change.selection);
+	}
+
+	/// Whether the cursor is in a block of code. Enter doesn't send it then.
+	pub fn is_writing_code(&self, ui: &UiContext) -> bool {
+		let Some(input) = self.composer_key.and_then(|key| ui.get_text_input(key)) else {
+			return false;
+		};
+		let cursor = input.editor.raw_selection().focus().index();
+		(input.editor.raw_text().get(..cursor)).is_some_and(format::is_in_code)
+	}
+
 	fn composer_text<'a>(&self, ui: &'a UiContext) -> Option<&'a str> {
 		ui.get_text_input_content(self.composer_key?)
 	}
@@ -962,10 +1022,16 @@ impl ChatState {
 
 	fn act(&mut self, action: Action, store: &mut Store, net: &NetHandle, ui: &mut UiContext) {
 		// Asking twice is only for things that are about to happen.
-		if !matches!(action, Action::AskToDelete(_) | Action::MarkRead | Action::LoadOlder) {
+		if !matches!(
+			action,
+			Action::AskToDelete(_) | Action::MarkRead | Action::LoadOlder | Action::WatchMembers(_)
+		) {
 			self.confirm_delete = None;
 		}
-		if !matches!(action, Action::AskToSignOut | Action::MarkRead | Action::LoadOlder) {
+		if !matches!(
+			action,
+			Action::AskToSignOut | Action::MarkRead | Action::LoadOlder | Action::WatchMembers(_)
+		) {
 			self.confirm_sign_out = false;
 		}
 
@@ -1296,6 +1362,27 @@ impl ChatState {
 				self.forget_size(message);
 			}
 
+			Action::WatchMembers(watched) => {
+				if let Some((guild, channel, ranges)) = watched.clone() {
+					net.send(Command::WatchMembers { guild, channel, ranges });
+				}
+				self.watched_members = watched;
+			}
+			Action::ToggleMembers => {
+				let mut settings = self.settings.clone();
+				// The search takes their place, so they aren't visible while it's open.
+				settings.show_members = self.search.is_some() || !settings.show_members;
+				self.close_search(net);
+				self.change_settings(settings);
+			}
+			Action::ToggleConnection => self.show_connection = !self.show_connection,
+			Action::ToggleFormats => {
+				self.show_formats = !self.show_formats;
+				if let Some(key) = self.composer_key {
+					ui.focus_on(ui.widgets.get_id_from_key_hash(key));
+				}
+			}
+			Action::Format(format) => self.format_text(format, ui),
 			Action::Submit => self.submit(store, net, ui),
 			Action::PickFiles => {
 				if let Some(channel) = self.channel {
@@ -1351,7 +1438,7 @@ impl ChatState {
 
 	fn submit(&mut self, store: &mut Store, net: &NetHandle, ui: &UiContext) {
 		let Some(channel) = self.channel else { return };
-		let content = self.composer_text(ui).unwrap_or_default().trim().to_owned();
+		let content = format::close_code(self.composer_text(ui).unwrap_or_default().trim().to_owned());
 		let is_empty = content.is_empty();
 
 		if let Some(message) = self.editing.take() {

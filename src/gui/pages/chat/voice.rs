@@ -20,7 +20,7 @@
 
 use rust_i18n::t;
 use uing::{
-	UiContext, WidgetDim, WidgetKey, WidgetReaction,
+	UiContext, WidgetDim, WidgetId, WidgetKey, WidgetReaction,
 	components::ButtonColors,
 	glam::{Vec2, Vec4, vec2},
 	parley::FontWeight,
@@ -42,7 +42,7 @@ use crate::{
 		videos::Picture,
 	},
 	net::types::{Channel, VoiceState},
-	voice::StreamId,
+	voice::{Quality, Rating, Route, StreamId},
 };
 
 const GAP: f32 = SPACING_2;
@@ -211,11 +211,100 @@ pub fn panel(view: &View, ui: &mut UiContext) -> Option<WidgetReaction> {
 			view.act(Action::OpenChannel(call.channel));
 		}
 		ui.add_child(panel, place);
+		if call.phase == Phase::Connected {
+			connection(view, ui, panel.id(), &call.quality);
+		}
 
 		let controls = controls(view, ui, wk!(), call, 34.0);
 		ui.add_child(panel, controls);
 	}
 	Some(panel)
+}
+
+/// How good the connection is. A click shows all of it.
+fn connection(view: &View, ui: &mut UiContext, panel: WidgetId, quality: &Quality) {
+	let theme = view.theme;
+	let ping = |ping: Option<f64>| match ping {
+		Some(ping) => t!("connection.milliseconds", number => format!("{:.0}", ping.max(1.0))).into_owned(),
+		None => "–".to_owned(),
+	};
+	let percent = |lost: Option<f64>| lost.map_or("–".to_owned(), |lost| format!("{lost:.1} %"));
+
+	let (icon, color) = match quality.rating() {
+		Rating::Good => (PhosphorIcon::CellSignalFull, theme.status_online),
+		Rating::Medium => (PhosphorIcon::CellSignalMedium, theme.status_warning),
+		Rating::Bad => (PhosphorIcon::CellSignalLow, theme.status_danger),
+	};
+	let row = (ui.build_widget(wk!()))
+		.size_wh(FILL, fixed(20.0))
+		.flex_row(SPACING_1_5)
+		.cursor_icons(CursorIcon::Pointer, CursorIcon::Pointer)
+		.clickable()
+		.build();
+	let icon = phosphor_icon(ui, wk!(), icon, 16.0, color).center().build();
+	ui.add_child(row, icon);
+	let summary = match quality.ping {
+		Some(_) if quality.lost().is_none() => ping(quality.ping).into(),
+		Some(_) => t!("connection.summary", ping => ping(quality.ping), lost => percent(quality.lost())),
+		None => t!("connection.measuring"),
+	};
+	let color = if row.hovered() {
+		theme.text_primary
+	} else {
+		theme.text_secondary
+	};
+	let tp = theme.tp_regular(FONT_SIZE_XS).color(color);
+	let summary = ui.label(wk!(), &summary, &tp).not_selectable().center().build();
+	ui.add_child(row, summary);
+	let arrow = match view.chat.show_connection {
+		true => PhosphorIcon::CaretUp,
+		false => PhosphorIcon::CaretDown,
+	};
+	let arrow = phosphor_icon(ui, wk!(), arrow, 10.0, color).center().build();
+	ui.add_child(row, arrow);
+	if row.l_clicked() {
+		view.act(Action::ToggleConnection);
+	}
+	ui.add_child(panel, row);
+	if !view.chat.show_connection {
+		return;
+	}
+
+	let speed = |speed: f64| match speed {
+		1000.0.. => format!("{:.1} Mbit/s", speed / 1000.0),
+		_ => format!("{speed:.0} kbit/s"),
+	};
+	let route = match quality.route {
+		Some(Route::Udp) => "UDP".into(),
+		Some(Route::Tcp) => "TCP".into(),
+		Some(Route::Relay) => t!("connection.relay"),
+		None => "–".into(),
+	};
+	let details = [
+		(t!("connection.ping"), ping(quality.ping)),
+		(t!("connection.lost_in"), percent(quality.lost_in)),
+		(t!("connection.lost_out"), percent(quality.lost_out)),
+		(t!("connection.jitter"), ping(quality.jitter)),
+		(t!("connection.download"), speed(quality.download)),
+		(t!("connection.upload"), speed(quality.upload)),
+		(t!("connection.route"), route.into_owned()),
+		(
+			t!("connection.chat_server"),
+			ping(view.chat.ping.map(|ping| ping.as_secs_f64() * 1000.0)),
+		),
+	];
+	let table = (ui.build_widget(wk!())).size_wh(FILL, HUG_ROUND).flex_col(2.0).build();
+	for (i, (name, value)) in details.into_iter().enumerate() {
+		let line = (ui.build_widget(wk!(i))).size_wh(FILL, fixed(18.0)).build();
+		let tp = theme.tp_regular(FONT_SIZE_XS).color(theme.text_tertiary);
+		let name = ui.label(wk!(i), &name, &tp).center_left().build();
+		ui.add_child(line, name);
+		let tp = theme.tp_regular(FONT_SIZE_XS).color(theme.text_primary);
+		let value = ui.label(wk!(i), &value, &tp).center_right().build();
+		ui.add_child(line, value);
+		ui.add_child(table, line);
+	}
+	ui.add_child(panel, table);
 }
 
 /// Someone who is in a voice channel, below its name in the sidebar.

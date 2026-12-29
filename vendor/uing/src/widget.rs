@@ -1113,6 +1113,18 @@ impl WidgetProps {
 	}
 }
 
+/// A part of a text that looks different from the rest of it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct TextSpan {
+	/// The bytes of the text that this is about.
+	pub range: std::ops::Range<usize>,
+	pub bold: bool,
+	pub italic: bool,
+	pub underline: bool,
+	pub strikethrough: bool,
+	pub monospace: bool,
+}
+
 /// Text properties.
 #[derive(Debug, Clone)]
 pub struct TextProps<'a> {
@@ -1138,6 +1150,8 @@ pub struct TextProps<'a> {
 	pub underline: bool,
 	/// Whether the text is strikethroughed.
 	pub strikethrough: bool,
+	/// The parts that look different.
+	pub spans: &'a [TextSpan],
 }
 
 impl<'a> Default for TextProps<'a> {
@@ -1160,6 +1174,7 @@ impl<'a> TextProps<'a> {
 			italic: false,
 			underline: false,
 			strikethrough: false,
+			spans: &[],
 		}
 	}
 

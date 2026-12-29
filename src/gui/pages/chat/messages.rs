@@ -179,6 +179,9 @@ pub fn header(view: &View, ui: &mut UiContext, channel: &Channel) -> WidgetReact
 			};
 			tool(ui, wk!(), PhosphorIcon::MagnifyingGlass, action);
 		}
+		if channel.guild_id.is_some() {
+			tool(ui, wk!(), PhosphorIcon::Users, Action::ToggleMembers);
+		}
 		ui.add_child(header, buttons);
 	}
 	header
@@ -654,11 +657,24 @@ fn written_content(view: &View, ui: &mut UiContext, key: WidgetKey, parent: Widg
 	for (i, block) in text::blocks(content, &view.names(), reveal).into_iter().enumerate() {
 		let key = wk!([key], i);
 		match block {
-			Block::Text(text) => {
-				let tp = theme
+			Block::Quote(text, spans) => {
+				let holder = (ui.build_widget(key))
+					.size_wh(FILL, HUG_ROUND)
+					.pad_trbl(0.0, 0.0, 0.0, SPACING_3)
+					.border(theme.text_tertiary, Vec4::new(0.0, 0.0, 0.0, 3.0), Vec4::ZERO)
+					.build();
+				let mut tp = (theme.tp_regular(FONT_SIZE_MD)).color(theme.text_secondary).multiline();
+				tp.spans = &spans;
+				let text = ui.label(wk!([key]), &text, &tp).size_wh(FILL, HUG_ROUND).build();
+				ui.add_child(holder, text);
+				ui.add_child(parent, holder);
+			}
+			Block::Text(text, spans) => {
+				let mut tp = theme
 					.tp_regular(message_font_size(&text))
 					.color(theme.text_chat)
 					.multiline();
+				tp.spans = &spans;
 				let text = ui.label(key, &text, &tp).size_wh(FILL, HUG_ROUND).build();
 				ui.add_child(parent, text);
 			}

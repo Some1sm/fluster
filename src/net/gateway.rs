@@ -59,6 +59,22 @@ mod op {
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
+/// The heartbeats that the server wants are too far apart to say how good the connection is right now.
+const PING_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Measures how long it takes until the server answers.
+struct Ping {
+	sent: Option<Instant>,
+	events: Events,
+}
+
+impl Ping {
+	fn answered(&mut self) {
+		if let Some(sent) = self.sent.take() {
+			self.events.send(Event::Ping(sent.elapsed()));
+		}
+	}
+}
 
 #[derive(Debug, Deserialize)]
 struct Payload {
@@ -79,6 +95,12 @@ pub enum GatewayCommand {
 	RequestMembers {
 		guild: Id,
 		users: Vec<Id>,
+	},
+	/// Keep us up to date about these places of the member list of a channel. Only one list at a time.
+	WatchMembers {
+		guild: Id,
+		channel: Id,
+		ranges: Vec<(u32, u32)>,
 	},
 	Voice(OwnVoiceState),
 }
@@ -110,6 +132,12 @@ impl GatewayCommand {
 			Self::RequestMembers { guild, users } => json!({
 				"op": op::REQUEST_GUILD_MEMBERS,
 				"d": {"guild_id": guild, "user_ids": users},
+			}),
+			Self::WatchMembers { guild, channel, ranges } => json!({
+				"op": op::LAZY_REQUEST,
+				"d": {"subscriptions": {guild.to_string(): {
+					"active": true, "typing": true, "member_list_channels": {channel.to_string(): ranges},
+				}}},
 			}),
 			Self::Voice(state) => json!({"op": op::VOICE_STATE_UPDATE, "d": state}),
 		}
@@ -214,7 +242,7 @@ async fn open(api: &Api, resume: &mut Option<Resume>) -> Result<(Socket, Duratio
 		.await
 		.map_err(timed_out)??;
 
-	let hello = timeout(CONNECT_TIMEOUT, receive(&mut socket, resume))
+	let hello = timeout(CONNECT_TIMEOUT, receive(&mut socket, resume, None))
 		.await
 		.map_err(timed_out)??;
 	match (hello.op, hello.d["heartbeat_interval"].as_u64()) {
@@ -236,12 +264,17 @@ async fn drive(
 
 	let mut next_heartbeat = Instant::now() + heartbeat_interval.mul_f64(jitter());
 	let mut acknowledged = true;
+	let mut next_ping = Instant::now();
+	let mut ping = Ping {
+		sent: None,
+		events: events.clone(),
+	};
 	// The server closes the connection if it gets other commands before it knows who we are.
 	let mut is_ready = false;
 
 	loop {
 		tokio::select! {
-			payload = receive(&mut socket, resume) => {
+			payload = receive(&mut socket, resume, Some(&mut ping)) => {
 				let payload = payload?;
 				match payload.op {
 					op::DISPATCH => {
@@ -303,6 +336,15 @@ async fn drive(
 				next_heartbeat = Instant::now() + heartbeat_interval;
 			}
 
+			_ = sleep_until(next_ping) => {
+				next_ping = Instant::now() + PING_INTERVAL;
+				// The answer to an old one would look like a very fast answer to a new one.
+				if ping.sent.is_none() {
+					ping.sent = Some(Instant::now());
+					socket.send(WsMessage::Ping(Default::default())).await?;
+				}
+			}
+
 			command = commands.recv(), if is_ready => {
 				let Some(command) = command else {
 					let _ = socket.close(None).await;
@@ -345,7 +387,11 @@ async fn send(socket: &mut Socket, payload: Value) -> Result<(), Disconnect> {
 	Ok(socket.send(WsMessage::text(payload.to_string())).await?)
 }
 
-async fn receive(socket: &mut Socket, resume: &mut Option<Resume>) -> Result<Payload, Disconnect> {
+async fn receive(
+	socket: &mut Socket,
+	resume: &mut Option<Resume>,
+	mut ping: Option<&mut Ping>,
+) -> Result<Payload, Disconnect> {
 	loop {
 		match socket.next().await {
 			None => return Err(Disconnect::Lost("the connection was closed".into())),
@@ -356,6 +402,11 @@ async fn receive(socket: &mut Socket, resume: &mut Option<Resume>) -> Result<Pay
 				WsMessage::Close(frame) => {
 					let (code, reason) = frame.map_or((1005, String::new()), |f| (f.code.into(), f.reason.to_string()));
 					return Err(on_close(code, reason, resume));
+				}
+				WsMessage::Pong(_) => {
+					if let Some(ping) = &mut ping {
+						ping.answered();
+					}
 				}
 				_ => {}
 			},

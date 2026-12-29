@@ -271,6 +271,32 @@ settings:
   zoom: Zoom
   zoom_about: Ctrl and +, − or 0 work everywhere in Fluster.
 
+members:
+  online: Online
+  offline: Offline
+  role: Role
+
+format:
+  code_block: Code block
+  code: Code
+  spoiler: Spoiler
+  quote: Quote
+  in_code: In code, Enter starts a new line. Ctrl+Enter sends the message.
+
+connection:
+  milliseconds: "%{number} ms"
+  summary: "%{ping} · %{lost} lost"
+  measuring: Measuring the connection…
+  ping: Ping
+  lost_in: Lost on the way to you
+  lost_out: Lost on the way from you
+  jitter: Jitter
+  download: Download
+  upload: Upload
+  route: Sent with
+  relay: a relay
+  chat_server: Ping of the chat
+
 share:
   title: Share your screen
   title_sharing: What the others hear

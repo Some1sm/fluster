@@ -8,8 +8,8 @@
 # Dependencies: echo printf sed wget jq fonttools
 
 # The icons to keep in the font
-ICONS_FILL="arrow-bend-up-left bell browser caret-down chat-circle copy corners-in corners-out ear ear-slash eye eye-slash file gear-six hash key keyboard megaphone microphone microphone-slash monitor palette paper-plane-right pencil-simple phone phone-disconnect play plus robot sign-out speaker-high stop trash user users video-camera video-camera-slash x"
-ICONS_BOLD="check control magnifying-glass paperclip"
+ICONS_FILL="arrow-bend-up-left bell browser caret-down caret-up cell-signal-full cell-signal-low cell-signal-medium chat-circle copy corners-in corners-out ear ear-slash eye eye-slash file gear-six hash key keyboard megaphone microphone microphone-slash monitor palette paper-plane-right pencil-simple phone phone-disconnect play plus robot sign-out speaker-high stop trash user users video-camera video-camera-slash x"
+ICONS_BOLD="check code code-block control magnifying-glass paperclip quotes text-b text-italic text-strikethrough text-underline"
 
 FONT_FOLDER=assets/fonts      # Final folder location
 FONT_FOLDER_TEMP=assets/.temp # Temp. folder location, used for files that should be ignored by git
@@ -51,7 +51,7 @@ function trim_phosphor_font () {
 
 	echo >/dev/stderr
 	echo "$FONT_TYPE - Generating codepoints for font type" >/dev/stderr
-	CODEPOINTS_QUERY="[.iconSets.[] | select(.metadata.name == \"$FONT_TYPE_PASCALCASE\") | .selection.[] | { key: .name, value: .code }] | from_entries"
+	CODEPOINTS_QUERY="[.iconSets.[] | select(.metadata.name == \"$FONT_TYPE_PASCALCASE\") | .selection.[] | { key: (.name | split(\",\")[] | gsub(\" \"; \"\")), value: .code }] | from_entries"
 	CODEPOINTS_FILE="$FONT_FOLDER_TEMP/Phosphor-$FONT_TYPE_PASCALCASE.codepoints.json"
 	jq "$CODEPOINTS_QUERY" "$FONT_FOLDER_TEMP/Phosphor.json" > "$CODEPOINTS_FILE"
 

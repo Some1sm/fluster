@@ -81,6 +81,11 @@ pub enum Command {
 		guild: Id,
 		users: Vec<Id>,
 	},
+	WatchMembers {
+		guild: Id,
+		channel: Id,
+		ranges: Vec<(u32, u32)>,
+	},
 	LoadMessages {
 		channel: Id,
 		page: Page,
@@ -198,6 +203,8 @@ pub enum Event {
 		reason: String,
 		retrying: bool,
 	},
+	/// How long the server took to answer.
+	Ping(Duration),
 	Update(Update),
 
 	Messages {
@@ -696,6 +703,10 @@ impl Online {
 			Command::Subscribe(guild) => drop(self.gateway.send(GatewayCommand::Subscribe(guild))),
 			Command::RequestMembers { guild, users } => {
 				let _ = self.gateway.send(GatewayCommand::RequestMembers { guild, users });
+			}
+			Command::WatchMembers { guild, channel, ranges } => {
+				let command = GatewayCommand::WatchMembers { guild, channel, ranges };
+				let _ = self.gateway.send(command);
 			}
 			Command::LoadMessages { channel, page } => drop(tokio::spawn(async move {
 				let result = api.messages(channel, page).await;

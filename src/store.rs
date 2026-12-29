@@ -30,9 +30,9 @@ use std::{
 use crate::net::{
 	api::PAGE_SIZE,
 	types::{
-		Call, Channel, Emoji, GuildReady, GuildSettings, Id, Member, Message, NotificationLevel, RELATIONSHIP_FRIEND,
-		Reaction, Ready, Relationship, Role, Status, Update, User, UserSettings, VoiceState, channel_type,
-		notify_about,
+		Call, Channel, Emoji, GuildReady, GuildSettings, Id, ListedMember, Member, MemberGroup, MemberListUpdate,
+		Message, NotificationLevel, RELATIONSHIP_FRIEND, Reaction, Ready, Relationship, Role, Status, Update, User,
+		UserSettings, VoiceState, channel_type, notify_about,
 	},
 	upload::Upload,
 };
@@ -57,6 +57,42 @@ pub struct Guild {
 	pub unavailable: bool,
 	/// What members are told about if they didn't choose anything.
 	default_notifications: u32,
+}
+
+/// Everyone who can see a channel, as far as the server told us.
+#[derive(Debug, Default)]
+pub struct MemberList {
+	pub channel: Id,
+	/// In the order that they are shown. In the list, each one has a place for itself, followed by its members.
+	pub groups: Vec<MemberGroup>,
+	/// By their place in the list.
+	pub people: HashMap<u32, Listed>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Listed {
+	pub user: Id,
+	/// Nothing for people who aren't there.
+	pub status: Option<Status>,
+	/// What they say about themselves.
+	pub text: String,
+}
+
+impl MemberList {
+	fn apply(&mut self, groups: Vec<MemberGroup>, ops: Vec<(u32, u32, Vec<Option<Listed>>)>) {
+		self.groups = groups;
+		for (start, end, items) in ops {
+			self.people.retain(|place, _| !(start..=end).contains(place));
+			let items = (start..=end).zip(items);
+			(self.people).extend(items.filter_map(|(place, person)| Some((place, person?))));
+		}
+		let length = self.length();
+		self.people.retain(|place, _| *place < length);
+	}
+
+	pub fn length(&self) -> u32 {
+		self.groups.iter().map(|group| group.count + 1).sum()
+	}
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
@@ -113,6 +149,8 @@ pub enum Page {
 pub struct Store {
 	pub me: User,
 	pub is_ready: bool,
+	/// Of the last channel that we asked about.
+	pub member_list: MemberList,
 	/// In the order that the server gave.
 	pub guilds: Vec<Guild>,
 	/// How the person sorted them.
@@ -456,6 +494,40 @@ impl Store {
 				guild.members.insert(id, member);
 			}
 		}
+	}
+
+	fn set_member_list(&mut self, update: MemberListUpdate) {
+		let mut members = Vec::new();
+		let mut ops = Vec::new();
+		for op in update.ops {
+			let mut people = Vec::new();
+			for item in op.items {
+				people.push(item.member.and_then(|ListedMember { member, presence }| {
+					let user = member.user.as_ref()?.id;
+					members.push(member);
+					let presence = presence.unwrap_or_default();
+					let text = presence.custom_status.map(|custom| match custom.emoji_id {
+						None => format!("{} {}", custom.emoji_name, custom.text),
+						Some(_) => custom.text,
+					});
+					Some(Listed {
+						user,
+						status: Status::from_name(&presence.status).filter(|status| *status != Status::Invisible),
+						text: text.unwrap_or_default().trim().to_owned(),
+					})
+				}));
+			}
+			ops.push((op.range.0, op.range.1, people));
+		}
+		self.remember_members(update.guild_id, members);
+
+		if self.member_list.channel != update.channel_id {
+			self.member_list = MemberList {
+				channel: update.channel_id,
+				..MemberList::default()
+			};
+		}
+		self.member_list.apply(update.groups, ops);
 	}
 
 	fn remember_people_of(&mut self, message: &Message) {
@@ -867,6 +939,12 @@ impl Store {
 				}
 			}
 			Update::MembersSet { guild_id, members } => self.remember_members(guild_id, members),
+			Update::MemberRemove { guild_id, user_id } => {
+				if let Some(guild) = self.guild_mut(guild_id) {
+					guild.members.remove(&user_id);
+				}
+			}
+			Update::MemberList(update) => self.set_member_list(*update),
 
 			Update::ChannelsSet(channels) => channels.into_iter().for_each(|c| self.set_channel(c)),
 			Update::ChannelDelete(channel) => {
@@ -1076,6 +1154,75 @@ mod tests {
 			"timestamp": "2026-12-29T10:00:00.000Z",
 			"author": {"id": author.to_string(), "username": format!("user{author}"), "global_name": null},
 		})
+	}
+
+	#[test]
+	fn member_list() {
+		let person = |id: u64, status: &str| {
+			json!({"member": {
+				"user": {"id": id.to_string(), "username": format!("user{id}")}, "nick": null, "roles": [],
+				"presence": {"status": status, "mobile": false, "afk": false,
+					"custom_status": {"text": "busy", "emoji_id": null, "emoji_name": "🔥"}},
+			}})
+		};
+		let group = |id: &str, count: u32| json!({"id": id, "count": count});
+		let title = |id: &str, count: u32| json!({"group": group(id, count)});
+		let update = |store: &mut Store, channel: &str, groups: Value, range: [u32; 2], items: Value| {
+			let ops = json!([{"op": "SYNC", "range": range, "items": items}]);
+			let update = json!({
+				"guild_id": "10", "id": channel, "channel_id": channel, "member_count": 3, "online_count": 2,
+				"groups": groups, "ops": ops,
+			});
+			apply(store, "GUILD_MEMBER_LIST_UPDATE", update);
+		};
+		let mut store = store();
+		let shown = |store: &Store| {
+			let mut people: Vec<_> = (store.member_list.people.iter())
+				.map(|(place, person)| (*place, person.user.0, person.status))
+				.collect();
+			people.sort_by_key(|(place, ..)| *place);
+			people
+		};
+
+		let groups = json!([group("online", 2), group("offline", 1)]);
+		let items = json!([
+			title("online", 2),
+			person(1, "online"),
+			person(2, "dnd"),
+			title("offline", 1),
+			person(3, "offline")
+		]);
+		update(&mut store, "20", groups, [0, 99], items);
+		let expected = [
+			(1, 1, Some(Status::Online)),
+			(2, 2, Some(Status::DoNotDisturb)),
+			(4, 3, None),
+		];
+		assert_eq!(shown(&store), expected);
+		assert_eq!(store.member_list.people[&1].text, "🔥 busy");
+		assert_eq!(store.user_name(Some(Id(10)), Id(3)), "user3");
+
+		// Someone left, so everything moves up.
+		let groups = json!([group("online", 1), group("offline", 1)]);
+		let items = json!([
+			title("online", 1),
+			person(2, "idle"),
+			title("offline", 1),
+			person(3, "offline")
+		]);
+		update(&mut store, "20", groups, [0, 99], items);
+		assert_eq!(shown(&store), [(1, 2, Some(Status::Idle)), (3, 3, None)]);
+		assert_eq!(store.member_list.length(), 4);
+
+		// Another channel starts over.
+		update(
+			&mut store,
+			"21",
+			json!([group("online", 1)]),
+			[0, 99],
+			json!([title("online", 1), person(1, "online")]),
+		);
+		assert_eq!(shown(&store), [(1, 1, Some(Status::Online))]);
 	}
 
 	fn page(ids: impl IntoIterator<Item = u64>) -> Result<Vec<Message>, String> {

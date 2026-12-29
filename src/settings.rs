@@ -42,6 +42,8 @@ pub const MAX_FRAMES_PER_SECOND: u32 = 60;
 #[serde(default)]
 pub struct Settings {
 	pub zoom: u32,
+	/// The list of people next to a channel.
+	pub show_members: bool,
 	pub sound: SoundSettings,
 	/// The name of a camera. Nothing means the first one that works.
 	pub camera: Option<String>,
@@ -212,6 +214,7 @@ impl Default for Settings {
 	fn default() -> Self {
 		Self {
 			zoom: 100,
+			show_members: true,
 			sound: SoundSettings::default(),
 			camera: None,
 			screen: ScreenSettings::default(),

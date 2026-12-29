@@ -28,11 +28,14 @@ small changes, are in [vendor](vendor). Each one has a Readme.md that says what 
 - Any Fluxer server: the official one and self-hosted ones.
 - Communities, channels and direct messages, with unread marks and mention counts, in your own order.
 - Reading and writing messages: history, replies, edits, deleting, reactions, typing indicators.
+- **Formatting**: select text and choose code, bold, italic and more, see [below](#formatting).
+- **Who is there**: the members of a community, next to the chat. The button at the top right hides them.
 - **Voice and video**: voice channels, and calls in direct messages and groups with ringing. With your camera,
   screen sharing with sound, and watching what others share, also in fullscreen, all end-to-end encrypted if the server wants that.
 - **Sending files**: with the paperclip, by pasting files or a picture, or by dropping them on the window.
 - **Desktop notifications** for messages and calls. They follow the notification settings of your account, and
   you can answer or decline a call right there.
+- **How good the connection is**: ping, lost packets, jitter and speed of the call. Click the line below *In a call*.
 - **A sound** when someone joins or leaves the call that you're in.
 - **Search**, in one channel or in a whole community, and jumping to what you found.
 - **Settings**, behind the gear at the bottom left: your status, which microphone, speakers and camera to use and
@@ -49,7 +52,7 @@ small changes, are in [vendor](vendor). Each one has a Readme.md that says what 
 ## What doesn't work yet
 
 - Threads, forums and stages.
-- Bold, italics and other inline formatting is shown as it was typed. Custom emoji are shown by their name.
+- Headings and lists are shown as they were typed. Custom emoji are shown by their name.
 - Making an account, and changing your name, picture, password or what a community notifies you about, happen on
   the website.
 
@@ -77,6 +80,21 @@ It is young, so expect bugs, and keep the official app around for the rest.
 
 The session token is saved in `~/.config/fluster/session.json`, which only your user can read. The settings are
 in `settings.json` next to it.
+
+## Formatting
+
+The `</>` button next to the text shows what there is. The same buttons show up when you select something:
+
+| | Keys |
+|---|---|
+| Code block | Ctrl+Shift+E |
+| Code | Ctrl+E |
+| Bold, italic, underlined | Ctrl+B, Ctrl+I, Ctrl+U |
+| Crossed out | Ctrl+Shift+X |
+| Spoiler, quote | |
+
+With text selected, they go around it, and doing it again takes them away. Without, you can type right inside of them. In a
+block of code, Enter starts a new line and Ctrl+Enter sends the message.
 
 ## Sound
 
