@@ -38,6 +38,7 @@ use crate::{
 			button::{ButtonBuilder, ButtonSize, ButtonStyle},
 			icon::{PhosphorIcon, phosphor_icon},
 		},
+		text,
 		theme::*,
 		videos::Picture,
 	},
@@ -270,10 +271,6 @@ fn connection(view: &View, ui: &mut UiContext, panel: WidgetId, quality: &Qualit
 		return;
 	}
 
-	let speed = |speed: f64| match speed {
-		1000.0.. => format!("{:.1} Mbit/s", speed / 1000.0),
-		_ => format!("{speed:.0} kbit/s"),
-	};
 	let route = match quality.route {
 		Some(Route::Udp) => "UDP".into(),
 		Some(Route::Tcp) => "TCP".into(),
@@ -285,8 +282,8 @@ fn connection(view: &View, ui: &mut UiContext, panel: WidgetId, quality: &Qualit
 		(t!("connection.lost_in"), percent(quality.lost_in)),
 		(t!("connection.lost_out"), percent(quality.lost_out)),
 		(t!("connection.jitter"), ping(quality.jitter)),
-		(t!("connection.download"), speed(quality.download)),
-		(t!("connection.upload"), speed(quality.upload)),
+		(t!("connection.download"), text::speed(quality.download)),
+		(t!("connection.upload"), text::speed(quality.upload)),
 		(t!("connection.route"), route.into_owned()),
 		(
 			t!("connection.chat_server"),

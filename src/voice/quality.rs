@@ -39,7 +39,7 @@ pub struct Quality {
 	pub lost_out: Option<f64>,
 	/// How unevenly the packets arrive, in milliseconds.
 	pub jitter: Option<f64>,
-	/// In kilobits per second.
+	/// In bytes per second.
 	pub download: f64,
 	pub upload: f64,
 	pub route: Option<Route>,
@@ -184,7 +184,7 @@ impl Meter {
 			quality.lost_in = percent_lost(&oldest.incoming, &sample.incoming);
 			quality.lost_out = percent_lost(&oldest.outgoing, &sample.outgoing);
 			let seconds = now.duration_since(newest.at).as_secs_f64().max(0.001);
-			let speed = |old: u64, new: u64| new.saturating_sub(old) as f64 * 8.0 / 1000.0 / seconds;
+			let speed = |old: u64, new: u64| new.saturating_sub(old) as f64 / seconds;
 			quality.download = speed(newest.bytes_in, sample.bytes_in);
 			quality.upload = speed(newest.bytes_out, sample.bytes_out);
 		}
@@ -287,7 +287,7 @@ mod tests {
 		let second = meter.measure(&publisher, &subscriber, start + INTERVAL);
 		assert_eq!(second.lost_in, Some(1.0));
 		assert_eq!(second.lost_out, Some(10.0));
-		assert_eq!((second.download, second.upload), (100.0, 100.0));
+		assert_eq!((second.download, second.upload), (12_500.0, 12_500.0));
 		assert_eq!(second.jitter, Some(4.0));
 		assert_eq!(second.rating(), Rating::Bad);
 	}

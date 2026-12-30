@@ -275,6 +275,16 @@ pub fn file_size(bytes: u64) -> String {
 	}
 }
 
+/// Of a connection. Calls without video are only a few KB/s, so those have a decimal too.
+pub fn speed(bytes_per_second: f64) -> String {
+	let kilobytes = bytes_per_second / 1024.0;
+	match kilobytes {
+		1024.0.. => format!("{:.1} MB/s", kilobytes / 1024.0),
+		100.0.. => format!("{kilobytes:.0} KB/s"),
+		_ => format!("{kilobytes:.1} KB/s"),
+	}
+}
+
 /// What a message says in one line, even if it only has files.
 pub fn describe(message: &Message, names: &impl Names) -> String {
 	let text = preview(&message.content, names);
@@ -344,6 +354,14 @@ mod tests {
 
 	fn link(s: &str) -> Block {
 		Block::Link(s.into())
+	}
+
+	#[test]
+	fn speeds() {
+		assert_eq!(speed(0.0), "0.0 KB/s");
+		assert_eq!(speed(5_300.0), "5.2 KB/s");
+		assert_eq!(speed(512_000.0), "500 KB/s");
+		assert_eq!(speed(2_621_440.0), "2.5 MB/s");
 	}
 
 	#[test]
