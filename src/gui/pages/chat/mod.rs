@@ -168,6 +168,8 @@ pub enum Action {
 
 	Files(files::FilesAction),
 	Look(viewer::Source),
+	/// The menu that is about to open is about this picture in particular.
+	PointAt(viewer::Source),
 	Viewer(viewer::ViewerAction),
 	Inbox(inbox::InboxAction),
 	/// Put a message aside for later, or forget it again.
@@ -364,6 +366,8 @@ pub struct ChatState {
 	pub menu: Option<menu::Menu>,
 	/// What was selected when it opened. The first click in it takes the selection away.
 	pub menu_text: String,
+	/// The picture that was clicked, if it was one.
+	pub menu_picture: Option<viewer::Source>,
 	/// Someone wants this channel to be unread, although they're looking at it.
 	pub kept_unread: Option<Id>,
 	/// Move the cursor to the text field in the menu.
@@ -1831,6 +1835,7 @@ impl ChatState {
 			Action::OpenMenu(menu) => {
 				if self.menu.is_none() {
 					self.menu_text = ui.selected_text().to_owned();
+					self.menu_picture = None;
 				}
 				self.focus_menu = menu.page == menu::Page::Poke;
 				if let menu::About::Person(user) = menu.about
@@ -1844,6 +1849,7 @@ impl ChatState {
 				}
 				self.menu = Some(menu);
 			}
+			Action::PointAt(source) => self.menu_picture = Some(source),
 			Action::CloseMenu => self.menu = None,
 			Action::ChangeFriendship(user, change) => net.send(Command::ChangeFriendship(user, change)),
 			Action::Copy(text) => {

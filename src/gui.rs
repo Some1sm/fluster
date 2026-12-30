@@ -748,6 +748,9 @@ impl SceneState {
 				Key::Named(NamedKey::ArrowLeft | NamedKey::PageUp) => {
 					chat.move_in_viewer(false, &self.store, &self.net)
 				}
+				Key::Character(ref key) if ui.modifier_ctrl() && key == "c" => {
+					return !key_event.repeat && chat.copy_from_viewer(&self.net);
+				}
 				_ => return false,
 			}
 			self.settle_frames = SETTLE_FRAMES;

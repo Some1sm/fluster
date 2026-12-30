@@ -238,6 +238,15 @@ pub enum Command {
 	/// Show a file in the window. Everything about the last one is forgotten.
 	Look(u64, Look),
 	StopLooking,
+	/// Put a picture into the clipboard, as big as it was sent.
+	CopyPicture {
+		channel: Id,
+		message: Id,
+		/// Nothing means the first one.
+		attachment: Option<Id>,
+		/// If it isn't one of the files, but something that a link in the message leads to.
+		link: Option<String>,
+	},
 
 	/// What was put aside for later, and what was about us.
 	LoadSaved,
@@ -1220,6 +1229,19 @@ impl Online {
 				}
 			}
 			Command::StopLooking => self.stop_looking(),
+			Command::CopyPicture {
+				channel,
+				message,
+				attachment,
+				link,
+			} => drop(tokio::spawn(async move {
+				events.send(
+					match viewer::copy_picture(&api, channel, message, attachment, link).await {
+						Ok(()) => Event::Done(rust_i18n::t!("viewer.picture_copied").into_owned()),
+						Err(e) => Event::Error(transfers::explain(&e)),
+					},
+				);
+			})),
 			Command::LoadSaved => drop(tokio::spawn(async move {
 				let result = api.saved_messages().await;
 				events.send(Event::Saved(result.map_err(|e| e.to_string())));
@@ -1584,16 +1606,28 @@ async fn fetch_image(http: &reqwest::Client, url: &str) -> Option<Image> {
 }
 
 fn decode_image(bytes: &[u8]) -> Option<Image> {
+	decode_image_within(bytes, 2048, 64 << 20)
+}
+
+/// Nothing if it's wider or higher than `longest`, or needs more than `memory`.
+fn decode_image_within(bytes: &[u8], longest: u32, memory: u64) -> Option<Image> {
 	let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
 		.with_guessed_format()
 		.ok()?;
 	let mut limits = image::Limits::default();
-	limits.max_image_width = Some(2048);
-	limits.max_image_height = Some(2048);
-	limits.max_alloc = Some(64 << 20);
+	limits.max_image_width = Some(longest);
+	limits.max_image_height = Some(longest);
+	limits.max_alloc = Some(memory);
 	reader.limits(limits);
 
-	let image = reader.decode().ok()?.into_rgba8();
+	use image::ImageDecoder;
+
+	let mut decoder = reader.into_decoder().ok()?;
+	// Phones save photos the way the camera was held, and only write down how to turn them.
+	let orientation = decoder.orientation().ok()?;
+	let mut image = image::DynamicImage::from_decoder(decoder).ok()?;
+	image.apply_orientation(orientation);
+	let image = image.into_rgba8();
 	Some(Image {
 		width: image.width(),
 		height: image.height(),
@@ -1618,6 +1652,25 @@ pub fn open_in_browser(url: &str) {
 	}
 	if let Err(e) = open::that_detached(url) {
 		tracing::error!("Could not open the browser: {e}");
+	}
+}
+
+#[cfg(test)]
+mod picture_tests {
+	use super::*;
+
+	#[test]
+	fn pictures_that_are_too_big_are_refused() {
+		let image = Image {
+			width: 30,
+			height: 20,
+			rgba: vec![255; 30 * 20 * 4],
+		};
+		let png = encode_png(&image).unwrap();
+		let same = decode_image_within(&png, 30, 1 << 20).unwrap();
+		assert_eq!((same.width, same.height, same.rgba), (30, 20, image.rgba));
+		assert!(decode_image_within(&png, 29, 1 << 20).is_none());
+		assert!(decode_image_within(b"something else", 30, 1 << 20).is_none());
 	}
 }
 

@@ -129,6 +129,7 @@ pub enum ViewerAction {
 	Download,
 	ToggleFormatted,
 	CopyText,
+	CopyPicture,
 	/// Go this many pages forward.
 	Turn(i32),
 	/// To the next picture of the channel, or to the one before.
@@ -300,6 +301,16 @@ impl ChatState {
 		}
 	}
 
+	/// Copy the picture that is open. Returns whether there is one.
+	pub fn copy_from_viewer(&self, net: &NetHandle) -> bool {
+		let viewer = self.viewer.as_ref();
+		let Some(viewer) = viewer.filter(|viewer| matches!(viewer.shown, Shown::Image { .. })) else {
+			return false;
+		};
+		net.send(copy_picture(&viewer.source));
+		true
+	}
+
 	pub fn toggle_media(&mut self) {
 		if let Some(Viewer {
 			shown: Shown::Media(player),
@@ -330,6 +341,7 @@ impl ChatState {
 					self.show_toast(t!("person.copied").into_owned(), net);
 				}
 			}
+			(ViewerAction::CopyPicture, Shown::Image { .. }) => net.send(copy_picture(&viewer.source)),
 			(ViewerAction::Turn(by), Shown::Pdf { pages, page, .. }) => {
 				*page = page.saturating_add_signed(by).clamp(1, *pages);
 			}
@@ -364,6 +376,15 @@ fn neighbour(viewer: &Viewer, store: &Store, is_forward: bool) -> Option<Source>
 	let at = all.iter().position(is_it)?;
 	let to = if is_forward { at + 1 } else { at.checked_sub(1)? };
 	all.into_iter().nth(to)
+}
+
+pub fn copy_picture(source: &Source) -> Command {
+	Command::CopyPicture {
+		channel: source.channel,
+		message: source.message,
+		attachment: source.attachment,
+		link: source.link.as_ref().map(|link| link.url.clone()),
+	}
 }
 
 pub fn download(source: &Source) -> Command {
@@ -452,6 +473,11 @@ pub fn overlay(view: &View, ui: &mut UiContext, viewer: &Viewer) -> WidgetReacti
 		if tool(ui, wk!(), PhosphorIcon::Copy, Some(&t!("viewer.copy"))) {
 			act(ViewerAction::CopyText);
 		}
+	}
+	if let Shown::Image { .. } = &viewer.shown
+		&& tool(ui, wk!(), PhosphorIcon::Copy, Some(&t!("viewer.copy_picture")))
+	{
+		act(ViewerAction::CopyPicture);
 	}
 	if let Shown::Pdf { pages, page, .. } = &viewer.shown {
 		if tool(ui, wk!(), PhosphorIcon::CaretLeft, None) {

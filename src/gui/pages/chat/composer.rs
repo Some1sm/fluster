@@ -22,7 +22,7 @@
 use rust_i18n::t;
 use uing::{
 	UiContext, WidgetId, WidgetKey, WidgetReaction,
-	glam::Vec4,
+	glam::{Vec4, vec2},
 	prelude::{FILL, HUG_ROUND, fixed},
 	wk,
 };
@@ -46,6 +46,8 @@ use crate::{
 	settings::Toolbar,
 };
 
+/// Of the text field with one line in it. The buttons next to it are just as high.
+const MIN_HEIGHT: f32 = 46.0;
 const MAX_HEIGHT: f32 = 220.0;
 
 /// Returns the whole footer, and the text input in it.
@@ -98,7 +100,7 @@ pub fn composer(view: &View, ui: &mut UiContext, channel: &Channel) -> (WidgetRe
 	let text_height = (ui.get_text_input(key.hash()))
 		.and_then(|input| input.editor.try_layout())
 		.map_or(0.0, |layout| layout.height() / ui.scale_factor());
-	let height = (text_height + 2.0 * SPACING_3).clamp(46.0, MAX_HEIGHT);
+	let height = (text_height + 2.0 * SPACING_3).clamp(MIN_HEIGHT, MAX_HEIGHT);
 
 	let name = view.store.channel_name(channel);
 	let name = if has_hash(channel.kind) {
@@ -117,6 +119,7 @@ pub fn composer(view: &View, ui: &mut UiContext, channel: &Channel) -> (WidgetRe
 		let attach = ButtonBuilder::new()
 			.style(ButtonStyle::GhostMuted)
 			.icon_start(Some(PhosphorIcon::Paperclip))
+			.height(fixed(MIN_HEIGHT))
 			.anchorigin(uing::Anchor::BOTTOM_LEFT)
 			.build(ui, theme, wk!());
 		if attach.l_clicked() {
@@ -131,6 +134,7 @@ pub fn composer(view: &View, ui: &mut UiContext, channel: &Channel) -> (WidgetRe
 				_ => ButtonStyle::GhostMuted,
 			})
 			.icon_start(Some(PhosphorIcon::TextAa))
+			.height(fixed(MIN_HEIGHT))
 			.anchorigin(uing::Anchor::BOTTOM_LEFT)
 			.build(ui, theme, wk!());
 		if formats.l_clicked() {
@@ -160,6 +164,8 @@ pub fn composer(view: &View, ui: &mut UiContext, channel: &Channel) -> (WidgetRe
 	let send = ButtonBuilder::new()
 		.style(ButtonStyle::Primary)
 		.icon_start(Some(PhosphorIcon::PaperPlaneRight))
+		.nudge(vec2(-1.0, 1.0))
+		.height(fixed(MIN_HEIGHT))
 		.anchorigin(uing::Anchor::BOTTOM_RIGHT)
 		.build(ui, theme, wk!());
 	ui.add_child(row, send);

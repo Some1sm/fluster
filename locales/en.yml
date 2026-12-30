@@ -382,6 +382,7 @@ message:
   react: React
   copy: Copy the text
   copy_selected: Copy what is selected
+  copy_picture: Copy the picture
   copy_code: Copy the code
   copy_url: Copy the link in it
   copy_link: Copy a link to this message
@@ -722,6 +723,9 @@ files:
   is_taken: "%{name} can't be used, something with that name is already there"
 
 viewer:
+  copy_picture: Copy the picture
+  picture_copied: The picture is copied.
+  not_copied: The clipboard didn't take the picture. Try again.
   as_written: Show it as it was written
   formatted: Show it with styles
   copy: Copy the text

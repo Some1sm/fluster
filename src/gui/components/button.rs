@@ -18,8 +18,12 @@
  */
 
 use uing::{
-	Anchor, UiContext, WidgetDim, WidgetKey, WidgetPadding, WidgetReaction, components::ButtonColors, glam::Vec4,
-	parley::FontWeight, prelude::HUG_ROUND, wk,
+	Anchor, UiContext, WidgetDim, WidgetKey, WidgetPadding, WidgetReaction,
+	components::ButtonColors,
+	glam::{Vec2, Vec4},
+	parley::FontWeight,
+	prelude::HUG_ROUND,
+	wk,
 };
 
 use super::label::Label;
@@ -56,7 +60,9 @@ pub struct ButtonBuilder<'a> {
 	style: ButtonStyle,
 	size: ButtonSize,
 	width: WidgetDim,
+	height: WidgetDim,
 	anchorigin: Anchor,
+	nudge: Vec2,
 }
 
 impl<'a> Default for ButtonBuilder<'a> {
@@ -68,7 +74,9 @@ impl<'a> Default for ButtonBuilder<'a> {
 			style: Default::default(),
 			size: Default::default(),
 			width: HUG_ROUND,
+			height: HUG_ROUND,
 			anchorigin: Default::default(),
+			nudge: Vec2::ZERO,
 		}
 	}
 }
@@ -110,8 +118,19 @@ impl<'a> ButtonBuilder<'a> {
 	}
 
 	#[inline(always)]
+	pub fn height(self, height: WidgetDim) -> Self {
+		Self { height, ..self }
+	}
+
+	#[inline(always)]
 	pub fn anchorigin(self, anchorigin: Anchor) -> Self {
 		Self { anchorigin, ..self }
+	}
+
+	/// Move what is in it a bit. Some icons aren't in the middle of their own space.
+	#[inline(always)]
+	pub fn nudge(self, nudge: Vec2) -> Self {
+		Self { nudge, ..self }
 	}
 
 	pub fn build(self, ui: &mut UiContext, theme: &Theme, key: WidgetKey) -> WidgetReaction {
@@ -147,7 +166,7 @@ impl<'a> ButtonBuilder<'a> {
 		}
 
 		let container = (ui.btn_box(key, button_colors))
-			.size_wh(self.width, HUG_ROUND)
+			.size_wh(self.width, self.height)
 			.padding(padding)
 			.anchorigin(self.anchorigin)
 			.border_width(Vec4::splat(btn_theme.border_width))
@@ -159,6 +178,7 @@ impl<'a> ButtonBuilder<'a> {
 					.flex_row(SPACING_2)
 					.size_hug_round()
 					.center()
+					.pos(self.nudge)
 					.build();
 				{
 					let fg = if container.l_held() {

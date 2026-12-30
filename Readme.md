@@ -36,7 +36,7 @@ small changes, are in [vendor](vendor). Each one has a Readme.md that says what 
 - **Who is there**: the members of a community, next to the chat. The button at the top right hides them.
 - **Selecting text** in the chat with the mouse, over several messages too, and copying it with Ctrl+C. A double click
   selects a word.
-- **A right click on a message**: react, copy what you selected, the text, the code or the link in it, reply, start a
+- **A right click on a message**: react, copy what you selected, the text, the picture, the code or the link in it, reply, start a
   thread, mark everything from there as unread, pin it, copy a link to it, edit it, or delete it.
 - **A right click on someone**, anywhere: make their voice or their shared screen louder or quieter, mute them only for
   yourself, hide their camera, write to them, send or answer a friend request, or block them. With the permission for it,
@@ -57,6 +57,7 @@ small changes, are in [vendor](vendor). Each one has a Readme.md that says what 
 - **Looking at files** without saving them first: pictures, videos, sound, PDFs, text, Markdown and code with colors. In
   pictures, the mouse wheel or a click zooms, and the arrow keys go to the next one of the channel. This also works for links
   to pictures and videos. Videos of websites like YouTube open in the browser.
+- **Copying a picture**: right-click it, or open it and press <kbd>Ctrl</kbd>+<kbd>C</kbd>. It's copied in full size.
 - **Saving a picture or a video**: point at it and press the button in its corner.
 - **Uploads and downloads** with their speed, in the bar at the bottom. They can be paused, stopped, tried again and limited
   to a speed.
@@ -252,7 +253,7 @@ fill it in.
 | <kbd>Enter</kbd> | Send |
 | <kbd>Shift</kbd>+<kbd>Enter</kbd> | New line |
 | <kbd>↑</kbd> in an empty box | Edit your last message |
-| <kbd>Ctrl</kbd>+<kbd>C</kbd> | Copy the selected text |
+| <kbd>Ctrl</kbd>+<kbd>C</kbd> | Copy the selected text, or the picture that is open |
 | <kbd>Ctrl</kbd>+<kbd>V</kbd> | Paste text, files or a picture |
 | <kbd>Ctrl</kbd>+<kbd>F</kbd> | Search |
 | <kbd>Ctrl</kbd>+<kbd>K</kbd> | Go to a channel, a person or a file |

@@ -32,7 +32,7 @@ use tokio::{io::AsyncWriteExt, process, time::timeout};
 use super::{
 	Image,
 	api::{Api, ApiError},
-	decode_image, transfers,
+	decode_image, decode_image_within, transfers,
 	types::Id,
 };
 
@@ -40,6 +40,10 @@ use super::{
 const MAX_TEXT: usize = 1 << 20;
 /// It's kept in memory while it's open.
 const MAX_PDF: u64 = 64 << 20;
+/// Pictures for the clipboard. Bigger ones come from the server in a smaller version.
+const MAX_PICTURE: usize = 64 << 20;
+const LONGEST_SIDE: u32 = 16384;
+const MAX_PICTURE_MEMORY: u64 = 512 << 20;
 const PATIENCE: Duration = Duration::from_secs(40);
 /// Only files that don't point to other ones, because those could be anywhere.
 const FORMATS: &str = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,ogg,mp3,wav,flac,aac,avi,mpeg,mpegts,aiff,flv,asf,ac3,caf";
@@ -281,6 +285,56 @@ pub async fn look(api: &Api, look: Look) -> Result<Content, ApiError> {
 		}
 		Kind::Media => probe(url).await,
 	}
+}
+
+/// Put a picture into the clipboard, as big as it was sent.
+pub async fn copy_picture(
+	api: &Api,
+	channel: Id,
+	message: Id,
+	attachment: Option<Id>,
+	link: Option<String>,
+) -> Result<(), ApiError> {
+	let (url, proxy_url) = match link {
+		Some(url) => (url.clone(), Some(url)),
+		None => {
+			let message = api.message(channel, message).await?;
+			let gone = || ApiError::File(t!("viewer.gone").into_owned());
+			let file = transfers::find_attachment(&message, attachment).ok_or_else(gone)?;
+			(file.url.clone().ok_or_else(gone)?, file.proxy_url.clone())
+		}
+	};
+	let mut image = decode_original(api.read_file(&url, MAX_PICTURE).await?).await;
+	if image.is_none()
+		&& let Some(proxy_url) = proxy_url
+	{
+		// We don't know every format, but the server does.
+		let separator = if proxy_url.contains('?') { '&' } else { '?' };
+		let url = format!("{proxy_url}{separator}format=webp&animated=false");
+		image = decode_original(api.read_file(&url, MAX_PICTURE).await?).await;
+	}
+	let image = image.ok_or_else(|| ApiError::File(t!("viewer.broken").into_owned()))?;
+	// Making a PNG out of a big one takes a moment.
+	let is_copied = tokio::task::spawn_blocking(move || {
+		let image = arboard::ImageData {
+			width: image.width as usize,
+			height: image.height as usize,
+			bytes: image.rgba.into(),
+		};
+		arboard::Clipboard::new()
+			.and_then(|mut clipboard| clipboard.set_image(image))
+			.inspect_err(|e| tracing::error!("Cannot copy a picture: {e}"))
+			.is_ok()
+	});
+	match is_copied.await {
+		Ok(true) => Ok(()),
+		_ => Err(ApiError::File(t!("viewer.not_copied").into_owned())),
+	}
+}
+
+async fn decode_original(content: Vec<u8>) -> Option<Image> {
+	let decode = move || decode_image_within(&content, LONGEST_SIDE, MAX_PICTURE_MEMORY);
+	tokio::task::spawn_blocking(decode).await.ok()?
 }
 
 /// Find out what is in a sound or a video.

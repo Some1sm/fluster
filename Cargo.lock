@@ -1304,7 +1304,7 @@ dependencies = [
 
 [[package]]
 name = "fluster"
-version = "0.15.2"
+version = "0.15.3"
 dependencies = [
  "arboard",
  "base64 0.22.1",

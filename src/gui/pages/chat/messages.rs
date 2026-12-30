@@ -844,6 +844,7 @@ fn attachments(
 				if is_video {
 					play_mark(ui, wk!([key]), &picture, attachment.duration, view);
 				}
+				point_at(view, &picture, &source);
 				let is_saving = save_button(view, ui, wk!([key]), &picture, &source);
 				if picture.l_clicked() && !is_saving {
 					view.act(open_file(source));
@@ -1060,6 +1061,13 @@ fn play_mark(ui: &mut UiContext, key: WidgetKey, picture: &WidgetReaction, secon
 	ui.add_child(picture.id(), chip);
 }
 
+/// A message can have several pictures, so its menu has to know which one it's for.
+fn point_at(view: &View, picture: &WidgetReaction, source: &Source) {
+	if picture.r_clicked() && source.kind == Some(Kind::Image) {
+		view.act(Action::PointAt(source.clone()));
+	}
+}
+
 /// Shown while the mouse is on a picture. Returns whether it was clicked, because the picture is, too, then.
 fn save_button(view: &View, ui: &mut UiContext, key: WidgetKey, picture: &WidgetReaction, source: &Source) -> bool {
 	const SIZE: f32 = 32.0;
@@ -1174,6 +1182,9 @@ fn embeds(view: &View, ui: &mut UiContext, key: WidgetKey, parent: WidgetId, mes
 				play_mark(ui, wk!([key]), &picture, video.duration, view);
 			}
 			let source = embed_source(message, embed);
+			if let Some(source) = &source {
+				point_at(view, &picture, source);
+			}
 			let is_saving = (source.as_ref()).is_some_and(|source| save_button(view, ui, wk!([key]), &picture, source));
 			if picture.l_clicked() && !is_saving {
 				match (source, &embed.url) {

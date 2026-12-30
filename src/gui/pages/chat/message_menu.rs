@@ -33,8 +33,8 @@ use super::{
 	Action,
 	files::save_label,
 	menu::{Card, Page, Serious},
-	messages::{replace_names, source},
-	viewer::download,
+	messages::{pictures, replace_names, source},
+	viewer::{copy_picture, download},
 };
 use crate::{
 	gui::{
@@ -45,7 +45,10 @@ use crate::{
 		text::{self, Block},
 		theme::*,
 	},
-	net::types::{Channel, Emoji, Message, permission},
+	net::{
+		types::{Channel, Emoji, Message, permission},
+		viewer::Kind,
+	},
 };
 
 const PER_ROW: usize = 6;
@@ -82,6 +85,17 @@ fn first(card: &Card, ui: &mut UiContext, channel: &Channel, message: &Message, 
 
 	if !selected.is_empty() && card.item(ui, wk!(), PhosphorIcon::Copy, &t!("message.copy_selected")) {
 		card.finish(Action::Copy(selected.to_owned()));
+	}
+	let mut images = pictures(message).filter(|source| source.kind == Some(Kind::Image));
+	let picture = match (&view.chat.menu_picture, images.next(), images.next()) {
+		(Some(clicked), ..) => Some(clicked.clone()),
+		(None, Some(only), None) => Some(only),
+		_ => None,
+	};
+	if let Some(picture) = picture
+		&& card.item(ui, wk!(), PhosphorIcon::Image, &t!("message.copy_picture"))
+	{
+		card.finish(Action::Tell(Box::new(copy_picture(&picture))));
 	}
 	let snapshot = message.message_snapshots.first();
 	let content = match snapshot {
