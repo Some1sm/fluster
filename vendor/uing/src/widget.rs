@@ -262,6 +262,33 @@ impl WidgetRect {
 		}
 	}
 
+	/// Move the edges to whole pixels of the screen.
+	///
+	/// The layout uses whole numbers, but with a scale factor like 1.25 those are between two pixels. Everything
+	/// would get blurry edges.
+	pub fn snap_to_pixels(self, scale_factor: f32) -> Self {
+		if scale_factor.fract() == 0.0 {
+			return self;
+		}
+
+		let start = (self.pos * scale_factor).round();
+		let end = ((self.pos + self.size) * scale_factor).round();
+		let size = self.size * scale_factor;
+
+		// Lines have the same thickness everywhere, and never disappear.
+		let snap_size = |size: f32, between_edges: f32| match size {
+			..=0.0 => size,
+			..4.0 => size.round().max(1.0),
+			_ => between_edges,
+		};
+		let size = vec2(snap_size(size.x, end.x - start.x), snap_size(size.y, end.y - start.y));
+
+		Self {
+			pos: start / scale_factor,
+			size: size / scale_factor,
+		}
+	}
+
 	/// Whether this pixel is inside the widget rectangle.
 	pub fn contains(&self, point: Vec2) -> bool {
 		(self.pos.x <= point.x && point.x < self.pos.x + self.size.x) && (self.pos.y <= point.y && point.y < self.pos.y + self.size.y)
@@ -1306,5 +1333,33 @@ impl<'a> TextProps<'a> {
 			strikethrough: true,
 			..self
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn edges_on_pixels() {
+		let rect = |x, y, w, h| WidgetRect::xywh(x, y, w, h).snap_to_pixels(1.25);
+		let pixels = |rect: WidgetRect| ((rect.pos * 1.25).to_array(), (rect.size * 1.25).to_array());
+
+		// Neighbours still touch each other.
+		assert_eq!(pixels(rect(1.0, 0.0, 10.0, 10.0)), ([1.0, 0.0], [13.0, 13.0]));
+		assert_eq!(pixels(rect(11.0, 0.0, 10.0, 10.0)), ([14.0, 0.0], [12.0, 13.0]));
+
+		// Lines are equally thick everywhere.
+		for y in 0..20 {
+			assert_eq!(pixels(rect(0.0, y as f32, 100.0, 1.0)).1, [125.0, 1.0]);
+		}
+		assert_eq!(rect(3.0, 3.0, 0.0, 0.0).size, Vec2::ZERO);
+	}
+
+	#[test]
+	fn nothing_changes_without_fractions() {
+		let rect = WidgetRect::xywh(1.5, 2.25, 3.0, 4.5);
+		assert_eq!(rect.snap_to_pixels(1.0), rect);
+		assert_eq!(rect.snap_to_pixels(2.0), rect);
 	}
 }

@@ -1,7 +1,7 @@
 // come on it's just OpenGL
 #![allow(clippy::missing_safety_doc)]
 
-use glam::UVec2;
+use glam::{UVec2, Vec2};
 use glow::HasContext;
 
 use crate::{TextureHandle, is_opengl_debug_enabled};
@@ -149,7 +149,8 @@ impl Framebuffer {
 				size.y,
 				None,
 				self.wrapping,
-				TextureInterpolation::Linear,
+				// The same as when it's new. It's drawn exactly on the pixels, so there's nothing to smooth.
+				TextureInterpolation::Nearest,
 			)
 		};
 		self.size = size;
@@ -304,5 +305,53 @@ pub unsafe fn upload_subtexture(
 			gl.delete_framebuffer(fbo);
 			gl.disable(glow::SCISSOR_TEST);
 		}
+	}
+}
+
+// What was a whole pixel isn't exactly one anymore after dividing by the scale factor and multiplying again.
+const PIXEL_TOLERANCE: f32 = 0.01;
+
+/// The closest whole pixel of the screen, in units of the layout.
+pub fn round_to_pixels(v: Vec2, scale_factor: f32) -> Vec2 {
+	(v * scale_factor).round() / scale_factor
+}
+
+/// The whole pixel of the screen to the top left, in units of the layout.
+pub fn floor_to_pixels(v: Vec2, scale_factor: f32) -> Vec2 {
+	(v * scale_factor + PIXEL_TOLERANCE).floor() / scale_factor
+}
+
+/// The whole pixel of the screen to the bottom right, in units of the layout.
+pub fn ceil_to_pixels(v: Vec2, scale_factor: f32) -> Vec2 {
+	(v * scale_factor - PIXEL_TOLERANCE).ceil() / scale_factor
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use glam::vec2;
+
+	#[test]
+	fn whole_pixels_stay() {
+		for scale in [1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.4] {
+			for pixel in 0..4000 {
+				let pixel = Vec2::splat(pixel as f32);
+				let v = pixel / scale;
+				for snapped in [
+					round_to_pixels(v, scale),
+					floor_to_pixels(v, scale),
+					ceil_to_pixels(v, scale),
+				] {
+					assert_eq!((snapped * scale).round(), pixel, "{scale}");
+				}
+			}
+		}
+	}
+
+	#[test]
+	fn everything_else_moves_to_one() {
+		assert_eq!(round_to_pixels(vec2(3.0, 5.0), 1.25) * 1.25, vec2(4.0, 6.0));
+		assert_eq!(floor_to_pixels(vec2(3.0, 5.0), 1.25) * 1.25, vec2(3.0, 6.0));
+		assert_eq!(ceil_to_pixels(vec2(3.0, 5.0), 1.25) * 1.25, vec2(4.0, 7.0));
 	}
 }

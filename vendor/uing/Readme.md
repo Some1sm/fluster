@@ -7,6 +7,8 @@ What is different:
 
 - What is typed into text inputs has the size that the scale factor asks for, and the cursor, the selection and the
   mouse fit to it. Before, it always had the size for a scale of 100 %.
+- The edges of widgets are at whole pixels of the screen, also when the scale factor isn't a whole number.
+- Selecting text works with every scale factor. Before, it selected and marked the wrong part.
 - Images that have their real size are drawn exactly on the pixels of the screen.
 - `UiContext::copy_to_clipboard` copies any text, not only what is selected.
 - `TextProps::spans` gives parts of a text another style: bold, italic, underlined, crossed out,

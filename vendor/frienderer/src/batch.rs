@@ -16,7 +16,7 @@ pub struct HyperQuadBatchRenderer {
 	gl: Rc<glow::Context>,
 	shader: glow::Program,
 	u_viewport: glow::UniformLocation,
-	// u_smooth_delta: glow::UniformLocation,
+	u_smooth_delta: glow::UniformLocation,
 	// u_images: glow::UniformLocation,
 	vao: glow::VertexArray,
 	vbo: glow::Buffer,
@@ -95,7 +95,7 @@ impl HyperQuadBatchRenderer {
 				gl,
 				shader,
 				u_viewport,
-				// u_smooth_delta,
+				u_smooth_delta,
 				// u_images,
 				vao,
 				vbo,
@@ -212,13 +212,15 @@ impl HyperQuadBatchRenderer {
 		draw_call_count
 	}
 
-	pub fn resize(&mut self, viewport: Vec2) {
+	pub fn resize(&mut self, viewport: Vec2, scale_factor: f32) {
 		let gl = &self.gl;
 		unsafe {
 			push_debug_group(gl, "HyperQuadBatchRenderer: resize");
 
 			gl.use_program(Some(self.shader));
 			gl.uniform_2_f32(Some(&self.u_viewport), viewport.x, viewport.y);
+			// Edges are smoothed over one pixel, however big that is in the layout.
+			gl.uniform_1_f32(Some(&self.u_smooth_delta), 0.5 / scale_factor);
 
 			pop_debug_group(gl);
 		}

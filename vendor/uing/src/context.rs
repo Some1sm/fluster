@@ -547,8 +547,11 @@ impl UiContext {
 				self.global_selection = Some(global_selection);
 			}
 
-			let selection_start = global_selection.0;
-			let selection_end = global_selection.1;
+			// The layouts of texts count in pixels of the screen.
+			let scale_factor = self.scale_factor;
+			let to_pixels = |(wid, pos): (WidgetId, Vec2)| (wid, pos * scale_factor);
+			let selection_start = to_pixels(global_selection.0);
+			let selection_end = to_pixels(global_selection.1);
 
 			#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 			enum SelectionBlockState {
@@ -1009,6 +1012,13 @@ impl UiContext {
 
 					let rotates = (props.rotation % TAU).abs() > f32::EPSILON;
 
+					let size_before_snapping = solved_rect.size;
+					let mut border_width = props.border_width;
+					if !rotates {
+						solved_rect = solved_rect.snap_to_pixels(scale_factor);
+						border_width = snap_border_to_pixels(border_width, scale_factor);
+					}
+
 					if clips_content {
 						let quad = HyperQuad {
 							pos: solved_rect.pos,
@@ -1134,7 +1144,7 @@ impl UiContext {
 							// gets blurry when the scale factor isn't a whole number.
 							let pixels = self.image_sizes[&image.handle].as_vec2();
 							let is_real_size = image.uv_size == Vec2::ONE
-								&& (solved_rect.size * scale_factor - pixels).abs().max_element() < 1.0;
+								&& (size_before_snapping * scale_factor - pixels).abs().max_element() < 1.0;
 							if is_real_size {
 								pos = (pos * scale_factor).round() / scale_factor;
 								size = pixels / scale_factor;
@@ -1187,8 +1197,10 @@ impl UiContext {
 											selection.geometry(tlstate.text_layout.layout())
 										{
 											renderer.push_draw_command(DrawCommand::Quad(HyperQuad {
-												pos: offset_pos + dvec2(bounding_box.x0, bounding_box.y0).as_vec2(),
-												size: dvec2(bounding_box.width(), bounding_box.height()).as_vec2(),
+												pos: offset_pos
+													+ dvec2(bounding_box.x0, bounding_box.y0).as_vec2() / scale_factor,
+												size: dvec2(bounding_box.width(), bounding_box.height()).as_vec2()
+													/ scale_factor,
 												color: (self.color_text_select & 0xffffff00) | 0x80,
 												..Default::default()
 											}));
@@ -1238,7 +1250,7 @@ impl UiContext {
 							size: solved_rect.size,
 							color: props.border_color,
 							has_borders: true,
-							border: props.border_width,
+							border: border_width,
 							radius: props.border_radius,
 							..Default::default()
 						};
@@ -2258,6 +2270,15 @@ impl UiContext {
 pub struct TextLayoutState {
 	last_touched_frame: u64,
 	pub text_layout: TextLayout,
+}
+
+/// Borders that are a bit wider than a whole number of pixels look blurry on one side.
+fn snap_border_to_pixels(width: Vec4, scale_factor: f32) -> Vec4 {
+	if scale_factor.fract() == 0.0 {
+		return width;
+	}
+	let pixels = (width * scale_factor).round().max(width.min(Vec4::ONE).ceil());
+	pixels / scale_factor
 }
 
 fn rrect_to_rotating(rrect: &HyperQuad, rotation: f32) -> HyperQuad {

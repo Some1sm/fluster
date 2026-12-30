@@ -5,7 +5,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use common::{TextureWrapping, pop_debug_group, push_debug_group};
+use common::{TextureWrapping, ceil_to_pixels, floor_to_pixels, pop_debug_group, push_debug_group};
 use glam::{UVec2, Vec2, vec2};
 use glow::HasContext;
 use rustc_hash::FxHashMap;
@@ -617,8 +617,10 @@ impl Renderer {
 					});
 
 					fb_incrementor += 1;
-					fb_work_pos = quad.pos.floor();
-					fb_work_size = quad.size.ceil();
+					// It has to begin at a whole pixel of the screen. Otherwise everything in it gets blurry when it's
+					// drawn onto the screen.
+					fb_work_pos = floor_to_pixels(quad.pos, self.scale_factor);
+					fb_work_size = ceil_to_pixels(quad.size, self.scale_factor);
 					fb_work_index = fb_incrementor;
 
 					let framebuffer_size = (fb_work_size * self.scale_factor).round().as_uvec2().max(UVec2::ONE);
@@ -830,11 +832,12 @@ unsafe fn set_viewport(
 	let viewport = viewport.max(Vec2::ONE);
 
 	unsafe {
-		let dims = viewport.ceil().as_ivec2();
+		// These are whole numbers that were divided by the scale factor and multiplied again.
+		let dims = viewport.round().as_ivec2();
 		gl.viewport(0, 0, dims.x, dims.y);
 
 		let scaled_viewport = viewport / scale_factor;
-		hyperquad_batch_renderer.resize(scaled_viewport);
+		hyperquad_batch_renderer.resize(scaled_viewport, scale_factor);
 
 		gl.use_program(Some(debug_strip_shader));
 		gl.uniform_2_f32(Some(&u_debug_strip_viewport), scaled_viewport.x, scaled_viewport.y);

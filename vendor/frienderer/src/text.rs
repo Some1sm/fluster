@@ -11,7 +11,7 @@ use swash::zeno::Vector;
 use crate::{Color, TextBrush};
 use crate::TextureHandle;
 use crate::batch::HyperQuad;
-use crate::common::upload_subtexture;
+use crate::common::{ceil_to_pixels, floor_to_pixels, round_to_pixels, upload_subtexture};
 use crate::quadlas::{Land, Quadlas};
 use crate::{DrawCommand, RawImage};
 
@@ -170,9 +170,11 @@ impl Renderer {
 	) {
 		let is_not_rotated = rotation.abs() % (PI / 2.0) <= f32::EPSILON;
 
+		// Glyphs are only sharp when they are exactly on the pixels of the screen. With a scale factor like 1.25, whole
+		// numbers in the layout aren't whole pixels, so this has to count in pixels.
 		if is_not_rotated {
-			pos = pos.round();
-			real_size = real_size.ceil();
+			pos = round_to_pixels(pos, scale_factor);
+			real_size = ceil_to_pixels(real_size, scale_factor);
 		}
 
 		let px_advance = Mat2::from_angle(rotation);
@@ -181,8 +183,8 @@ impl Renderer {
 		let mut br_pos = pos + px_advance * ((1.0 - origin) * real_size);
 
 		if is_not_rotated {
-			tl_pos = tl_pos.floor();
-			br_pos = br_pos.ceil();
+			tl_pos = floor_to_pixels(tl_pos, scale_factor);
+			br_pos = ceil_to_pixels(br_pos, scale_factor);
 		}
 
 		let min_boundary = tl_pos.min(br_pos);
