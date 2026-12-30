@@ -770,6 +770,18 @@ fn shown_size(picture: Vec2, space: Vec2) -> Vec2 {
 	}
 }
 
+/// What the buttons on a stream are on. Otherwise they look like they're a part of the picture. The border is for
+/// pictures that are as dark as this.
+fn backdrop(ui: &mut UiContext, key: WidgetKey, radius: f32) -> WidgetReaction {
+	(ui.build_widget(key))
+		.size_hug_round()
+		.pad_all(SPACING_2)
+		.color(0x08090bb0)
+		.border(0xffffff38, Vec4::splat(1.0), Vec4::splat(radius))
+		.clickable()
+		.build()
+}
+
 /// One stream that covers everything else.
 pub fn fullscreen(view: &View, ui: &mut UiContext, stream: &StreamId) -> WidgetReaction {
 	let cover = (ui.build_widget(wk!()))
@@ -790,6 +802,8 @@ pub fn fullscreen(view: &View, ui: &mut UiContext, stream: &StreamId) -> WidgetR
 	if view.chat.is_mouse_idle() {
 		return cover;
 	}
+	// The buttons go away after a while, also if the picture stands still and nothing else would draw the window.
+	ui.request_next_frame();
 
 	let corner = (ui.build_widget(wk!()))
 		.size_hug_round()
@@ -804,7 +818,9 @@ pub fn fullscreen(view: &View, ui: &mut UiContext, stream: &StreamId) -> WidgetR
 	if smaller.l_clicked() {
 		view.act(Action::Fullscreen(None));
 	}
-	ui.add_child(corner, smaller);
+	let back = backdrop(ui, wk!(), RADIUS_LG);
+	ui.add_child(back, smaller);
+	ui.add_child(corner, back);
 	ui.add_child(cover, corner);
 
 	if let Some(call) = &view.chat.calls.current {
@@ -814,7 +830,9 @@ pub fn fullscreen(view: &View, ui: &mut UiContext, stream: &StreamId) -> WidgetR
 			.anchorigin(uing::Anchor::BOTTOM_CENTER)
 			.build();
 		let controls = controls(view, ui, wk!(), call, 44.0);
-		ui.add_child(bottom, controls);
+		let back = backdrop(ui, wk!(), 44.0 / 2.0 + SPACING_2);
+		ui.add_child(back, controls);
+		ui.add_child(bottom, back);
 		ui.add_child(cover, bottom);
 	}
 	cover
