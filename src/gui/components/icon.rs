@@ -32,7 +32,14 @@ use crate::gui::theme::BLACK;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PhosphorIcon {
 	ArrowBendUpLeft = 0xe024,
+	ArrowClockwise = 0xe036,
+	ArrowCounterClockwise = 0xe038,
+	ArrowDown = 0xe03e,
+	ArrowLeft = 0xe058,
 	ArrowSquareOut = 0xe5de,
+	ArrowUp = 0xe08e,
+	Asterisk = 0xe0aa,
+	At = 0xe0ac,
 	Bell = 0xe0ce,
 	BellRinging = 0xe5e8,
 	BellSlash = 0xe0d4,
@@ -57,35 +64,55 @@ pub enum PhosphorIcon {
 	CornersIn = 0xe1ce,
 	CornersOut = 0xe1d0,
 	Crown = 0xe614,
+	DotsThree = 0xe1fe,
 	DownloadSimple = 0xe20c,
 	Ear = 0xe70c,
 	EarSlash = 0xe70e,
 	Eye = 0xe220,
 	EyeSlash = 0xe224,
 	File = 0xe230,
+	FileCode = 0xe914,
+	FilePdf = 0xe702,
+	FileText = 0xe23a,
+	FilmStrip = 0xe792,
 	Folder = 0xe24a,
+	FolderOpen = 0xe256,
+	FolderPlus = 0xe258,
+	Function = 0xebe4,
+	FunnelSimple = 0xe268,
+	Gauge = 0xe628,
 	GearSix = 0xe272,
 	Hash = 0xe2a2,
+	Highlighter = 0xec76,
+	Image = 0xe2ca,
 	Info = 0xe2ce,
 	Key = 0xe2d6,
 	Keyboard = 0xe2d8,
 	Link = 0xe2e2,
 	List = 0xe2f0,
+	ListBullets = 0xe2f2,
+	ListChecks = 0xeadc,
+	ListNumbers = 0xe2f6,
 	MagnifyingGlass = 0xe30c,
 	Megaphone = 0xe324,
 	Microphone = 0xe326,
 	MicrophoneSlash = 0xe328,
+	Minus = 0xe32a,
 	Monitor = 0xe32e,
+	MusicNotes = 0xe340,
 	Palette = 0xe6c8,
 	PaperPlaneRight = 0xe396,
 	Paperclip = 0xe39a,
+	Pause = 0xe39e,
 	PencilSimple = 0xe3b4,
 	Phone = 0xe3b8,
 	PhoneDisconnect = 0xe3bc,
+	PictureInPicture = 0xe64c,
 	Play = 0xe3d0,
 	Plus = 0xe3d4,
 	Prohibit = 0xe3de,
 	PushPin = 0xe3e2,
+	Question = 0xe3e8,
 	Quotes = 0xe660,
 	Robot = 0xe762,
 	Shield = 0xe40a,
@@ -94,11 +121,19 @@ pub enum PhosphorIcon {
 	SpeakerHigh = 0xe44a,
 	SpeakerSlash = 0xe45a,
 	Stop = 0xe46c,
+	Swap = 0xe83c,
+	Table = 0xe476,
+	TextAa = 0xe6ee,
+	TextAlignCenter = 0xe480,
+	TextAlignRight = 0xe486,
 	TextB = 0xe5be,
+	TextH = 0xe6ba,
 	TextItalic = 0xe5c0,
 	TextStrikethrough = 0xe5c2,
 	TextUnderline = 0xe5c4,
 	Trash = 0xe4a6,
+	Tray = 0xe4aa,
+	TreeStructure = 0xe67c,
 	UploadSimple = 0xe4c0,
 	User = 0xe4c2,
 	UserMinus = 0xe4ce,
@@ -106,6 +141,7 @@ pub enum PhosphorIcon {
 	Users = 0xe4d6,
 	VideoCamera = 0xe4da,
 	VideoCameraSlash = 0xe4dc,
+	WarningCircle = 0xe4e2,
 	X = 0xe4f6,
 }
 
@@ -121,6 +157,28 @@ pub fn phosphor_icon(
 		// Filled, these are only a disc with a few lines in it.
 		PhosphorIcon::MagnifyingGlass
 		| PhosphorIcon::Check
+		| PhosphorIcon::ArrowClockwise
+		| PhosphorIcon::ArrowCounterClockwise
+		| PhosphorIcon::ArrowDown
+		| PhosphorIcon::ArrowLeft
+		| PhosphorIcon::ArrowUp
+		| PhosphorIcon::Asterisk
+		| PhosphorIcon::At
+		| PhosphorIcon::DotsThree
+		| PhosphorIcon::Function
+		| PhosphorIcon::Highlighter
+		| PhosphorIcon::ListBullets
+		| PhosphorIcon::ListChecks
+		| PhosphorIcon::ListNumbers
+		| PhosphorIcon::Minus
+		| PhosphorIcon::Question
+		| PhosphorIcon::Swap
+		| PhosphorIcon::Table
+		| PhosphorIcon::TextAa
+		| PhosphorIcon::TextAlignCenter
+		| PhosphorIcon::TextAlignRight
+		| PhosphorIcon::TextH
+		| PhosphorIcon::TreeStructure
 		| PhosphorIcon::Paperclip
 		| PhosphorIcon::Code
 		| PhosphorIcon::CodeBlock

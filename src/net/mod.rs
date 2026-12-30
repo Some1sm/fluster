@@ -21,6 +21,7 @@
 
 use std::{
 	collections::{HashMap, HashSet},
+	path::PathBuf,
 	sync::{
 		Arc,
 		atomic::{AtomicU32, Ordering},
@@ -32,13 +33,17 @@ use std::{
 use rust_i18n::t;
 use serde::Serialize;
 use tokio::{
-	sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+	sync::{
+		Mutex,
+		mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+	},
 	task::JoinHandle,
 	time::sleep,
 };
 
 use crate::{
 	bots::{Bot, Proof, ProofKind, Token},
+	files::{Book, Change},
 	poke,
 	session::{self, Session},
 	settings::{KeyAction, SoundEvent, SoundFile},
@@ -50,21 +55,27 @@ use desktop::{Choice, DesktopKeys, ListenForKeys};
 use gateway::{GatewayCommand, OwnVoiceState};
 use notifications::{Desktop, Notification, NotificationAction};
 use secrets::{SecretError, Secrets};
+use transfers::{Limits, Transfer, TransferCommand};
 use tray::{Tray, TrayAction, TrayState};
-use types::{Channel, Emoji, Id, Message, NotificationLevel, Overwrite, Quiet, Status, Update};
+use types::{Channel, Emoji, Id, Message, NotificationLevel, Overwrite, Quiet, Saved, Status, Update};
 
 pub mod altcha;
 pub mod api;
 pub mod desktop;
+pub mod files;
 pub mod gateway;
 pub mod instance;
 pub mod notifications;
 mod secrets;
+pub mod transfers;
 pub mod tray;
 pub mod types;
 pub mod upload;
+pub mod viewer;
 
-use upload::{Progress, Upload};
+use files::Writer;
+use upload::{Flow, Progress, Upload};
+use viewer::{Content, Look};
 
 /// Something the interface wants to be done.
 #[derive(Debug)]
@@ -207,8 +218,38 @@ pub enum Command {
 		permissions: u64,
 	},
 
-	/// Show the dialog that picks files to send to this channel.
-	PickFiles(Id),
+	/// Get the list of files of a channel, or do something with them. Both are answered with [`Event::ChannelFiles`].
+	LoadFiles {
+		channel: Id,
+		writer: Writer,
+	},
+	ChangeFiles {
+		channel: Id,
+		writer: Writer,
+		change: Change,
+		/// Files that were deleted in some other way.
+		gone: Vec<Id>,
+	},
+	Transfer(TransferCommand),
+	/// Open the file manager where this file is.
+	ShowInFolder(PathBuf),
+	/// Ask for the folder for downloads.
+	PickFolder,
+	/// Show a file in the window. Everything about the last one is forgotten.
+	Look(u64, Look),
+	StopLooking,
+
+	/// What was put aside for later, and what was about us.
+	LoadSaved,
+	LoadMentions,
+	Save {
+		channel: Id,
+		message: Id,
+		save: bool,
+	},
+
+	/// Show the dialog that picks files to send to this channel, or to put into one of its folders.
+	PickFiles(Id, Option<String>),
 	/// The same for a file to play when this happens.
 	PickSound(SoundEvent),
 	/// What the icon in the tray shows. Nothing means that there is none.
@@ -372,12 +413,42 @@ pub enum Event {
 	},
 	/// Whether files are above the window right now, while someone drags them.
 	Dragging(bool),
-	Dropped(Vec<std::path::PathBuf>),
-	/// Files that were picked to be sent.
+	Dropped(Vec<PathBuf>),
+	/// Files that were picked to be sent, or to be put into a folder of the channel.
 	Files {
 		channel: Id,
+		folder: Option<String>,
 		files: Vec<Upload>,
 	},
+	/// What a channel has now, and whether that's because something was changed.
+	ChannelFiles {
+		channel: Id,
+		is_change: bool,
+		result: Result<Box<Book>, String>,
+	},
+	Transfers(Vec<Transfer>),
+	/// A file arrived in a channel. After the last one, it's time to write that down.
+	Uploaded {
+		channel: Id,
+		is_last: bool,
+		/// The file that was there before.
+		replaced: Option<Id>,
+	},
+	/// The message of a file isn't there anymore.
+	FileGone {
+		channel: Id,
+		message: Id,
+	},
+	FolderPicked(PathBuf),
+	/// What can be shown of a file.
+	Looked(u64, Result<Content, String>),
+	Saved(Result<Vec<Saved>, String>),
+	/// This message was put aside, or it isn't anymore.
+	SavedOne {
+		message: Id,
+		is_saved: bool,
+	},
+	Mentions(Result<Vec<Message>, String>),
 	NotificationUsed {
 		channel: Id,
 		/// The one that it was about.
@@ -573,6 +644,13 @@ struct Online {
 	/// Dropping it closes the gateway connection.
 	gateway: UnboundedSender<GatewayCommand>,
 	search: Option<JoinHandle<()>>,
+	/// What gets the file that is looked at.
+	looking: Option<JoinHandle<()>>,
+	/// Dropping it stops everything that is on its way.
+	transfers: UnboundedSender<TransferCommand>,
+	limits: Limits,
+	/// Books are read before they're written, and nothing should come in between.
+	book_lock: Arc<Mutex<()>>,
 }
 
 async fn run(
@@ -772,10 +850,23 @@ impl Net {
 
 				let (gateway, commands) = unbounded_channel();
 				tokio::spawn(gateway::run(Arc::clone(&api), commands, self.events.clone()));
+				let (transfers, commands) = unbounded_channel();
+				let limits = Limits::default();
+				tokio::spawn(transfers::run(
+					Arc::clone(&api),
+					self.window.clone(),
+					limits.clone(),
+					commands,
+					self.events.clone(),
+				));
 				self.online = Some(Online {
 					api,
 					gateway,
 					search: None,
+					looking: None,
+					transfers,
+					limits,
+					book_lock: Arc::default(),
 				});
 			}
 		}
@@ -925,15 +1016,28 @@ impl Net {
 					let _ = change.send(());
 				}
 			}
-			Command::PickFiles(channel) => {
+			Command::PickFiles(channel, folder) => {
 				let window = self.window.clone();
 				tokio::spawn(async move {
 					let title = t!("chat.pick_files");
 					match desktop::pick_files(&window, &title, Choice::Files).await {
-						Ok(paths) => add_files(channel, &paths, &events),
+						Ok(paths) => add_files(channel, folder, &paths, &events),
 						Err(e) => events.send(Event::Error(format!("Could not open the file dialog: {e}"))),
 					}
 				});
+			}
+			Command::PickFolder => {
+				let window = self.window.clone();
+				tokio::spawn(async move {
+					let title = t!("transfers.pick_folder");
+					match desktop::pick_files(&window, &title, Choice::Folder).await {
+						Ok(paths) => (paths.into_iter()).for_each(|path| events.send(Event::FolderPicked(path))),
+						Err(e) => events.send(Event::Error(format!("Could not open the file dialog: {e}"))),
+					}
+				});
+			}
+			Command::ShowInFolder(path) => {
+				tokio::spawn(async move { desktop::show_in_folder(&path).await });
 			}
 			Command::PickSound(event) => {
 				let window = self.window.clone();
@@ -953,7 +1057,11 @@ impl Net {
 				if let Some(png) = encode_png(&image) {
 					let now = jiff::Zoned::now().strftime("%Y-%m-%d_%H-%M-%S");
 					let files = vec![Upload::from_png(format!("image_{now}.png"), png)];
-					events.send(Event::Files { channel, files });
+					events.send(Event::Files {
+						channel,
+						folder: None,
+						files,
+					});
 				}
 			})),
 
@@ -969,6 +1077,7 @@ impl Net {
 impl Online {
 	fn on_command(&mut self, command: Command, events: Events) {
 		let api = Arc::clone(&self.api);
+		let limiter = Arc::clone(&self.limits.up);
 
 		// Show what went wrong, and notice when it's because the token stopped working.
 		fn report(events: &Events, what: &str, e: ApiError) {
@@ -1006,7 +1115,11 @@ impl Online {
 				files,
 			} => drop(tokio::spawn(async move {
 				let total = files.iter().map(|file| file.size).sum();
-				let progress = Progress::new(&files, {
+				let flow = Flow {
+					limiter: Some(limiter),
+					gate: None,
+				};
+				let progress = Progress::with_flow(&files, flow, {
 					let (events, nonce) = (events.clone(), nonce.clone());
 					move |sent| {
 						let nonce = nonce.clone();
@@ -1049,6 +1162,82 @@ impl Online {
 				}));
 			}
 			Command::StopSearch => self.stop_search(),
+			Command::LoadFiles { channel, writer } => {
+				let lock = Arc::clone(&self.book_lock);
+				tokio::spawn(async move {
+					let _guard = lock.lock().await;
+					let result = files::load(&api, channel, writer).await;
+					if result.as_ref().is_err_and(ApiError::is_unauthorized) {
+						events.send(Event::SessionExpired);
+					}
+					events.send(Event::ChannelFiles {
+						channel,
+						is_change: false,
+						result: result.map(Box::new).map_err(|e| e.to_string()),
+					});
+				});
+			}
+			Command::ChangeFiles {
+				channel,
+				writer,
+				change,
+				gone,
+			} => {
+				let lock = Arc::clone(&self.book_lock);
+				tokio::spawn(async move {
+					let _guard = lock.lock().await;
+					let result = files::change(&api, channel, writer, &change, &gone).await;
+					if result.as_ref().is_err_and(ApiError::is_unauthorized) {
+						events.send(Event::SessionExpired);
+					}
+					events.send(Event::ChannelFiles {
+						channel,
+						is_change: true,
+						result: result.map(Box::new).map_err(|e| e.to_string()),
+					});
+				});
+			}
+			Command::Transfer(command) => drop(self.transfers.send(command)),
+			Command::Look(id, look) => {
+				// Someone who goes through the pages of a file still wants the earlier ones.
+				let is_page = matches!(look, Look::Page { .. });
+				let task = tokio::spawn(async move {
+					let message = match &look {
+						Look::File { channel, message, .. } => Some((*channel, *message)),
+						Look::Page { .. } => None,
+					};
+					let result = viewer::look(&api, look).await;
+					if let Some((channel, message)) = message
+						&& result.as_ref().is_err_and(ApiError::is_missing)
+					{
+						events.send(Event::FileGone { channel, message });
+					}
+					events.send(Event::Looked(id, result.map_err(|e| transfers::explain(&e))));
+				});
+				if !is_page {
+					self.stop_looking();
+					self.looking = Some(task);
+				}
+			}
+			Command::StopLooking => self.stop_looking(),
+			Command::LoadSaved => drop(tokio::spawn(async move {
+				let result = api.saved_messages().await;
+				events.send(Event::Saved(result.map_err(|e| e.to_string())));
+			})),
+			Command::LoadMentions => drop(tokio::spawn(async move {
+				let result = api.mentions().await;
+				events.send(Event::Mentions(result.map_err(|e| e.to_string())));
+			})),
+			Command::Save { channel, message, save } => drop(tokio::spawn(async move {
+				match api.save_message(channel, message, save).await {
+					// Someone was faster.
+					Err(e) if !e.is_missing() => report(&events, "That didn't work", e),
+					_ => events.send(Event::SavedOne {
+						message,
+						is_saved: save,
+					}),
+				}
+			})),
 			Command::Voice(state) => drop(self.gateway.send(GatewayCommand::Voice(state))),
 			Command::Ring(channel) => drop(tokio::spawn(async move {
 				if let Err(e) = api.ring(channel).await {
@@ -1238,6 +1427,12 @@ impl Online {
 		}
 	}
 
+	fn stop_looking(&mut self) {
+		if let Some(task) = self.looking.take() {
+			task.abort();
+		}
+	}
+
 	fn stop_search(&mut self) {
 		if let Some(task) = self.search.take() {
 			task.abort();
@@ -1265,7 +1460,7 @@ fn explain_bots<T>(events: &Events, result: Result<T, ApiError>) -> Result<T, St
 }
 
 /// Hand over the files that can be read, and complain about the others.
-pub fn add_files(channel: Id, paths: &[std::path::PathBuf], events: &Events) {
+pub fn add_files(channel: Id, folder: Option<String>, paths: &[PathBuf], events: &Events) {
 	let (files, errors): (Vec<_>, Vec<_>) = (paths.iter())
 		.map(|path| Upload::from_path(path))
 		.partition(Result::is_ok);
@@ -1274,7 +1469,7 @@ pub fn add_files(channel: Id, paths: &[std::path::PathBuf], events: &Events) {
 	}
 	let files: Vec<Upload> = files.into_iter().flatten().collect();
 	if !files.is_empty() {
-		events.send(Event::Files { channel, files });
+		events.send(Event::Files { channel, folder, files });
 	}
 }
 

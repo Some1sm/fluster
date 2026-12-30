@@ -1304,7 +1304,7 @@ dependencies = [
 
 [[package]]
 name = "fluster"
-version = "0.14.4"
+version = "0.15.0"
 dependencies = [
  "arboard",
  "base64 0.22.1",
@@ -1436,8 +1436,6 @@ dependencies = [
 [[package]]
 name = "frienderer"
 version = "0.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "59fd90b8c4f08b77d3c0c96235c04550591fd1c1145f0a32f07c69482fcce92c"
 dependencies = [
  "glam",
  "glow",

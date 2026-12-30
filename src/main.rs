@@ -37,6 +37,7 @@ use crate::gui::{FlusterApp, MainScene, Scene, Visibility};
 
 mod bots;
 mod call;
+mod files;
 mod gui;
 mod net;
 mod poke;

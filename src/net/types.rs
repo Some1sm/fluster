@@ -818,6 +818,8 @@ pub struct Reaction {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Attachment {
+	#[serde(default)]
+	pub id: Option<Id>,
 	#[serde(default, deserialize_with = "nullable")]
 	pub filename: String,
 	#[serde(default, deserialize_with = "nullable")]
@@ -959,6 +961,15 @@ pub struct Message {
 	pub thread: Option<Box<Channel>>,
 	#[serde(default)]
 	pub poll: Option<Value>,
+}
+
+/// A message that was put aside for later. It can be gone in the meantime, or somewhere where we aren't anymore.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Saved {
+	pub channel_id: Id,
+	pub message_id: Id,
+	#[serde(default)]
+	pub message: Option<Box<Message>>,
 }
 
 /// Threads, with our memberships next to them.

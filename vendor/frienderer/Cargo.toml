@@ -1,0 +1,66 @@
+[package]
+edition = "2024"
+name = "frienderer"
+version = "0.15.0"
+authors = ["Speykious"]
+build = false
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = "Very simple OpenGL renderer, mainly for GUIs."
+readme = false
+keywords = [
+    "opengl",
+    "gui",
+]
+categories = [
+    "rendering",
+    "gui",
+]
+license = "MIT"
+repository = "https://git.speykious.dev/Speykious/frienderer"
+
+[features]
+accesskit = ["parley/accesskit"]
+default = [
+    "logging",
+    "text",
+]
+logging = ["dep:tracing"]
+text = [
+    "dep:parley",
+    "dep:swash",
+]
+
+[lib]
+name = "frienderer"
+path = "src/lib.rs"
+
+[dependencies.glam]
+version = "0.32"
+
+[dependencies.glow]
+version = "0.17"
+
+[dependencies.parley]
+version = "0.10"
+features = ["complex-scripts"]
+optional = true
+
+[dependencies.rustc-hash]
+version = "2.1"
+
+[dependencies.swash]
+version = "0.2"
+optional = true
+
+[dependencies.tracing]
+version = "0.1"
+optional = true
+
+[lints.clippy]
+collapsible_else_if = "allow"
+let_and_return = "allow"
+too_many_arguments = "allow"

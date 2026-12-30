@@ -9,7 +9,7 @@ use cursor_icon::CursorIcon;
 use frienderer::parley::{
 	Alignment, FontFamily, FontStyle, LineHeight, OverflowWrap, StyleProperty, TextWrapMode, WordBreak,
 };
-use frienderer::{Color, Renderer, TextureHandle};
+use frienderer::{Color, Renderer, TextBrush, TextureHandle};
 use frienderer::{
 	glam::{Vec2, Vec4, vec2, vec4},
 	parley::FontWeight,
@@ -1123,6 +1123,8 @@ pub struct TextSpan {
 	pub underline: bool,
 	pub strikethrough: bool,
 	pub monospace: bool,
+	/// Another color than the rest.
+	pub color: Option<Color>,
 }
 
 /// Text properties.
@@ -1178,7 +1180,7 @@ impl<'a> TextProps<'a> {
 		}
 	}
 
-	pub fn into_style_properties(&self) -> [StyleProperty<'static, ()>; 11] {
+	pub fn into_style_properties(&self) -> [StyleProperty<'static, TextBrush>; 11] {
 		[
 			StyleProperty::FontFamily(FontFamily::Source(self.font_stack.to_owned().into())),
 			StyleProperty::FontSize(self.font_size),

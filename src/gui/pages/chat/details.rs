@@ -29,7 +29,7 @@ use uing::{
 };
 
 use super::{
-	Action, View,
+	Action, Side, View,
 	menu::{About, Menu, Page},
 	sidebar::user_avatar,
 };
@@ -46,8 +46,6 @@ use crate::{
 	net::types::{Channel, Id, channel_type, notify_about, permission},
 };
 
-const WIDTH: f32 = 340.0;
-
 pub fn channel_icon(channel: &Channel) -> PhosphorIcon {
 	match channel.kind {
 		_ if channel.is_voice() => PhosphorIcon::SpeakerHigh,
@@ -60,8 +58,9 @@ pub fn channel_icon(channel: &Channel) -> PhosphorIcon {
 	}
 }
 
-/// Voice channels have their details and their messages in the same place, so there's a way to go from one to the other.
-pub fn tabs(view: &View, ui: &mut UiContext, panel: WidgetId, is_chat: bool) {
+/// Everything that can be next to a channel is in the same place, so there's a way to go from one to the other. `side` is
+/// what is there now, and nothing means the messages of a voice channel.
+pub fn tabs(view: &View, ui: &mut UiContext, panel: WidgetId, channel: &Channel, side: Option<Side>) {
 	let theme = view.theme;
 	let row = (ui.build_widget(wk!()))
 		.size_wh(FILL, fixed(LAYOUT_HEADER_HEIGHT))
@@ -78,11 +77,25 @@ pub fn tabs(view: &View, ui: &mut UiContext, panel: WidgetId, is_chat: bool) {
 		.center_left()
 		.build();
 	let tabs = [
-		(PhosphorIcon::Info, t!("details.title"), false),
-		(PhosphorIcon::ChatCircle, t!("details.chat"), true),
+		(
+			PhosphorIcon::Info,
+			t!("details.title"),
+			Some(Side::Details),
+			channel.guild_id.is_some(),
+		),
+		(PhosphorIcon::ChatCircle, t!("details.chat"), None, channel.is_voice()),
+		(
+			PhosphorIcon::FolderOpen,
+			t!("files.title"),
+			Some(Side::Files),
+			channel.has_messages(),
+		),
 	];
-	for (i, (icon, label, is_for_chat)) in tabs.into_iter().enumerate() {
-		let is_open = is_for_chat == is_chat;
+	for (i, (icon, label, tab, is_there)) in tabs.into_iter().enumerate() {
+		if !is_there {
+			continue;
+		}
+		let is_open = side == tab;
 		let button = (ButtonBuilder::new())
 			.style(if is_open {
 				ButtonStyle::Secondary
@@ -94,7 +107,7 @@ pub fn tabs(view: &View, ui: &mut UiContext, panel: WidgetId, is_chat: bool) {
 			.label(Some(&label))
 			.build(ui, theme, wk!(i));
 		if button.l_clicked() && !is_open {
-			view.act(Action::ToggleDetails);
+			view.act(tab.map_or(Action::ToggleVoiceChat, Action::ToggleSide));
 		}
 		ui.add_child(buttons, button);
 	}
@@ -106,10 +119,9 @@ pub fn tabs(view: &View, ui: &mut UiContext, panel: WidgetId, is_chat: bool) {
 		.anchorigin(Anchor::CENTER_RIGHT)
 		.build(ui, theme, wk!());
 	if close.l_clicked() {
-		view.act(if is_chat {
-			Action::ToggleVoiceChat
-		} else {
-			Action::CloseDetails
+		view.act(match side {
+			Some(_) => Action::CloseSide,
+			None => Action::ToggleVoiceChat,
 		});
 	}
 	ui.add_child(row, close);
@@ -119,12 +131,8 @@ pub fn tabs(view: &View, ui: &mut UiContext, panel: WidgetId, is_chat: bool) {
 pub fn panel(view: &View, ui: &mut UiContext, channel: &Channel) -> WidgetReaction {
 	let theme = view.theme;
 	let store = view.store;
-	// In the same width as the messages of a voice channel, nothing moves when going from one to the other.
-	let width = if channel.is_voice() {
-		super::voice::CHAT_WIDTH
-	} else {
-		WIDTH
-	};
+	// In the same width as the messages of a voice channel and the files, nothing moves when going from one to the other.
+	let width = super::voice::CHAT_WIDTH;
 	let panel = (ui.build_widget(wk!()))
 		.size_wh(fixed(width), FILL)
 		.flex_col(0.0)
@@ -136,28 +144,7 @@ pub fn panel(view: &View, ui: &mut UiContext, channel: &Channel) -> WidgetReacti
 		)
 		.clip_content()
 		.build();
-	if channel.is_voice() {
-		tabs(view, ui, panel.id(), false);
-	} else {
-		let top = (ui.build_widget(wk!()))
-			.size_wh(FILL, fixed(LAYOUT_HEADER_HEIGHT))
-			.pad_hv(SPACING_4, 0.0)
-			.build();
-		let tp = theme.tp_regular(FONT_SIZE_MD).font_weight(FontWeight::SEMI_BOLD);
-		let title = ui.label(wk!(), &t!("details.title"), &tp).center_left().build();
-		ui.add_child(top, title);
-		let close = (ButtonBuilder::new())
-			.style(ButtonStyle::GhostMuted)
-			.size(ButtonSize::Small)
-			.icon_start(Some(PhosphorIcon::X))
-			.anchorigin(Anchor::CENTER_RIGHT)
-			.build(ui, theme, wk!());
-		if close.l_clicked() {
-			view.act(Action::CloseDetails);
-		}
-		ui.add_child(top, close);
-		ui.add_child(panel, top);
-	}
+	tabs(view, ui, panel.id(), channel, Some(Side::Details));
 
 	let column = (ui.build_widget(wk!(channel.id.0)))
 		.size_fill()
@@ -331,7 +318,7 @@ fn people_in(view: &View, ui: &mut UiContext, column: WidgetId, channel: &Channe
 }
 
 /// The numbers of things say when they were made.
-fn created_at(id: Id) -> Option<jiff::Zoned> {
+pub fn created_at(id: Id) -> Option<jiff::Zoned> {
 	// Milliseconds since the start of 2015.
 	let time = (id.0 >> 22) as i64 + 1_420_070_400_000;
 	let time = jiff::Timestamp::from_millisecond(time).ok()?;

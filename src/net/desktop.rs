@@ -16,7 +16,7 @@
  * You should have received a copy of the GNU Affero General Public License
  * along with Fluster. If not, see <https://www.gnu.org/licenses/>.
  */
-//! What Fluster asks from the desktop: the dialog that picks files, and keys that work everywhere.
+//! What Fluster asks from the desktop: the dialogs that pick files and folders, its file manager, and keys that work everywhere.
 //!
 //! Only Linux desktops are supported so far. On others there is none of it.
 
@@ -34,6 +34,8 @@ pub enum Choice {
 	Files,
 	/// A single one that can be played.
 	Sound,
+	/// A single folder.
+	Folder,
 }
 
 /// The keys for calls, as far as the desktop is concerned.
@@ -56,12 +58,13 @@ pub struct ListenForKeys {
 }
 
 #[cfg(target_os = "linux")]
-pub use linux::{listen_for_keys, pick_files};
+pub use linux::{listen_for_keys, pick_files, save_file, show_in_folder};
 
 #[cfg(target_os = "linux")]
 mod linux {
 	use std::{
-		path::PathBuf,
+		os::unix::ffi::OsStrExt,
+		path::{Path, PathBuf},
 		sync::atomic::{AtomicU32, Ordering},
 	};
 
@@ -86,6 +89,21 @@ mod linux {
 			title: &str,
 			options: HashMap<&str, Value<'_>>,
 		) -> zbus::Result<OwnedObjectPath>;
+		fn save_file(
+			&self,
+			parent_window: &str,
+			title: &str,
+			options: HashMap<&str, Value<'_>>,
+		) -> zbus::Result<OwnedObjectPath>;
+	}
+
+	#[zbus::proxy(
+		interface = "org.freedesktop.FileManager1",
+		default_service = "org.freedesktop.FileManager1",
+		default_path = "/org/freedesktop/FileManager1"
+	)]
+	trait FileManager {
+		fn show_items(&self, uris: &[&str], startup_id: &str) -> zbus::Result<()>;
 	}
 
 	#[zbus::proxy(
@@ -173,6 +191,15 @@ mod linux {
 			let args = response.args()?;
 			Ok((args.response == 0).then_some(args.results))
 		}
+
+		/// The same for the dialogs about files.
+		async fn get_paths(self) -> zbus::Result<Vec<PathBuf>> {
+			let mut results = self.get().await?.unwrap_or_default();
+			let uris = results.remove("uris").map(Vec::<String>::try_from);
+			Ok((uris.transpose()?.into_iter().flatten())
+				.filter_map(|uri| reqwest::Url::parse(&uri).ok()?.to_file_path().ok())
+				.collect())
+		}
 	}
 
 	/// Ask for files. The list is empty if nothing was picked.
@@ -182,6 +209,7 @@ mod linux {
 		let mut options = HashMap::from([
 			("handle_token", Value::from(answer.token.as_str())),
 			("multiple", Value::from(choice == Choice::Files)),
+			("directory", Value::from(choice == Choice::Folder)),
 		]);
 		if choice == Choice::Sound {
 			let types: Vec<(u32, &str)> = FILE_TYPES.map(|name| (0, name)).into();
@@ -191,11 +219,42 @@ mod linux {
 		let chooser = FileChooserProxy::new(&connection).await?;
 		chooser.open_file(window, title, options).await?;
 
-		let mut results = answer.get().await?.unwrap_or_default();
-		let uris = results.remove("uris").map(Vec::<String>::try_from);
-		Ok((uris.transpose()?.into_iter().flatten())
-			.filter_map(|uri| reqwest::Url::parse(&uri).ok()?.to_file_path().ok())
-			.collect())
+		answer.get_paths().await
+	}
+
+	/// Ask where a file should go. Nothing means that it shouldn't be saved after all.
+	pub async fn save_file(window: &str, title: &str, folder: &Path, name: &str) -> zbus::Result<Option<PathBuf>> {
+		let connection = zbus::Connection::session().await?;
+		let answer = Answer::expect(&connection).await?;
+		// It has to end with a zero.
+		let mut place = folder.as_os_str().as_bytes().to_vec();
+		place.push(0);
+		let options = HashMap::from([
+			("handle_token", Value::from(answer.token.as_str())),
+			("current_name", Value::from(name)),
+			("current_folder", Value::from(place)),
+		]);
+		let chooser = FileChooserProxy::new(&connection).await?;
+		chooser.save_file(window, title, options).await?;
+		Ok(answer.get_paths().await?.into_iter().next())
+	}
+
+	/// Open the file manager where this file is. Not every desktop can also select it there.
+	pub async fn show_in_folder(path: &Path) {
+		let shown = async {
+			let connection = zbus::Connection::session().await?;
+			let url = reqwest::Url::from_file_path(path).map_err(|()| zbus::Error::Unsupported)?;
+			(FileManagerProxy::new(&connection)
+				.await?
+				.show_items(&[url.as_str()], ""))
+			.await
+		};
+		if let Err(e) = shown.await {
+			tracing::info!("The file manager can't show a file: {e}");
+			if let Err(e) = open::that_detached(path.parent().unwrap_or(path)) {
+				tracing::error!("Could not open a folder: {e}");
+			}
+		}
 	}
 
 	/// Whatever happens, nobody should go on talking because of a key that isn't watched anymore.
@@ -220,6 +279,7 @@ mod linux {
 			KeyAction::Window => rust_i18n::t!("keys.window"),
 			KeyAction::NextUnread => rust_i18n::t!("keys.next_unread"),
 			KeyAction::PreviousUnread => rust_i18n::t!("keys.previous_unread"),
+			KeyAction::Switcher => rust_i18n::t!("keys.switcher"),
 		}
 		.into_owned()
 	}
@@ -355,13 +415,28 @@ mod linux {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub use other::{listen_for_keys, pick_files};
+pub use other::{listen_for_keys, pick_files, save_file, show_in_folder};
 
 #[cfg(not(target_os = "linux"))]
 mod other {
-	use std::path::PathBuf;
+	use std::path::{Path, PathBuf};
 
 	use super::*;
+
+	pub async fn save_file(
+		_window: &str,
+		_title: &str,
+		_folder: &Path,
+		_name: &str,
+	) -> Result<Option<PathBuf>, &'static str> {
+		Err("not on this system yet, turn off the question about the folder instead")
+	}
+
+	pub async fn show_in_folder(path: &Path) {
+		if let Err(e) = open::that_detached(path.parent().unwrap_or(path)) {
+			tracing::error!("Could not open a folder: {e}");
+		}
+	}
 
 	pub async fn pick_files(_window: &str, _title: &str, _choice: Choice) -> Result<Vec<PathBuf>, &'static str> {
 		Err("not on this system yet, drop the files on the window instead")

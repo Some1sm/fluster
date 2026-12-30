@@ -8,6 +8,8 @@
 # address that the server has for raw files, such as https://git.example/me/fluster/raw/branch/nix-cache. Do this
 # before you push a release, so that nobody gets the release while its build is missing.
 #
+# This doesn't run the tests, because they'd have to be compiled a second time. Run `cargo test` yourself first.
+#
 # To build with a newer nixpkgs, run `nix flake update` first and commit flake.lock.
 #
 # Every build is signed with the key in $NIX_CACHE_KEY. Make one with

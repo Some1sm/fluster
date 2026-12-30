@@ -31,8 +31,10 @@ use winit::window::CursorIcon;
 
 use super::{
 	Action,
+	files::save_label,
 	menu::{Card, Page, Serious},
-	messages::replace_names,
+	messages::{replace_names, source},
+	viewer::download,
 };
 use crate::{
 	gui::{
@@ -94,7 +96,7 @@ fn first(card: &Card, ui: &mut UiContext, channel: &Channel, message: &Message, 
 		let mut links = Vec::new();
 		for block in text::blocks(content, &view.names(), true) {
 			match block {
-				Block::Code(text) => code.push(text),
+				Block::Code(_, text) | Block::Diagram(_, text) => code.push(text),
 				Block::Link(url) => links.push(url),
 				_ => {}
 			}
@@ -139,6 +141,25 @@ fn first(card: &Card, ui: &mut UiContext, channel: &Channel, message: &Message, 
 			"{}/channels/{place}/{}/{id}",
 			view.chat.webapp, channel.id
 		)));
+	}
+
+	let is_saved = view.chat.is_saved(id);
+	if card.item(ui, wk!(), PhosphorIcon::BookmarkSimple, &save_label(is_saved)) {
+		card.finish(Action::Save(channel.id, id, !is_saved));
+	}
+	let forwarded = snapshot.map_or(&[][..], |snapshot| &snapshot.attachments);
+	let files: Vec<_> = message.attachments.iter().chain(forwarded).collect();
+	if !files.is_empty() {
+		let label = match files.len() {
+			1 => t!("files.download"),
+			count => t!("message.download_all", count => count),
+		};
+		if card.item(ui, wk!(), PhosphorIcon::DownloadSimple, &label) {
+			for file in files {
+				view.act(Action::Tell(Box::new(download(&source(message, file)))));
+			}
+			view.act(Action::CloseMenu);
+		}
 	}
 
 	let may_delete = is_mine || store.is_allowed(channel, permission::MANAGE_MESSAGES);

@@ -19,27 +19,59 @@
 
 //! Turns the text of messages into something that can be drawn.
 //!
-//! What messages look like: names instead of IDs, styles, code, quotes, links and spoilers. Other markup stays the
-//! way it was typed.
+//! What messages look like: names instead of IDs, styles, headings, lists, tables, code, quotes, links and spoilers.
 
 use jiff::{Timestamp, Zoned, tz::TimeZone};
 
 use uing::TextSpan;
 
-use super::format;
+use super::{diagram::Diagram, format, math};
 use crate::{
 	net::types::{Id, Message},
 	store::Store,
 };
 
+/// A text without its markers, and what they were for.
+pub type Styled = (String, Vec<TextSpan>);
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Block {
 	Text(String, Vec<TextSpan>),
 	Quote(String, Vec<TextSpan>),
-	Code(String),
+	/// The first one says which language it is, if someone wrote that.
+	Code(String, String),
 	Link(String),
+	/// From 1, which is the biggest one, to 3.
+	Heading(u8, Styled),
+	/// The number says how many other lists it's in.
+	Item(usize, Mark, Styled),
+	Small(Styled),
+	Aligned(Align, Styled),
+	/// The first line is the header.
+	Table(Vec<Align>, Vec<Vec<Styled>>),
+	Rule,
+	/// A formula on a line of its own.
+	Math(String),
+	/// With the code that it was made from.
+	Diagram(Box<Diagram>, String),
 	/// Something behind it is hidden until the person asks for it.
 	Spoiler,
+}
+
+/// What is in front of something in a list.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Mark {
+	Bullet,
+	Number(String),
+	/// Whether it's done.
+	Task(bool),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Align {
+	Left,
+	Center,
+	Right,
 }
 
 /// Names of the things that can be mentioned.
@@ -77,14 +109,17 @@ pub fn blocks(content: &str, names: &impl Names, reveal: bool) -> Vec<Block> {
 		// An opening ``` without a closing one is just text.
 		let is_code = i % 2 == 1;
 		if is_code && content.split("```").count() > i + 1 {
-			let code = match part.split_once('\n') {
+			let (language, code) = match part.split_once('\n') {
 				// The first line is the language, if it looks like one.
-				Some((language, code)) if !language.contains(char::is_whitespace) => code,
-				_ => part,
+				Some((language, code)) if !language.contains(char::is_whitespace) => (language, code),
+				_ => ("", part),
 			};
 			let code = code.trim_end().trim_start_matches('\n');
-			if !code.is_empty() {
-				blocks.push(Block::Code(code.to_owned()));
+			let diagram = (language == "mermaid").then(|| Diagram::parse(code)).flatten();
+			match diagram {
+				Some(diagram) => blocks.push(Block::Diagram(Box::new(diagram), code.to_owned())),
+				None if !code.is_empty() => blocks.push(Block::Code(language.to_owned(), code.to_owned())),
+				None => {}
 			}
 			continue;
 		}
@@ -103,23 +138,24 @@ fn text_blocks(text: &str, names: &impl Names, reveal: bool, blocks: &mut Vec<Bl
 	let mut links: Vec<String> = Vec::new();
 
 	let mut is_quote = false;
-	let mut flush = |lines: &mut Vec<&str>, links: &mut Vec<String>, is_quote: bool| {
-		let text = lines.join("\n");
-		if !text.trim().is_empty() {
-			let (text, spans) = format::read(text.trim_matches('\n'));
-			blocks.push(match is_quote {
-				true => Block::Quote(text, spans),
-				false => Block::Text(text, spans),
-			});
+	let all: Vec<&str> = text.split('\n').collect();
+	let mut at = 0;
+	while let Some(line) = all.get(at) {
+		if let Some((block, count)) = special(&all[at..]) {
+			flush(blocks, &mut lines, &mut links, is_quote);
+			is_quote = false;
+			// Formulas and the like can't have links in them, but the others can.
+			let found = all[at..at + count].iter().flat_map(|line| find_links(line));
+			links.extend(found);
+			blocks.push(block);
+			blocks.extend(links.drain(..).map(Block::Link));
+			at += count;
+			continue;
 		}
-		lines.clear();
-		blocks.extend(links.drain(..).map(Block::Link));
-	};
-
-	for line in text.split('\n') {
+		at += 1;
 		let quoted = line.strip_prefix("> ");
 		if quoted.is_some() != is_quote {
-			flush(&mut lines, &mut links, is_quote);
+			flush(blocks, &mut lines, &mut links, is_quote);
 			is_quote = quoted.is_some();
 		}
 		let line = quoted.unwrap_or(line);
@@ -127,19 +163,147 @@ fn text_blocks(text: &str, names: &impl Names, reveal: bool, blocks: &mut Vec<Bl
 		if let [link] = &found[..]
 			&& line.trim().trim_matches(['<', '>']) == link
 		{
-			flush(&mut lines, &mut links, is_quote);
+			flush(blocks, &mut lines, &mut links, is_quote);
 			links.push(link.clone());
-			flush(&mut lines, &mut links, is_quote);
+			flush(blocks, &mut lines, &mut links, is_quote);
 		} else {
 			lines.push(line);
 			links.extend(found);
 		}
 	}
-	flush(&mut lines, &mut links, is_quote);
+	flush(blocks, &mut lines, &mut links, is_quote);
 
 	if has_spoiler && !reveal {
 		blocks.push(Block::Spoiler);
 	}
+}
+
+/// What was collected until here is a paragraph, with its links below it.
+fn flush(blocks: &mut Vec<Block>, lines: &mut Vec<&str>, links: &mut Vec<String>, is_quote: bool) {
+	let text = lines.join("\n");
+	if !text.trim().is_empty() {
+		let (text, spans) = format::read(text.trim_matches('\n'));
+		blocks.push(match is_quote {
+			true => Block::Quote(text, spans),
+			false => Block::Text(text, spans),
+		});
+	}
+	lines.clear();
+	blocks.extend(links.drain(..).map(Block::Link));
+}
+
+/// What the first of these lines is, if it's more than a part of a paragraph. Also returns how many lines belong to it.
+fn special(lines: &[&str]) -> Option<(Block, usize)> {
+	let line = lines[0].trim_end();
+	let text = line.trim_start();
+
+	for (level, marker) in [(1, "# "), (2, "## "), (3, "### ")] {
+		if let Some(title) = line.strip_prefix(marker).filter(|title| !title.trim().is_empty()) {
+			return Some((Block::Heading(level, format::read(title.trim())), 1));
+		}
+	}
+	if let Some(small) = line.strip_prefix("-# ").filter(|small| !small.trim().is_empty()) {
+		return Some((Block::Small(format::read(small.trim())), 1));
+	}
+	let is_rule = |mark: char| line.len() >= 3 && line.chars().all(|c| c == mark);
+	if is_rule('-') || is_rule('*') || is_rule('_') {
+		return Some((Block::Rule, 1));
+	}
+	if let Some((mark, item)) = list_item(text) {
+		let indent: usize = (line[..line.len() - text.len()].chars())
+			.map(|c| if c == '\t' { 4 } else { 1 })
+			.sum();
+		return Some((Block::Item((indent / 2).min(6), mark, format::read(item.trim())), 1));
+	}
+	if let Some((name, note)) = line.strip_prefix("[^").and_then(|line| line.split_once("]: "))
+		&& !name.is_empty()
+		&& !name.contains(char::is_whitespace)
+	{
+		let (mut shown, mut spans) = format::read(&format!("[^{name}] "));
+		let (note, note_spans) = format::read(note);
+		let start = shown.len();
+		spans.extend(note_spans.into_iter().map(|span| TextSpan {
+			range: span.range.start + start..span.range.end + start,
+			..span
+		}));
+		shown += &note;
+		return Some((Block::Small((shown, spans)), 1));
+	}
+	if let Some(formula) = text.strip_prefix("$$") {
+		let mut inner = formula.to_owned();
+		for (i, next) in lines.iter().enumerate() {
+			if i > 0 {
+				inner = format!("{inner}\n{next}");
+			}
+			if let Some(formula) = inner.trim_end().strip_suffix("$$") {
+				let formula = math::render(formula);
+				return (!formula.is_empty()).then_some((Block::Math(formula), i + 1));
+			}
+		}
+		return None;
+	}
+	aligned(lines).or_else(|| table(lines))
+}
+
+fn list_item(text: &str) -> Option<(Mark, &str)> {
+	let bullet = ["- ", "* ", "+ "].iter().find_map(|mark| text.strip_prefix(mark));
+	if let Some(item) = bullet {
+		let task = [("[ ] ", false), ("[x] ", true), ("[X] ", true)];
+		let task = (task.into_iter()).find_map(|(box_, is_done)| Some((Mark::Task(is_done), item.strip_prefix(box_)?)));
+		let (mark, item) = task.unwrap_or((Mark::Bullet, item));
+		return (!item.trim().is_empty()).then_some((mark, item));
+	}
+	let (number, item) = text.split_once(". ").or_else(|| text.split_once(") "))?;
+	let is_number = (1..=3).contains(&number.len()) && number.bytes().all(|c| c.is_ascii_digit());
+	(is_number && !item.trim().is_empty()).then(|| (Mark::Number(format!("{number}.")), item))
+}
+
+/// Something like `<p align="center">text</p>`, which can have more than one line.
+fn aligned(lines: &[&str]) -> Option<(Block, usize)> {
+	const TAGS: [(&str, &str, Align); 6] = [
+		("<p align=\"center\">", "</p>", Align::Center),
+		("<p align=\"right\">", "</p>", Align::Right),
+		("<p align=\"left\">", "</p>", Align::Left),
+		("<div align=\"center\">", "</div>", Align::Center),
+		("<div align=\"right\">", "</div>", Align::Right),
+		("<center>", "</center>", Align::Center),
+	];
+	let (start, end, align) = TAGS.into_iter().find(|(start, ..)| lines[0].starts_with(start))?;
+	let last = lines.iter().position(|line| line.trim_end().ends_with(end))?;
+	let all = lines[..=last].join("\n");
+	let inner = all.trim_end().strip_prefix(start)?.strip_suffix(end)?.trim();
+	(!inner.is_empty()).then(|| (Block::Aligned(align, format::read(inner)), last + 1))
+}
+
+fn table(lines: &[&str]) -> Option<(Block, usize)> {
+	fn cells(line: &str) -> Vec<&str> {
+		let line = line.trim();
+		let line = line.strip_prefix('|').unwrap_or(line);
+		let line = line.strip_suffix('|').unwrap_or(line);
+		line.split('|').map(str::trim).collect()
+	}
+
+	let rule = lines.get(1).filter(|_| lines[0].contains('|'))?;
+	let aligns = cells(rule).into_iter().map(|cell| {
+		let is_rule = cell.contains('-') && cell.trim_matches(':').chars().all(|c| c == '-');
+		is_rule.then(|| match (cell.starts_with(':'), cell.ends_with(':')) {
+			(true, true) => Align::Center,
+			(false, true) => Align::Right,
+			_ => Align::Left,
+		})
+	});
+	let aligns: Vec<Align> = aligns.collect::<Option<_>>()?;
+	if cells(lines[0]).len() != aligns.len() {
+		return None;
+	}
+	let more = lines[2..].iter().take_while(|line| line.contains('|')).count();
+	let rows = std::iter::once(&lines[0]).chain(&lines[2..2 + more]).map(|line| {
+		let mut row: Vec<Styled> = cells(line).into_iter().map(format::read).collect();
+		row.resize_with(aligns.len(), Styled::default);
+		row
+	});
+	let rows = rows.collect();
+	Some((Block::Table(aligns, rows), 2 + more))
 }
 
 /// Returns the text and whether it has spoilers.
@@ -315,10 +479,9 @@ pub fn plain(content: &str, names: &impl Names) -> String {
 /// The beginning of a text in one line, for places that only have room for that.
 pub fn preview(content: &str, names: &impl Names) -> String {
 	let (text, _) = hide_spoilers(content, false);
-	let line = replace_tags(&text, names)
-		.split_whitespace()
-		.collect::<Vec<_>>()
-		.join(" ");
+	let text = replace_tags(&text, names);
+	let text = text.trim_start_matches(['#', '-']).strip_prefix(' ').unwrap_or(&text);
+	let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
 	let (line, _) = format::read(&line);
 	match line.char_indices().nth(120) {
 		Some((end, _)) => format!("{}…", &line[..end]),
@@ -385,11 +548,67 @@ mod tests {
 	fn code() {
 		assert_eq!(
 			parse("look:\n```rust\nfn main() {}\n\t<@1>\n```\nnice"),
-			[text("look:"), Block::Code("fn main() {}\n\t<@1>".into()), text("nice")]
+			[
+				text("look:"),
+				Block::Code("rust".into(), "fn main() {}\n\t<@1>".into()),
+				text("nice")
+			]
 		);
-		assert_eq!(parse("```one two```"), [Block::Code("one two".into())]);
+		assert_eq!(parse("```one two```"), [Block::Code(String::new(), "one two".into())]);
 		assert_eq!(parse("```never closed"), [text("```never closed")]);
 		assert_eq!(parse("``````"), []);
+	}
+
+	#[test]
+	fn structure() {
+		let plain = |s: &str| (s.to_owned(), Vec::new());
+		assert_eq!(
+			parse("# Big\ntext\n### small\n#tag\n-# tiny\n---"),
+			[
+				Block::Heading(1, plain("Big")),
+				text("text"),
+				Block::Heading(3, plain("small")),
+				text("#tag"),
+				Block::Small(plain("tiny")),
+				Block::Rule
+			]
+		);
+		assert_eq!(
+			parse("- a\n  - b\n3. c\n- [x] d\n-5 degrees"),
+			[
+				Block::Item(0, Mark::Bullet, plain("a")),
+				Block::Item(1, Mark::Bullet, plain("b")),
+				Block::Item(0, Mark::Number("3.".into()), plain("c")),
+				Block::Item(0, Mark::Task(true), plain("d")),
+				text("-5 degrees")
+			]
+		);
+		assert_eq!(
+			parse("| a | b |\n|---|--:|\n| 1 |\nend"),
+			[
+				Block::Table(
+					vec![Align::Left, Align::Right],
+					vec![vec![plain("a"), plain("b")], vec![plain("1"), plain("")]]
+				),
+				text("end")
+			]
+		);
+		assert_eq!(parse("a | b\nc"), [text("a | b\nc")]);
+		assert_eq!(
+			parse("<p align=\"center\">a\nb</p>\n$$x^2$$"),
+			[Block::Aligned(Align::Center, plain("a\nb")), Block::Math("x²".into())]
+		);
+		assert!(matches!(
+			&parse("```mermaid\ngraph TD\nA-->B\n```")[..],
+			[Block::Diagram(..)]
+		));
+		assert!(matches!(&parse("```mermaid\npie\n```")[..], [Block::Code(..)]));
+		assert!(matches!(
+			&parse("a[^1]\n[^1]: note")[..],
+			[Block::Text(..), Block::Small(..)]
+		));
+		assert_eq!(parse("$$ never closed"), [text("$$ never closed")]);
+		assert_eq!(preview("# Title", &TestNames), "Title");
 	}
 
 	#[test]

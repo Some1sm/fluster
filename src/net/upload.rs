@@ -18,7 +18,8 @@
  */
 //! Sending files.
 //!
-//! Files are read while they are being sent, so their size doesn't matter for how much memory this needs.
+//! Files are read while they are being sent, so their size doesn't matter for how much memory this needs. That's also
+//! where they can be held up, by a limit for the speed or because someone wants a break.
 
 use std::{
 	io::SeekFrom,
@@ -38,6 +39,8 @@ use serde_json::{Value, json};
 use tokio::{
 	fs::File,
 	io::{AsyncReadExt, AsyncSeekExt},
+	sync::watch,
+	time::sleep_until,
 };
 
 use super::{
@@ -50,7 +53,7 @@ pub const MAX_FILES: usize = 10;
 
 const CHUNK: usize = 128 << 10;
 /// For one request. Slow connections need their time.
-const TIMEOUT: Duration = Duration::from_secs(6 * 60 * 60);
+pub(super) const TIMEOUT: Duration = Duration::from_secs(6 * 60 * 60);
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(150);
 
 /// A file that is going to be sent.
@@ -58,12 +61,12 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(150);
 pub struct Upload {
 	pub name: String,
 	pub size: u64,
-	content_type: String,
-	source: Source,
+	pub content_type: String,
+	pub source: Source,
 }
 
 #[derive(Clone)]
-enum Source {
+pub enum Source {
 	Path(PathBuf),
 	Memory(Bytes),
 }
@@ -96,11 +99,15 @@ impl Upload {
 	}
 
 	pub fn from_png(name: String, png: Vec<u8>) -> Self {
+		Self::from_memory(name, png, "image/png")
+	}
+
+	pub fn from_memory(name: String, content: Vec<u8>, content_type: &str) -> Self {
 		Self {
 			name,
-			size: png.len() as u64,
-			content_type: "image/png".into(),
-			source: Source::Memory(png.into()),
+			size: content.len() as u64,
+			content_type: content_type.to_owned(),
+			source: Source::Memory(content.into()),
 		}
 	}
 
@@ -138,10 +145,63 @@ impl Upload {
 						chunk.into()
 					}
 				};
+				progress.wait(size as u64).await;
 				progress.add(size as u64);
 				Ok::<_, std::io::Error>(Some((chunk, (reader, left - size as u64, progress))))
 			},
 		)))
+	}
+}
+
+/// Keeps everything that goes in one direction below a speed.
+#[derive(Default)]
+pub struct Limiter {
+	/// In bytes per second. Zero is no limit.
+	speed: AtomicU64,
+	/// When the next part may go.
+	next: Mutex<Option<tokio::time::Instant>>,
+}
+
+impl Limiter {
+	pub fn set(&self, bytes_per_second: Option<u64>) {
+		self.speed.store(bytes_per_second.unwrap_or(0), Ordering::Relaxed);
+		// Whoever lifts the limit doesn't want to wait for what was before.
+		*self.next.lock().unwrap() = None;
+	}
+
+	pub async fn pass(&self, bytes: u64) {
+		let speed = self.speed.load(Ordering::Relaxed);
+		if speed == 0 {
+			return;
+		}
+		let turn = {
+			let mut next = self.next.lock().unwrap();
+			let now = tokio::time::Instant::now();
+			let turn = next.map_or(now, |next| next.max(now));
+			*next = Some(turn + Duration::from_secs_f64(bytes as f64 / speed as f64));
+			turn
+		};
+		sleep_until(turn).await;
+	}
+}
+
+/// What a transfer has to wait for.
+#[derive(Clone, Default)]
+pub struct Flow {
+	pub limiter: Option<Arc<Limiter>>,
+	/// Whether it may go on.
+	pub gate: Option<watch::Receiver<bool>>,
+}
+
+impl Flow {
+	pub async fn pass(&self, bytes: u64) {
+		if let Some(gate) = &self.gate {
+			// It's an error if nobody can open it anymore, and then this is about to be dropped.
+			let _ = gate.clone().wait_for(|is_open| *is_open).await;
+		}
+		if let Some(limiter) = &self.limiter {
+			limiter.pass(bytes).await;
+		}
 	}
 }
 
@@ -151,16 +211,31 @@ pub struct Progress {
 	sent: AtomicU64,
 	last_told: Mutex<Option<Instant>>,
 	tell: Box<dyn Fn(u64) + Send + Sync>,
+	flow: Flow,
 }
 
 impl Progress {
 	pub fn new(files: &[Upload], tell: impl Fn(u64) + Send + Sync + 'static) -> Arc<Self> {
+		Self::with_flow(files, Flow::default(), tell)
+	}
+
+	/// Nobody wants to know, for example because it's tiny.
+	pub fn nobody_looks() -> Arc<Self> {
+		Self::new(&[], |_| {})
+	}
+
+	pub fn with_flow(files: &[Upload], flow: Flow, tell: impl Fn(u64) + Send + Sync + 'static) -> Arc<Self> {
 		Arc::new(Self {
+			flow,
 			total: files.iter().map(|file| file.size).sum(),
 			sent: AtomicU64::new(0),
 			last_told: Mutex::new(None),
 			tell: Box::new(tell),
 		})
+	}
+
+	async fn wait(&self, bytes: u64) {
+		self.flow.pass(bytes).await;
 	}
 
 	fn add(&self, bytes: u64) {
@@ -182,7 +257,7 @@ impl Progress {
 struct Target {
 	id: usize,
 	upload_filename: String,
-	content_type: String,
+	pub content_type: String,
 	/// For files that go in one piece.
 	upload_url: Option<String>,
 	/// For the others.
@@ -199,27 +274,32 @@ struct Part {
 	upload_url: String,
 }
 
-/// Send a message with files. `message` is what it would be without them.
+/// Send a message with files, or put them into an old one instead of the files that it has. `message` is what it would be
+/// without them.
 pub async fn send(
 	api: &Api,
 	channel: Id,
+	old: Option<Id>,
 	mut message: Value,
 	files: &[Upload],
 	progress: Arc<Progress>,
 ) -> Result<Value, ApiError> {
+	let (method, path) = match old {
+		Some(old) => (Method::PATCH, format!("/channels/{channel}/messages/{old}")),
+		None => (Method::POST, format!("/channels/{channel}/messages")),
+	};
 	if api.discovery.features.presigned_attachment_uploads {
 		match upload_all(api, channel, files, &progress).await {
 			Ok(attachments) => {
 				message["attachments"] = attachments.into();
-				let path = format!("/channels/{channel}/messages");
-				return api.request(Method::POST, &path, Some(&message), None).await;
+				return api.request(method, &path, Some(&message), None).await;
 			}
 			// The server can turn this off at any time.
 			Err(ApiError::Server { code, .. }) if code == "FEATURE_TEMPORARILY_DISABLED" => progress.restart(),
 			Err(e) => return Err(e),
 		}
 	}
-	send_with_message(api, channel, message, files, &progress).await
+	send_with_message(api, method, &path, message, files, &progress).await
 }
 
 /// Put the files into the server's storage. Returns what to write into the message.
@@ -307,7 +387,8 @@ async fn put(
 /// The older way: everything in a single request.
 async fn send_with_message(
 	api: &Api,
-	channel: Id,
+	method: Method,
+	path: &str,
 	mut message: Value,
 	files: &[Upload],
 	progress: &Arc<Progress>,
@@ -325,7 +406,7 @@ async fn send_with_message(
 		form = form.part(format!("files[{id}]"), part);
 	}
 
-	let request = (api.http.post(format!("{}/channels/{channel}/messages", api.base)))
+	let request = (api.http.request(method, format!("{}{path}", api.base)))
 		.header(FEATURES_HEADER, FEATURES)
 		.header(header::AUTHORIZATION, api.token())
 		.timeout(TIMEOUT)
@@ -359,6 +440,40 @@ mod tests {
 
 	fn http_response(body: Body) -> tokio_tungstenite::tungstenite::http::Response<Body> {
 		tokio_tungstenite::tungstenite::http::Response::new(body)
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn limits() {
+		let limiter = Arc::new(Limiter::default());
+		let start = tokio::time::Instant::now();
+		let flow = Flow {
+			limiter: Some(Arc::clone(&limiter)),
+			gate: None,
+		};
+		flow.pass(1 << 30).await;
+		assert_eq!(start.elapsed(), Duration::ZERO);
+		limiter.set(Some(1000));
+		for _ in 0..5 {
+			flow.pass(500).await;
+		}
+		// The last part only has to wait for the four before it.
+		assert_eq!(start.elapsed().as_millis(), 2000);
+		limiter.set(None);
+		flow.pass(1 << 30).await;
+		assert_eq!(start.elapsed().as_millis(), 2000);
+
+		let (gate, is_open) = watch::channel(false);
+		let flow = Flow {
+			limiter: None,
+			gate: Some(is_open),
+		};
+		assert!(
+			tokio::time::timeout(Duration::from_secs(9), flow.pass(1))
+				.await
+				.is_err()
+		);
+		gate.send(true).unwrap();
+		flow.pass(1).await;
 	}
 
 	#[tokio::test]

@@ -22,6 +22,13 @@ use std::ops::Range;
 
 use uing::TextSpan;
 
+use super::math;
+
+/// It's replaced with the color of the theme.
+pub const LINK: u32 = 0x5ac8faff;
+const HIGHLIGHT: u32 = 0xffd866ff;
+const MATH: u32 = 0xc3e88dff;
+
 /// What the buttons above the text field do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
@@ -33,20 +40,24 @@ pub enum Format {
 	Strikethrough,
 	Spoiler,
 	Quote,
+	Link,
+	Bullets,
+	Numbers,
+	Tasks,
+	/// From 1 to 3.
+	Heading(u8),
+	Small,
+	Highlight,
+	Math,
+	Footnote,
+	Center,
+	Right,
+	Diagram,
+	Table,
+	Rule,
 }
 
 impl Format {
-	pub const ALL: [Self; 8] = [
-		Self::CodeBlock,
-		Self::Code,
-		Self::Bold,
-		Self::Italic,
-		Self::Underline,
-		Self::Strikethrough,
-		Self::Spoiler,
-		Self::Quote,
-	];
-
 	fn marker(self) -> &'static str {
 		match self {
 			Self::CodeBlock => "```",
@@ -57,7 +68,25 @@ impl Format {
 			Self::Strikethrough => "~~",
 			Self::Spoiler => "||",
 			Self::Quote => "> ",
+			Self::Highlight => "==",
+			Self::Math => "$",
+			Self::Bullets => "- ",
+			Self::Tasks => "- [ ] ",
+			Self::Heading(1) => "# ",
+			Self::Heading(2) => "## ",
+			Self::Heading(_) => "### ",
+			Self::Small => "-# ",
+			Self::Link | Self::Numbers | Self::Footnote | Self::Center | Self::Right => "",
+			Self::Diagram | Self::Table | Self::Rule => "",
 		}
+	}
+
+	/// Whether it's about whole lines.
+	fn is_for_lines(self) -> bool {
+		matches!(
+			self,
+			Self::Quote | Self::Bullets | Self::Numbers | Self::Tasks | Self::Heading(_) | Self::Small
+		)
 	}
 }
 
@@ -83,10 +112,83 @@ pub fn apply(format: Format, text: &str, selection: Range<usize>) -> Change {
 	let is_new_line = before.is_empty() || before.ends_with('\n');
 	let break_before = if is_new_line { "" } else { "\n" };
 
+	// Something on lines of its own. The part in the middle is selected, so that it can be typed over.
+	let insert = |start: &str, middle: &str, end: &str| {
+		let is_line_end = after.is_empty() || after.starts_with('\n');
+		let break_after = if is_line_end { "" } else { "\n" };
+		let from = at + break_before.len() + start.len();
+		Change {
+			replaced: selection.clone(),
+			new: format!("{break_before}{start}{middle}{end}{break_after}"),
+			selection: from..from + middle.len(),
+		}
+	};
+	let selected_or = |other: &'static str| match selected.trim().is_empty() {
+		true => other.to_owned(),
+		false => selected.trim_matches('\n').to_owned(),
+	};
+
 	match format {
-		Format::Quote => {
-			let lines: Vec<String> = selected.split('\n').map(|line| format!("{marker}{line}")).collect();
-			let new = format!("{break_before}{}", lines.join("\n"));
+		_ if format.is_for_lines() => {
+			let mark = |(i, line)| match format {
+				Format::Numbers => format!("{}. {line}", i + 1),
+				_ => format!("{marker}{line}"),
+			};
+			let lines: Vec<String> = selected.split('\n').enumerate().map(mark).collect();
+			// With nothing selected, it's about the line with the cursor.
+			let start = match selected.is_empty() {
+				true => before.rfind('\n').map_or(0, |end| end + 1),
+				false => at,
+			};
+			let (break_before, line) = match selected.is_empty() {
+				true => ("", &before[start..]),
+				false => (break_before, ""),
+			};
+			let new = format!("{break_before}{}{line}", lines.join("\n"));
+			let end = start + new.len();
+			Change {
+				replaced: start..selection.end,
+				new,
+				selection: end..end,
+			}
+		}
+		Format::Link => {
+			let is_address = selected.starts_with("https://") || selected.starts_with("http://");
+			let (text, address) = match is_address {
+				true => ("", selected),
+				false => (selected, "https://"),
+			};
+			let new = format!("[{text}]({address})");
+			let cursor = match is_address || text.is_empty() {
+				true => at + 1..at + 1,
+				false => at + text.len() + 3..at + new.len() - 1,
+			};
+			Change {
+				replaced: selection,
+				new,
+				selection: cursor,
+			}
+		}
+		Format::Footnote => {
+			let number = (1..).find(|n| !text.contains(&format!("[^{n}]"))).unwrap_or(1);
+			let new = format!("{selected}[^{number}]{after}\n[^{number}]: ");
+			let end = at + new.len();
+			Change {
+				replaced: selection.start..text.len(),
+				new,
+				selection: end..end,
+			}
+		}
+		Format::Center => insert("<p align=\"center\">", &selected_or("text"), "</p>"),
+		Format::Right => insert("<p align=\"right\">", &selected_or("text"), "</p>"),
+		Format::Diagram => insert(
+			"```mermaid\ngraph TD\n",
+			&selected_or("A[Start] --> B{Question?}\nB -->|Yes| C[Good]\nB -->|No| D[Try again]"),
+			"\n```",
+		),
+		Format::Table => insert("| ", "Name", " | Value |\n| --- | --- |\n| a | 1 |\n| b | 2 |"),
+		Format::Rule => {
+			let new = format!("{selected}{break_before}---\n");
 			let end = at + new.len();
 			Change {
 				replaced: selection,
@@ -184,6 +286,7 @@ struct Style {
 	underline: bool,
 	strikethrough: bool,
 	monospace: bool,
+	color: Option<u32>,
 }
 
 /// Take the markers out of a text, and say what they were for.
@@ -200,7 +303,7 @@ struct Reader {
 }
 
 /// The longest ones first.
-const MARKERS: [&str; 6] = ["***", "**", "__", "~~", "*", "_"];
+const MARKERS: [&str; 7] = ["***", "**", "__", "~~", "==", "*", "_"];
 
 impl Reader {
 	fn push(&mut self, text: &str, style: Style) {
@@ -217,6 +320,7 @@ impl Reader {
 				underline: style.underline,
 				strikethrough: style.strikethrough,
 				monospace: style.monospace,
+				color: style.color,
 			});
 		}
 	}
@@ -252,6 +356,31 @@ impl Reader {
 					}
 					None => at = after,
 				}
+			} else if let Some((number, length)) = find_footnote(rest) {
+				self.push(&text[done..at], style);
+				let color = Some(LINK);
+				self.push(&number, Style { color, ..style });
+				at += length;
+				done = at;
+			} else if let Some((label, length)) = find_link(rest) {
+				self.push(&text[done..at], style);
+				let color = Some(LINK);
+				self.read(label, Some('['), Style { color, ..style });
+				at += length;
+				done = at;
+			} else if next == '$'
+				&& !previous.is_some_and(char::is_alphanumeric)
+				&& let Some(length) = find_math(&rest[1..])
+			{
+				self.push(&text[done..at], style);
+				let math = Style {
+					color: Some(MATH),
+					italic: true,
+					..style
+				};
+				self.push(&math::render(&rest[1..=length]), math);
+				at += length + 2;
+				done = at;
 			} else if rest.starts_with("https://") || rest.starts_with("http://") {
 				// Addresses can have any of the markers in them.
 				let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
@@ -264,12 +393,13 @@ impl Reader {
 					italic: style.italic || matches!(marker, "***" | "*" | "_"),
 					underline: style.underline || marker == "__",
 					strikethrough: style.strikethrough || marker == "~~",
+					color: if marker == "==" { Some(HIGHLIGHT) } else { style.color },
 					..style
 				};
 				self.read(inner, marker.chars().next(), inner_style);
 				at += end + marker.len();
 				done = at;
-			} else if matches!(next, '*' | '_' | '~') {
+			} else if matches!(next, '*' | '_' | '~' | '=') {
 				// The rest of the same ones can't start anything either.
 				at += run(rest, next);
 			} else {
@@ -283,6 +413,45 @@ impl Reader {
 /// How often a character is repeated at the start of a text.
 fn run(text: &str, character: char) -> usize {
 	text.len() - text.trim_start_matches(character).len()
+}
+
+/// Something like [^1]. Returns what to show, and how long it is.
+fn find_footnote(text: &str) -> Option<(String, usize)> {
+	let (name, _) = text.strip_prefix("[^")?.split_once(']')?;
+	let is_name = !name.is_empty() && name.len() <= 20 && !name.contains(char::is_whitespace);
+	is_name.then(|| (math::superscript(name).unwrap_or(format!("[{name}]")), name.len() + 3))
+}
+
+/// The text of a link like \[this](https://example.com), and how long all of it is.
+fn find_link(text: &str) -> Option<(&str, usize)> {
+	let label_end = text.strip_prefix('[')?.find("](")? + 1;
+	let label = &text[1..label_end];
+	let address = &text[label_end + 2..];
+	let is_address = address.starts_with("https://") || address.starts_with("http://");
+	if !is_address || label.trim().is_empty() || label.contains(['\n', '[']) {
+		return None;
+	}
+	let mut depth = 0;
+	for (at, c) in address.char_indices() {
+		match c {
+			'(' => depth += 1,
+			')' if depth == 0 => return Some((label, label_end + 2 + at + 1)),
+			')' => depth -= 1,
+			_ if c.is_whitespace() => return None,
+			_ => {}
+		}
+	}
+	None
+}
+
+/// How long a formula is, if it's one and not about money.
+fn find_math(text: &str) -> Option<usize> {
+	let end = text.find(['$', '\n']).filter(|end| text[*end..].starts_with('$'))?;
+	let (formula, after) = (&text[..end], &text[end + 1..]);
+	let is_letter = formula.chars().count() == 1 && formula.starts_with(char::is_alphabetic);
+	let is_formula = is_letter || formula.contains(['\\', '^', '_', '=', '{', '+', '<', '>']);
+	let is_tight = !formula.starts_with(char::is_whitespace) && !formula.ends_with(char::is_whitespace);
+	(is_formula && is_tight && !after.starts_with(char::is_alphanumeric)).then_some(end)
 }
 
 fn find_code_end(text: &str, length: usize) -> Option<usize> {
@@ -304,7 +473,8 @@ fn find_marked(text: &str, previous: Option<char>) -> Option<(&'static str, usiz
 	let is_word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
 	let inner = &text[marker.len()..];
 	// Things like 2 * 3 and some_long_name aren't about looks.
-	if inner.starts_with(char::is_whitespace) || (character == '_' && is_word(previous)) {
+	let is_careful = matches!(character, '_' | '=');
+	if inner.starts_with(char::is_whitespace) || (is_careful && is_word(previous)) {
 		return None;
 	}
 
@@ -333,7 +503,7 @@ fn find_marked(text: &str, previous: Option<char>) -> Option<(&'static str, usiz
 		};
 		let end = at + length.saturating_sub(marker.len());
 		let has_space = inner[..at].ends_with(char::is_whitespace);
-		let ends_word = character != '_' || !is_word(rest[length..].chars().next());
+		let ends_word = !is_careful || !is_word(rest[length..].chars().next());
 		if at > 0 && fits && !has_space && ends_word {
 			return Some((marker, marker.len() + end));
 		}
@@ -388,6 +558,12 @@ mod tests {
 		check("``a`b`` c", "a`b c", &[("a`b", "m")]);
 		check("**a `*` b**", "a * b", &[("a ", "b"), ("*", "bm"), (" b", "b")]);
 		check(
+			"a ==b== [c **d**](https://e.example/(f)) g",
+			"a b c d g",
+			&[("b", ""), ("c ", ""), ("d", "b")],
+		);
+		check("$x^2$ and [^1]", "x² and ¹", &[("x²", "i"), ("¹", "")]);
+		check(
 			r"\*not\* **a\*\*b**",
 			"*not* a**b",
 			&[("a", "b"), ("*", "b"), ("*b", "b")],
@@ -409,6 +585,9 @@ mod tests {
 			"~ about ~ this",
 			"https://example.com/a_b_c*d*e **",
 			"C:\\folder",
+			"a == b == c and a==b==c",
+			"$5 to $10, or 5$ and 6$, $HOME/$USER",
+			"[not a link](file:///etc) [x]( [y]",
 			"",
 		] {
 			check(same, same, &[]);
@@ -423,11 +602,31 @@ mod tests {
 	/// Whatever people write, it must not crash.
 	#[test]
 	fn odd_texts() {
-		let pieces = ["*", "**", "_", "`", "~~", "\\", "ä", " ", "a", "http://", "\n"];
-		for number in 0..pieces.len().pow(5) {
+		let pieces = [
+			"*",
+			"**",
+			"_",
+			"`",
+			"~~",
+			"\\",
+			"ä",
+			" ",
+			"a",
+			"http://",
+			"\n",
+			"==",
+			"$",
+			"[^1]",
+			"[",
+			"](http://b",
+			")",
+			"^",
+			"{",
+		];
+		for number in 0..pieces.len().pow(4) {
 			let mut rest = number;
 			let mut text = String::new();
-			for _ in 0..5 {
+			for _ in 0..4 {
 				text += pieces[rest % pieces.len()];
 				rest /= pieces.len();
 			}
@@ -468,6 +667,19 @@ mod tests {
 			"look: \n```\na\nb\n```\n[] ok"
 		);
 		assert_eq!(applied(Format::Quote, "[a\nb]"), "> a\n> b[]");
+		assert_eq!(applied(Format::Numbers, "x\n[a\nb]"), "x\n1. a\n2. b[]");
+		assert_eq!(applied(Format::Heading(2), "x\nab[]c"), "x\n## ab[]c");
+		assert_eq!(applied(Format::Link, "see [it]"), "see [it]([https://])");
+		assert_eq!(applied(Format::Link, "[https://a.example]"), "[[]](https://a.example)");
+		// These have the same brackets as the selection above.
+		let mut text = "a[^1] b c".to_owned();
+		let change = apply(Format::Footnote, &text, 7..7);
+		text.replace_range(change.replaced, &change.new);
+		assert_eq!(text, "a[^1] b[^2] c\n[^2]: ");
+		assert_eq!(change.selection, text.len()..text.len());
+		assert_eq!(applied(Format::Table, "[]").matches('\n').count(), 3);
+		assert_eq!(applied(Format::Center, "[a]"), "<p align=\"center\">[a]</p>");
+		assert_eq!(applied(Format::Rule, "a[]"), "a\n---\n[]");
 
 		assert_eq!(applied(Format::Bold, "[]"), "**[]**");
 		assert_eq!(applied(Format::Bold, "**[]**"), "[]");

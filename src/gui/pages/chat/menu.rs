@@ -32,7 +32,7 @@ use uing::{
 };
 use winit::window::CursorIcon;
 
-use super::{Action, View, channel_menu, message_menu, person};
+use super::{Action, View, channel_menu, composer, files, message_menu, person};
 use crate::{
 	gui::{
 		components::{
@@ -69,6 +69,12 @@ pub enum About {
 	Channel(Id),
 	/// One in the channel that is open.
 	Message(Id),
+	/// The same for a file.
+	File(Id),
+	/// The one that the list of files knows.
+	Folder,
+	/// More of the buttons above the text field.
+	Formats,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -89,6 +95,10 @@ pub enum Page {
 	Permissions(Id),
 	// About messages.
 	Emojis,
+	// About the text that is written.
+	Headings,
+	Lists,
+	Others,
 }
 
 /// Things that nobody should do by accident.
@@ -100,6 +110,7 @@ pub enum Serious {
 	Ban,
 	DeleteChannel,
 	DeleteMessage,
+	DeleteFile,
 }
 
 impl View<'_> {
@@ -133,7 +144,8 @@ pub fn menu(view: &View, ui: &mut UiContext, menu: &Menu) -> WidgetReaction {
 	let cover_key = wk!();
 	let cover = ui.build_widget(cover_key).size_fill().clickable().build();
 	let key = match menu.about {
-		About::Person(id) | About::Channel(id) | About::Message(id) => wk!(id.0),
+		About::Person(id) | About::Channel(id) | About::Message(id) | About::File(id) => wk!(id.0),
+		About::Folder | About::Formats => wk!(),
 	};
 	// Its size is only known once it was there.
 	let size = |key: WidgetKey| Some(ui.widgets.get_from_key_hash(key.hash())?.solved_rect().size);
@@ -166,6 +178,15 @@ pub fn menu(view: &View, ui: &mut UiContext, menu: &Menu) -> WidgetReaction {
 			// It was deleted just now.
 			None => view.act(Action::CloseMenu),
 		},
+		About::File(_) | About::Folder => {
+			let channel = view.chat.channel.and_then(|id| view.store.channel(id));
+			match (channel, menu.about) {
+				(Some(channel), About::File(file)) => files::file_menu(&card, ui, channel, file),
+				(Some(channel), _) => files::folder_menu(&card, ui, channel),
+				(None, _) => view.act(Action::CloseMenu),
+			}
+		}
+		About::Formats => composer::format_menu(&card, ui),
 		About::Message(message) => {
 			let channel = view.chat.channel.and_then(|id| view.store.channel(id));
 			match channel.and_then(|channel| Some((channel, view.store.message(channel.id, message)?))) {

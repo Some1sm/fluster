@@ -501,6 +501,9 @@ impl UiContext {
 			is_enabled
 		});
 
+		// A click can take away the text that it started on. Everything after it would be selected then.
+		self.global_selection = (self.global_selection)
+			.filter(|(start, _)| self.widgets[start.0].last_frame_touched == self.current_frame);
 		if let Some(mut global_selection) = self.global_selection {
 			let mut closest_wid = None;
 			let mut closest_dist_to_mouse = f32::MAX;
@@ -1907,6 +1910,9 @@ impl UiContext {
 					}
 					if span.strikethrough {
 						builder.push(StyleProperty::Strikethrough(true), span.range.clone());
+					}
+					if span.color.is_some() {
+						builder.push(StyleProperty::Brush(span.color), span.range.clone());
 					}
 				}
 			}),

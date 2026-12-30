@@ -70,6 +70,8 @@ pub use screen_sound::{Programs, Wanted, Which};
 mod audio;
 mod camera;
 mod capture;
+mod media;
+pub use media::MediaPlayer;
 mod processing;
 mod quality;
 mod screen;
@@ -133,9 +135,16 @@ pub enum VoiceEvent {
 #[derive(Clone, Default)]
 pub struct Frames(Arc<Mutex<FramesInner>>);
 
+enum Frame {
+	/// Something from a call or a camera.
+	Video(BoxVideoFrame),
+	/// This one already has the right size.
+	Image(Image),
+}
+
 #[derive(Default)]
 struct FramesInner {
-	newest: HashMap<StreamId, Option<BoxVideoFrame>>,
+	newest: HashMap<StreamId, Option<Frame>>,
 	/// The ones that are on the screen.
 	shown: HashSet<StreamId>,
 }
@@ -143,6 +152,14 @@ struct FramesInner {
 impl Frames {
 	/// Returns whether it has to be drawn.
 	fn put(&self, id: &StreamId, frame: BoxVideoFrame) -> bool {
+		self.put_frame(id, Frame::Video(frame))
+	}
+
+	fn put_image(&self, id: &StreamId, image: Image) -> bool {
+		self.put_frame(id, Frame::Image(image))
+	}
+
+	fn put_frame(&self, id: &StreamId, frame: Frame) -> bool {
 		let mut inner = self.0.lock().unwrap();
 		inner.newest.insert(id.clone(), Some(frame));
 		inner.shown.contains(id)
@@ -166,7 +183,10 @@ impl Frames {
 	/// The newest picture, if there is one that wasn't taken yet. It's never bigger than it has to be.
 	pub fn take(&self, id: &StreamId, max_width: u32, max_height: u32) -> Option<Image> {
 		let frame = self.0.lock().unwrap().newest.get_mut(id)?.take()?;
-		Some(to_image(&frame, max_width, max_height))
+		Some(match frame {
+			Frame::Video(frame) => to_image(&frame, max_width, max_height),
+			Frame::Image(image) => image,
+		})
 	}
 }
 

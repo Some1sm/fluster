@@ -53,6 +53,13 @@ small changes, are in [vendor](vendor). Each one has a Readme.md that says what 
 - **Voice and video**: voice channels, and calls in direct messages and groups with ringing. With your camera,
   screen sharing with sound, and watching what others share, also in fullscreen, all end-to-end encrypted if the server wants that.
 - **Sending files**: with the paperclip, by pasting files or a picture, or by dropping them on the window.
+- **Files of a channel**, with folders, next to the chat: the folder button at the top right. See [below](#files).
+- **Looking at files** without saving them first: pictures, videos, sound, PDFs, text, Markdown and code with colors.
+- **Uploads and downloads** with their speed, in the bar at the bottom. They can be paused, stopped, tried again and limited
+  to a speed.
+- **Ctrl+K** goes to any channel, person or file: type a part of the name.
+- **An inbox** at the top left: what you haven't read, messages that you saved for later, and where someone mentioned you.
+- **Seeing the chat and the call at the same time**, side by side.
 - **Desktop notifications** for messages, pokes and calls, with the picture of who it is. You can write an answer, mark the
   channel as read or mute it for an hour right there, and answer or decline calls. They follow the notification settings of
   your account, and the *Do not disturb* of your desktop.
@@ -78,7 +85,8 @@ small changes, are in [vendor](vendor). Each one has a Readme.md that says what 
 
 - Stages. In forums you can read posts and answer them, but new posts have to be made on the website.
 - Private threads can't be made, older private ones aren't listed, and there's no list of who is in a thread.
-- Headings and lists are shown as they were typed. Custom emoji are shown by their name.
+- Custom emoji are shown by their name.
+- Of Mermaid's diagrams, only flowcharts are drawn. Others are shown as they were typed.
 - Making an account, changing your name, picture or password, and making channels and roles happen on the website.
 - Invites can't be tied to a role, because Fluxer's servers don't have that.
 
@@ -122,9 +130,27 @@ and moves it. The other settings are in `settings.json` next to that file.
 
 There's only one Fluster at a time. Starting it again shows the window of the one that runs.
 
+## Files
+
+Every channel has files with folders. You can upload several at once, drop them into the open folder, search, sort, rename,
+move and delete them. If a name is taken, Fluster asks whether to skip the file, keep both, or overwrite the old one.
+
+They are stored in the channel itself, so every Fluxer server works, and whoever can read the channel can read them:
+
+- Each file is a message without a notification, that starts with its place, like 📁 `/pictures/cat.png`. People with
+  other clients see it as a normal message with a file. Deleting that message deletes the file.
+- *Files of this channel* is a pinned message with a list, so that Fluster doesn't have to read the whole channel to find
+  them. It's made by people who may pin messages. Don't delete it.
+- The limits for the size of a file are those of the server.
+
+Playing videos and sound needs FFmpeg, and PDFs need Poppler's programs (`pdftocairo` and `pdfinfo`). The Nix package brings
+them along.
+
+*Settings*, *Transfers* has the folder for downloads, the limits for the speed, and how many run at the same time.
+
 ## Formatting
 
-The `</>` button next to the text shows what there is. The same buttons show up when you select something:
+The `Aa` button next to the text shows what there is. The same buttons show up when you select something:
 
 | | Keys |
 |---|---|
@@ -136,6 +162,10 @@ The `</>` button next to the text shows what there is. The same buttons show up 
 
 With text selected, they go around it, and doing it again takes them away. Without, you can type right inside of them. In a
 block of code, Enter starts a new line and Ctrl+Enter sends the message.
+
+*More styles* has headings, lists, tasks, tables, links, footnotes, marked text, formulas and diagrams (Mermaid flowcharts).
+*Settings*, *Text editing* shows how to write each one. While you write, you see above the text field how it will look. The
+field itself always has the text as you typed it. Other clients show the styles that they don't know as they were typed.
 
 ## Sound
 
@@ -222,6 +252,7 @@ fill it in.
 | <kbd>Ctrl</kbd>+<kbd>C</kbd> | Copy the selected text |
 | <kbd>Ctrl</kbd>+<kbd>V</kbd> | Paste text, files or a picture |
 | <kbd>Ctrl</kbd>+<kbd>F</kbd> | Search |
+| <kbd>Ctrl</kbd>+<kbd>K</kbd> | Go to a channel, a person or a file |
 | <kbd>Ctrl</kbd>+<kbd>+</kbd>, <kbd>−</kbd> or <kbd>0</kbd> | Zoom in, out, or back to 100 % |
 | <kbd>Esc</kbd> | Leave fullscreen, cancel a reply or an edit, or close the search or the settings |
 | <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>↓</kbd> or <kbd>↑</kbd> | Go to the next or the previous unread channel |

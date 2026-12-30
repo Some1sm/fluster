@@ -186,7 +186,7 @@ impl<'a> ButtonBuilder<'a> {
 
 						let mut tp = theme.tp_regular(font_size).color(fg).font_weight(weight);
 						tp.underline = is_link && container.hovered();
-						let text = ui.label(wk!([key]), label, &tp).center().build();
+						let text = ui.label(wk!([key]), label, &tp).center().not_selectable().build();
 						ui.add_child(subcontainer, text);
 					}
 

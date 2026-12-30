@@ -235,6 +235,8 @@ call:
   ended: "The call ended: %{reason}"
   camera_failed: "The camera doesn't work: %{error}"
   screen_failed: "Could not share the screen: %{error}"
+  everywhere: Show the call next to other chats
+  everywhere_about: When you open another channel during a call, the people and screens stay visible next to it.
 
   refused:
     permission: You aren't allowed to join this channel.
@@ -390,6 +392,9 @@ message:
   unpin: Unpin
   edit: Edit
   delete: Delete
+  save: Save for later
+  unsave: Remove from saved
+  download_all: "Download all %{count} files"
 
 person:
   volume: Volume
@@ -531,11 +536,24 @@ members:
   role: Role
 
 format:
-  code_block: Code block
-  code: Code
-  spoiler: Spoiler
-  quote: Quote
   in_code: In code, Enter starts a new line. Ctrl+Enter sends the message.
+  preview: How it will look
+  show_diagram: Show the diagram
+  others: More styles
+  heading: "Heading %{level}"
+  small: Small text
+  bullets: List with bullets
+  numbers: List with numbers
+  tasks: List with check boxes
+  code: Code
+  highlight: Highlight
+  table: Table
+  math: Math
+  diagram: Diagram
+  footnote: Footnote
+  center: In the middle
+  right: On the right
+  rule: Line across
 
 connection:
   milliseconds: "%{number} ms"
@@ -592,6 +610,7 @@ keys:
   change: Change the keys in the settings of your desktop
   failed: "That didn't work: %{error}"
   talk_about: The key for push to talk is below "Voice and video".
+  switcher: Find a chat or community
 
 bots:
   title: Bots
@@ -661,3 +680,126 @@ bots:
   file_no_token: Fluster doesn't have the token, so its line stays empty. Make a new one above, or paste yours there.
   copy_file: Copy the settings file
   copied_without_token: Copied, but the token is missing.
+
+files:
+  title: Files
+  browse: Browse files
+  info_empty: Everyone who can read this channel sees them
+  info_one: "1 file, %{size}"
+  info: "%{count} files, %{size}"
+  drop: "Drop it to upload to %{folder}"
+  search: Search for files
+  name: Name
+  size: Size
+  date: Date
+  not_loaded: "The files could not be loaded: %{error}"
+  empty: Nothing is in here yet. Drop files here or use the upload button.
+  empty_read_only: Nothing is in here yet.
+  count_one: 1 file
+  count: "%{count} files"
+  look: Open
+  open: Open
+  download: Download
+  download_all: Download everything in it
+  show_message: Show the message
+  move: Rename or move
+  move_about: "To move it to another folder, write the folder before the name, like pictures/cat.png."
+  delete: Delete
+  delete_folder_one: Delete with the file in it
+  delete_folder: "Delete with %{count} files"
+  new_folder: New folder
+  new_folder_about: Others see it once a file is in it.
+  create: Create
+  exists: "%{name} is already there"
+  exists_about: "%{folder} already has a file with that name (%{old}, from %{name}). The new one has %{new}."
+  for_all: "For all %{count} files:"
+  skip: Skip
+  keep_both: Keep both
+  overwrite: Overwrite
+  not_changed: "That didn't work: %{error}"
+  no_folder: "There is no folder %{path}"
+  draft_folder: The folder is there for you now. Others see it once a file is in it.
+  is_taken: "%{name} can't be used, something with that name is already there"
+
+viewer:
+  as_written: Show it as it was written
+  formatted: Show it with styles
+  copy: Copy the text
+  cut: This is only the beginning. Download the file to see the rest.
+  broken: This file seems to be broken.
+  gone: This file isn't there anymore.
+  not_text: This isn't a text file.
+  too_big: This file is too big to show. You can download it.
+  too_slow: It took too long to open this file.
+  missing_program: "%{name} is needed for this, but it isn't installed."
+  cannot_play: This file can't be played. You can download it.
+
+transfers:
+  title: Transfers
+  downloads: Downloads
+  uploads: Uploads
+  ask_where: Always ask where to save
+  ask_where_about: Without this, files go right into the folder below.
+  folder: "Folder for downloads: %{path}"
+  change_folder: Choose another folder
+  open_folder: Open the folder
+  copy_folder: Copy its path
+  pick_folder: Folder for downloads
+  save_as: Save the file
+  speed: Speed
+  speed_about: The limits are for all files together. Calls and messages aren't slowed down.
+  limit_downloads: Limit downloads
+  limit_uploads: Limit uploads
+  most: At most
+  together: How many at the same time
+  show: Show the uploads and downloads
+  clear: Remove the finished ones
+  nothing: No uploads or downloads. They show up here once there are some.
+  waiting: Waiting
+  paused: Paused
+  done: Done
+
+writing:
+  title: Text editing
+  preview: Show how it will look
+  preview_about: What you write is shown above the text field with its styles. The field itself always has exactly the text you typed, including the style marks.
+  toolbar: Buttons for text styles
+  toolbar_about: The button "Aa" next to the text field shows and hides them, too.
+  hidden: Never
+  dynamic: For selected text
+  always: Always
+  diagrams: Draw diagrams by themselves
+  diagrams_about: Others have a button to show them.
+  never: Never
+  simple: Only simple ones
+  help: What you can write
+  typed: What you type
+  shown: What it becomes
+
+status:
+  online: Connected
+  offline: Not connected
+  no_transfers: No transfers
+  one_transfer: 1 transfer
+  transfers: "%{count} transfers"
+  failed: "%{count} failed"
+  show: Status bar
+  show_about: The line at the bottom with the connection and your uploads and downloads.
+
+inbox:
+  unread: Unread
+  saved: Saved
+  mentions: Mentions
+  read_all: Mark all as read
+  no_unread: No unread messages
+  no_unread_about: You're all caught up
+  no_saved: Nothing saved
+  no_saved_about: Right-click a message to save it for later.
+  no_mentions: No mentions
+  no_mentions_about: When somebody mentions you, it shows up here.
+  no_channel: You can't open that channel anymore.
+  was_saved: Saved. You find it in the inbox.
+
+switcher:
+  hint: Where do you want to go?
+  community: Community

@@ -28,7 +28,7 @@ use std::collections::{HashMap, HashSet};
 use jiff::Zoned;
 use rust_i18n::t;
 use uing::{
-	UiContext, WidgetFlags, WidgetId, WidgetKey, WidgetReaction, WidgetRect,
+	UiContext, WidgetId, WidgetKey, WidgetReaction, WidgetRect,
 	components::ButtonColors,
 	glam::Vec4,
 	parley::FontWeight,
@@ -37,7 +37,16 @@ use uing::{
 };
 use winit::window::CursorIcon;
 
-use super::{Action, View, has_hash, menu::About, sidebar::user_avatar};
+use super::{
+	Action, Side, View,
+	composer::shorten,
+	files::file_icon,
+	has_hash,
+	markup::{self, link},
+	menu::About,
+	sidebar::user_avatar,
+	viewer::{Source, download},
+};
 use crate::gui::components::label::Label;
 use crate::{
 	gui::{
@@ -46,10 +55,13 @@ use crate::{
 			icon::{PhosphorIcon, phosphor_icon},
 		},
 		images::{fit, thumbnail_url},
-		text::{self, Block},
+		text,
 		theme::*,
 	},
-	net::types::{Attachment, Channel, Embed, Emoji, Id, Message, channel_type, message_type},
+	net::{
+		types::{Attachment, Channel, Embed, Emoji, Id, Message, channel_type, message_type},
+		viewer::Kind,
+	},
 	store::{Log, Pending},
 };
 
@@ -241,14 +253,24 @@ pub fn header(view: &View, ui: &mut UiContext, channel: &Channel) -> WidgetReact
 				None => Action::OpenSearch,
 			};
 			tool(ui, wk!(), PhosphorIcon::MagnifyingGlass, idle, action);
+			let style = match view.shown_side() {
+				Some(Side::Files) => ButtonStyle::Secondary,
+				_ => idle,
+			};
+			tool(
+				ui,
+				wk!(),
+				PhosphorIcon::FolderOpen,
+				style,
+				Action::ToggleSide(Side::Files),
+			);
 		}
 		if channel.guild_id.is_some() {
-			let style = if view.shows_details() {
-				ButtonStyle::Secondary
-			} else {
-				idle
+			let style = match view.shown_side() {
+				Some(Side::Details) => ButtonStyle::Secondary,
+				_ => idle,
 			};
-			tool(ui, wk!(), PhosphorIcon::Info, style, Action::ToggleDetails);
+			tool(ui, wk!(), PhosphorIcon::Info, style, Action::ToggleSide(Side::Details));
 		}
 		if channel.guild_id.is_some() && !channel.is_thread() {
 			tool(ui, wk!(), PhosphorIcon::Users, idle, Action::ToggleMembers);
@@ -605,15 +627,15 @@ fn message_row(
 		if snapshot.is_some() {
 			note(view, ui, wk!([key]), parent, &t!("chat.forwarded"));
 		}
-		written_content(view, ui, wk!([key]), parent, message.id, &message.content);
+		markup::draw(view, ui, wk!([key]), parent, &message.content, Some(message.id));
 		if message.edited_timestamp.is_some() {
 			note(view, ui, wk!([key]), parent, &t!("chat.edited"));
 		}
-		attachments(view, ui, wk!([key]), parent, &message.attachments);
+		attachments(view, ui, wk!([key]), parent, message, &message.attachments);
 		embeds(view, ui, wk!([key]), parent, &message.embeds);
 		if let Some(snapshot) = snapshot {
-			written_content(view, ui, wk!([key]), parent, message.id, &snapshot.content);
-			attachments(view, ui, wk!([key]), parent, &snapshot.attachments);
+			markup::draw(view, ui, wk!([key]), parent, &snapshot.content, Some(message.id));
+			attachments(view, ui, wk!([key]), parent, message, &snapshot.attachments);
 			embeds(view, ui, wk!([key]), parent, &snapshot.embeds);
 		}
 		for (i, sticker) in message.stickers.iter().enumerate() {
@@ -794,104 +816,21 @@ fn note(view: &View, ui: &mut UiContext, key: WidgetKey, parent: WidgetId, text:
 	ui.add_child(parent, note);
 }
 
-fn written_content(view: &View, ui: &mut UiContext, key: WidgetKey, parent: WidgetId, message: Id, content: &str) {
-	let theme = view.theme;
-	let reveal = view.chat.revealed.contains(&message);
-	for (i, block) in text::blocks(content, &view.names(), reveal).into_iter().enumerate() {
-		let key = wk!([key], i);
-		match block {
-			Block::Quote(text, spans) => {
-				let holder = (ui.build_widget(key))
-					.size_wh(FILL, HUG_ROUND)
-					.pad_trbl(0.0, 0.0, 0.0, SPACING_3)
-					.border(theme.text_tertiary, Vec4::new(0.0, 0.0, 0.0, 3.0), Vec4::ZERO)
-					.build();
-				let mut tp = (theme.tp_regular(FONT_SIZE_MD)).color(theme.text_secondary).multiline();
-				tp.spans = &spans;
-				let text = ui.label(wk!([key]), &text, &tp).size_wh(FILL, HUG_ROUND).build();
-				ui.add_child(holder, text);
-				ui.add_child(parent, holder);
-			}
-			Block::Text(text, spans) => {
-				let mut tp = theme
-					.tp_regular(message_font_size(&text))
-					.color(theme.text_chat)
-					.multiline();
-				tp.spans = &spans;
-				let text = ui.label(key, &text, &tp).size_wh(FILL, HUG_ROUND).build();
-				ui.add_child(parent, text);
-			}
-			Block::Code(code) => {
-				let holder = (ui.build_widget(key))
-					.size_wh(FILL, HUG_ROUND)
-					.pad_all(SPACING_3)
-					.color(theme.bg_code_block)
-					.border(theme.background_modifier_accent, Vec4::ONE, Vec4::splat(RADIUS_MD))
-					.clip_content()
-					.build();
-				let tp = uing::TextProps::default_mono(FONT_SIZE_SM)
-					.color(theme.text_code)
-					.multiline();
-				let text = ui
-					.label(wk!([key]), &code.replace('\t', "    "), &tp)
-					.size_wh(FILL, HUG_ROUND)
-					.build();
-				ui.add_child(holder, text);
-				ui.add_child(parent, holder);
-			}
-			Block::Link(url) => link(view, ui, key, parent, &url, &url),
-			Block::Spoiler => {
-				let button = ButtonBuilder::new()
-					.style(ButtonStyle::Secondary)
-					.size(ButtonSize::Small)
-					.icon_start(Some(PhosphorIcon::Eye))
-					.label(Some(&t!("chat.show_spoiler")))
-					.build(ui, theme, key);
-				if button.l_clicked() {
-					view.act(Action::RevealSpoilers(message));
-				}
-				ui.add_child(parent, button);
-			}
-		}
-	}
-}
-
-/// A few emojis on their own are shown bigger.
-fn message_font_size(text: &str) -> f32 {
-	let is_emoji = |c: char| matches!(c, '\u{2190}'..='\u{2bff}' | '\u{1f000}'..='\u{1faff}' | '\u{200d}' | '\u{fe0f}');
-	let is_jumbo = text.chars().count() <= 12 && text.chars().all(|c| is_emoji(c) || c == ' ');
-	if is_jumbo { 32.0 } else { FONT_SIZE_MD }
-}
-
-fn link(view: &View, ui: &mut UiContext, key: WidgetKey, parent: WidgetId, label: &str, url: &str) {
-	let holder = (ui.build_widget(key)).size_wh(FILL, HUG_ROUND).clip_content().build();
-	let mut tp = view.theme.tp_regular(FONT_SIZE_MD).color(view.theme.text_link);
-	let text_key = wk!([key]);
-	tp.underline = ui
-		.widgets
-		.get_from_key_hash(text_key.hash())
-		.is_some_and(|w| w.reaction().hovered());
-	let text = (ui.label(text_key, label, &tp))
-		// It can be selected too, so only letting go in the same place opens it.
-		.add_flags(WidgetFlags::BYPASS_ACT_ON_PRESS)
-		.cursor_icons(CursorIcon::Pointer, CursorIcon::Pointer)
-		.clickable()
-		.build();
-	if text.l_clicked() {
-		view.act(Action::OpenUrl(url.to_owned()));
-	}
-	ui.add_child(holder, text);
-	ui.add_child(parent, holder);
-}
-
-fn attachments(view: &View, ui: &mut UiContext, key: WidgetKey, parent: WidgetId, attachments: &[Attachment]) {
+fn attachments(
+	view: &View,
+	ui: &mut UiContext,
+	key: WidgetKey,
+	parent: WidgetId,
+	message: &Message,
+	attachments: &[Attachment],
+) {
 	for (i, attachment) in attachments.iter().enumerate() {
 		let key = wk!([key], i);
-		let url = attachment.url.as_deref().or(attachment.proxy_url.as_deref());
 		let is_image = attachment
 			.content_type
 			.as_deref()
 			.is_some_and(|t| t.starts_with("image/"));
+		let source = source(message, attachment);
 
 		if is_image && attachment.nsfw != Some(true) {
 			let size = (
@@ -901,10 +840,8 @@ fn attachments(view: &View, ui: &mut UiContext, key: WidgetKey, parent: WidgetId
 			if let Some(proxy_url) = &attachment.proxy_url
 				&& let Some(picture) = picture(view, ui, key, proxy_url, size)
 			{
-				if picture.l_clicked()
-					&& let Some(url) = url
-				{
-					view.act(Action::OpenUrl(url.to_owned()));
+				if picture.l_clicked() {
+					view.act(open_file(source));
 				}
 				ui.add_child(parent, picture);
 				continue;
@@ -914,9 +851,88 @@ fn attachments(view: &View, ui: &mut UiContext, key: WidgetKey, parent: WidgetId
 		if is_image && attachment.nsfw == Some(true) {
 			note(view, ui, wk!([key]), parent, &t!("chat.attachment_nsfw"));
 		}
-		let label = format!("{} ({})", attachment.filename, text::file_size(attachment.size));
-		link(view, ui, key, parent, &label, url.unwrap_or_default());
+		let chip = attachment_chip(view, ui, key, source, attachment);
+		ui.add_child(parent, chip);
 	}
+}
+
+pub fn source(message: &Message, attachment: &Attachment) -> Source {
+	Source {
+		channel: message.channel_id,
+		message: message.id,
+		attachment: attachment.id,
+		name: attachment.filename.clone(),
+		size: attachment.size,
+		kind: Kind::of(&attachment.filename, attachment.content_type.as_deref()),
+	}
+}
+
+/// Show it if that's possible, and download it otherwise.
+fn open_file(source: Source) -> Action {
+	match source.kind {
+		Some(_) => Action::Look(source),
+		None => Action::Tell(Box::new(download(&source))),
+	}
+}
+
+/// A file that isn't a picture. A click on it opens it.
+fn attachment_chip(
+	view: &View,
+	ui: &mut UiContext,
+	key: WidgetKey,
+	source: Source,
+	attachment: &Attachment,
+) -> WidgetReaction {
+	let theme = view.theme;
+	let colors = ButtonColors {
+		regular: (theme.background_secondary, theme.background_modifier_accent),
+		hovered: (theme.background_tertiary, theme.text_tertiary),
+		pressed: (theme.background_tertiary, theme.brand_primary),
+	};
+	let chip = (ui.btn_box(key, colors))
+		.size_wh(HUG_ROUND, fixed(44.0))
+		.pad_trbl(0.0, SPACING_1_5, 0.0, SPACING_3)
+		.flex_row(SPACING_3)
+		.border_width(Vec4::ONE)
+		.border_radius(Vec4::splat(RADIUS_MD))
+		.cursor_icons(CursorIcon::Pointer, CursorIcon::Pointer)
+		.clip_content()
+		.build();
+	let icon = file_icon(&attachment.filename, attachment.content_type.as_deref());
+	let icon = phosphor_icon(ui, wk!([key]), icon, 22.0, theme.text_secondary)
+		.center()
+		.build();
+	ui.add_child(chip, icon);
+	let labels = ui
+		.build_widget(wk!([key]))
+		.size_hug_round()
+		.flex_col(0.0)
+		.center()
+		.build();
+	let tp = theme.tp_regular(FONT_SIZE_SM).color(theme.text_link);
+	let name = shorten(&attachment.filename);
+	let name = ui.label(wk!([key]), &name, &tp).not_selectable().build();
+	ui.add_child(labels, name);
+	let tp = theme.tp_regular(FONT_SIZE_XS).color(theme.text_tertiary);
+	let size = ui
+		.label(wk!([key]), &text::file_size(attachment.size), &tp)
+		.not_selectable()
+		.build();
+	ui.add_child(labels, size);
+	ui.add_child(chip, labels);
+	let save = (ButtonBuilder::new())
+		.style(ButtonStyle::GhostMuted)
+		.size(ButtonSize::Small)
+		.icon_start(Some(PhosphorIcon::DownloadSimple))
+		.anchorigin(uing::Anchor::CENTER)
+		.build(ui, theme, wk!([key]));
+	ui.add_child(chip, save);
+	if save.l_clicked() {
+		view.act(Action::Tell(Box::new(download(&source))));
+	} else if chip.l_clicked() {
+		view.act(open_file(source));
+	}
+	chip
 }
 
 /// A clickable picture. Its space is reserved while it loads, so that nothing jumps around.

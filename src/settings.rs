@@ -43,6 +43,11 @@ pub const MAX_TALK_RELEASE: u32 = 1000;
 pub const MIN_BITRATE: u32 = 500;
 pub const MAX_BITRATE: u32 = 100_000;
 pub const MAX_FRAMES_PER_SECOND: u32 = 60;
+/// In kilobytes per second.
+pub const MIN_SPEED_LIMIT: u32 = 16;
+pub const MAX_SPEED_LIMIT: u32 = 1024 * 1024;
+/// How many files can be on their way at the same time, in each direction.
+pub const MAX_TRANSFERS: u32 = 10;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -77,6 +82,69 @@ pub struct Settings {
 	pub sounds: Sounds,
 	pub start: StartSettings,
 	pub music_bot: MusicBotSettings,
+	pub transfers: TransferSettings,
+	pub writing: WritingSettings,
+	/// The line at the bottom of the window.
+	pub show_status_bar: bool,
+	/// Above the messages of other channels too.
+	pub show_call_everywhere: bool,
+	/// How loud files are, in percent.
+	pub media_volume: u32,
+}
+
+/// How files go back and forth.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TransferSettings {
+	/// Show a dialog for every download.
+	pub ask_where: bool,
+	/// Nothing means the one that the desktop has for this.
+	pub folder: Option<PathBuf>,
+	pub limit_uploads: bool,
+	/// In kilobytes per second, like the next one.
+	pub upload_limit: u32,
+	pub limit_downloads: bool,
+	pub download_limit: u32,
+	/// How many at the same time.
+	pub uploads: u32,
+	pub downloads: u32,
+}
+
+impl TransferSettings {
+	pub fn folder(&self) -> PathBuf {
+		let folder = self.folder.clone().or_else(dirs::download_dir);
+		folder.or_else(dirs::home_dir).unwrap_or_else(std::env::temp_dir)
+	}
+}
+
+/// How messages are written.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WritingSettings {
+	/// Show what it's going to look like while it's written.
+	pub shows_preview: bool,
+	pub toolbar: Toolbar,
+	pub diagrams: Diagrams,
+}
+
+/// When the buttons for bold text and so on are there.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Toolbar {
+	/// Not even while something is selected.
+	Hidden,
+	/// While something is selected.
+	Dynamic,
+	Always,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Diagrams {
+	/// Only after a click.
+	Never,
+	/// The ones that aren't too big.
+	Simple,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -211,10 +279,12 @@ pub enum KeyAction {
 	Window,
 	NextUnread,
 	PreviousUnread,
+	/// Go anywhere by typing a part of its name.
+	Switcher,
 }
 
 impl KeyAction {
-	pub const ALL: [Self; 10] = [
+	pub const ALL: [Self; 11] = [
 		Self::Talk,
 		Self::Hush,
 		Self::Mute,
@@ -225,11 +295,12 @@ impl KeyAction {
 		Self::Window,
 		Self::NextUnread,
 		Self::PreviousUnread,
+		Self::Switcher,
 	];
 
 	/// Whether it makes sense while another window has the keyboard.
 	pub fn is_for_desktop(self) -> bool {
-		!matches!(self, Self::NextUnread | Self::PreviousUnread)
+		!matches!(self, Self::NextUnread | Self::PreviousUnread | Self::Switcher)
 	}
 
 	/// Whether there has to be a call.
@@ -256,6 +327,7 @@ impl KeyAction {
 			Self::Window => "window",
 			Self::NextUnread => "next_unread",
 			Self::PreviousUnread => "previous_unread",
+			Self::Switcher => "switcher",
 		}
 	}
 }
@@ -273,6 +345,7 @@ pub struct KeySettings {
 	pub window: Option<String>,
 	pub next_unread: Option<String>,
 	pub previous_unread: Option<String>,
+	pub switcher: Option<String>,
 	/// Ask the desktop for keys that work in other windows too. It had another name in the file when it was off by
 	/// default, so that nobody keeps that by accident.
 	#[serde(rename = "from_desktop")]
@@ -336,6 +409,36 @@ impl Default for Settings {
 			sounds: Sounds::default(),
 			start: StartSettings::default(),
 			music_bot: MusicBotSettings::default(),
+			transfers: TransferSettings::default(),
+			writing: WritingSettings::default(),
+			show_status_bar: true,
+			show_call_everywhere: false,
+			media_volume: 100,
+		}
+	}
+}
+
+impl Default for TransferSettings {
+	fn default() -> Self {
+		Self {
+			ask_where: false,
+			folder: None,
+			limit_uploads: false,
+			upload_limit: 1024,
+			limit_downloads: false,
+			download_limit: 1024,
+			uploads: 3,
+			downloads: 3,
+		}
+	}
+}
+
+impl Default for WritingSettings {
+	fn default() -> Self {
+		Self {
+			shows_preview: true,
+			toolbar: Toolbar::Dynamic,
+			diagrams: Diagrams::Simple,
 		}
 	}
 }
@@ -379,6 +482,7 @@ impl Default for KeySettings {
 			window: None,
 			next_unread: Some("Alt+Shift+ArrowDown".into()),
 			previous_unread: Some("Alt+Shift+ArrowUp".into()),
+			switcher: Some("Ctrl+KeyK".into()),
 			everywhere: true,
 		}
 	}
@@ -598,6 +702,7 @@ impl Settings {
 			KeyAction::Window => &self.keys.window,
 			KeyAction::NextUnread => &self.keys.next_unread,
 			KeyAction::PreviousUnread => &self.keys.previous_unread,
+			KeyAction::Switcher => &self.keys.switcher,
 		}
 		.as_deref()
 	}
@@ -669,6 +774,7 @@ impl Settings {
 			KeyAction::Window => &mut self.keys.window,
 			KeyAction::NextUnread => &mut self.keys.next_unread,
 			KeyAction::PreviousUnread => &mut self.keys.previous_unread,
+			KeyAction::Switcher => &mut self.keys.switcher,
 		}
 	}
 }
@@ -709,6 +815,13 @@ fn load_from(path: &Path) -> Option<Settings> {
 	screen.frames_per_second = screen.frames_per_second.clamp(1, MAX_FRAMES_PER_SECOND);
 	screen.bitrate = screen.bitrate.clamp(MIN_BITRATE, MAX_BITRATE);
 	settings.music_bot.clamp();
+	let transfers = &mut settings.transfers;
+	for limit in [&mut transfers.upload_limit, &mut transfers.download_limit] {
+		*limit = (*limit).clamp(MIN_SPEED_LIMIT, MAX_SPEED_LIMIT);
+	}
+	for count in [&mut transfers.uploads, &mut transfers.downloads] {
+		*count = (*count).clamp(1, MAX_TRANSFERS);
+	}
 	Some(settings)
 }
 
@@ -811,6 +924,7 @@ mod tests {
 		fs::write(
 			&path,
 			r#"{"zoom": 5000, "sound": {"speaker_volume": 999}, "later": 1,
+			"transfers": {"uploads": 0, "download_limit": 1},
 			"screen": {"codec": "av1", "frames_per_second": 0, "bitrate": 1}}"#,
 		)
 		.unwrap();
@@ -822,6 +936,9 @@ mod tests {
 			(Codec::Av1, 1, MIN_BITRATE)
 		);
 		assert_eq!(screen.max_height, Some(1080));
+		let transfers = &settings.transfers;
+		let counts = (transfers.uploads, transfers.downloads, transfers.download_limit);
+		assert_eq!(counts, (1, 3, MIN_SPEED_LIMIT));
 		assert!(settings.sound.noise_suppression && settings.notifications.messages);
 
 		assert!(settings.wanted_sound().is_none() && settings.keys.everywhere);

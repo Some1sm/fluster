@@ -30,7 +30,7 @@ use super::{
 	altcha::{self, AltchaError},
 	new_nonce,
 	types::{
-		Channel, Discovery, Id, Message, NotificationLevel, Overwrite, Quiet, Status, ThreadList, channel_type,
+		Channel, Discovery, Id, Message, NotificationLevel, Overwrite, Quiet, Saved, Status, ThreadList, channel_type,
 		parse_list, relationship,
 	},
 	upload::{self, Progress, Upload},
@@ -48,6 +48,7 @@ pub(super) const FEATURES: &str = "channel_threads";
 
 /// How many messages to ask for at once.
 pub const PAGE_SIZE: usize = 50;
+pub const MOST_MESSAGES: usize = 100;
 
 /// Avatars and thumbnails are far smaller than this.
 const MAX_IMAGE_BYTES: usize = 10 << 20;
@@ -79,6 +80,11 @@ pub enum ApiError {
 }
 
 impl ApiError {
+	/// It's not there, or not anymore.
+	pub fn is_missing(&self) -> bool {
+		matches!(self, Self::Server { status, .. } if *status == StatusCode::NOT_FOUND)
+	}
+
 	/// The token is no good anymore.
 	pub fn is_unauthorized(&self) -> bool {
 		matches!(self, Self::Server { status, .. } if *status == StatusCode::UNAUTHORIZED)
@@ -375,7 +381,11 @@ impl Api {
 
 	/// Newest first, like the server sends them.
 	pub async fn messages(&self, channel: Id, page: Page) -> Result<Vec<Message>, ApiError> {
-		let mut path = format!("/channels/{channel}/messages?limit={PAGE_SIZE}");
+		self.messages_of(channel, page, PAGE_SIZE).await
+	}
+
+	async fn messages_of(&self, channel: Id, page: Page, limit: usize) -> Result<Vec<Message>, ApiError> {
+		let mut path = format!("/channels/{channel}/messages?limit={limit}");
 		match page {
 			Page::Latest => {}
 			Page::Before(id) => path += &format!("&before={id}"),
@@ -406,9 +416,122 @@ impl Api {
 				let path = format!("/channels/{channel}/messages");
 				self.request(Method::POST, &path, Some(&body), None).await?
 			}
-			_ => upload::send(self, channel, body, files, progress).await?,
+			_ => upload::send(self, channel, None, body, files, progress).await?,
 		};
 		Ok(serde_json::from_value(message)?)
+	}
+
+	/// Send a file, or replace the one of an old message, without anyone being told about it.
+	pub async fn send_file(
+		&self,
+		channel: Id,
+		old: Option<Id>,
+		content: &str,
+		file: &Upload,
+		progress: Arc<Progress>,
+	) -> Result<Message, ApiError> {
+		const SILENT: u32 = 1 << 12;
+		let body = match old {
+			Some(_) => json!({"content": content}),
+			None => json!({"content": content, "nonce": new_nonce(), "flags": SILENT}),
+		};
+		let message = upload::send(self, channel, old, body, std::slice::from_ref(file), progress).await?;
+		Ok(serde_json::from_value(message)?)
+	}
+
+	pub async fn message(&self, channel: Id, message: Id) -> Result<Message, ApiError> {
+		let path = format!("/channels/{channel}/messages/{message}");
+		Ok(serde_json::from_value(
+			self.request(Method::GET, &path, None, None).await?,
+		)?)
+	}
+
+	/// The most messages that the server gives at once, newest first.
+	pub async fn many_messages(&self, channel: Id, page: Page) -> Result<Vec<Message>, ApiError> {
+		self.messages_of(channel, page, MOST_MESSAGES).await
+	}
+
+	/// The pinned messages, the last ones to be pinned first. Goes on until there are no more, or far too many.
+	pub async fn pins(&self, channel: Id) -> Result<Vec<Message>, ApiError> {
+		const PAGES: usize = 6;
+		let mut all = Vec::new();
+		let mut before = String::new();
+		for _ in 0..PAGES {
+			let path = format!("/channels/{channel}/messages/pins?limit=50{before}");
+			let mut page = self.request(Method::GET, &path, None, None).await?;
+			let has_more = page["has_more"] == true;
+			let Value::Array(items) = page["items"].take() else {
+				break;
+			};
+			let last = (items.last()).and_then(|item| item["pinned_at"].as_str().map(encode));
+			all.extend(parse_list::<Message>(
+				items.into_iter().map(|mut item| item["message"].take()).collect(),
+			));
+			match last.filter(|_| has_more) {
+				Some(last) => before = format!("&before={last}"),
+				None => break,
+			}
+		}
+		Ok(all)
+	}
+
+	/// What this account has put aside for later, the last ones first.
+	pub async fn saved_messages(&self) -> Result<Vec<Saved>, ApiError> {
+		match (self.request(Method::GET, "/users/@me/saved-messages?limit=100", None, None)).await? {
+			Value::Array(items) => Ok(parse_list(items)),
+			_ => Ok(Vec::new()),
+		}
+	}
+
+	pub async fn save_message(&self, channel: Id, message: Id, save: bool) -> Result<(), ApiError> {
+		if save {
+			let body = json!({"channel_id": channel, "message_id": message});
+			(self.request(Method::POST, "/users/@me/saved-messages", Some(&body), None)).await?;
+		} else {
+			let path = format!("/users/@me/saved-messages/{message}");
+			self.request(Method::DELETE, &path, None, None).await?;
+		}
+		Ok(())
+	}
+
+	/// The last messages that were for us in particular.
+	pub async fn mentions(&self) -> Result<Vec<Message>, ApiError> {
+		match (self.request(Method::GET, "/users/@me/mentions?limit=50", None, None)).await? {
+			Value::Array(items) => Ok(parse_list(items)),
+			_ => Ok(Vec::new()),
+		}
+	}
+
+	/// A file from the storage, starting at some byte. The address itself is the permission to read it, so the token stays
+	/// out of this.
+	pub async fn open_file(&self, url: &str, start: u64, end: Option<u64>) -> Result<reqwest::Response, ApiError> {
+		let url = reqwest::Url::parse(url).map_err(|_| ApiError::Address("The server is set up wrong."))?;
+		check_scheme(&url)?;
+		let mut request = self.http.get(url).timeout(upload::TIMEOUT);
+		if start > 0 || end.is_some() {
+			let end = end.map_or(String::new(), |end| (end.max(1) - 1).to_string());
+			request = request.header(header::RANGE, format!("bytes={start}-{end}"));
+		}
+		let response = request.send().await?;
+		let status = response.status();
+		match status.is_success() {
+			true => Ok(response),
+			false => Err(ApiError::File(format!("the storage answered with {status}"))),
+		}
+	}
+
+	/// All of a file that isn't too big for that, or its beginning.
+	pub async fn read_file(&self, url: &str, most: usize) -> Result<Vec<u8>, ApiError> {
+		let mut response = self.open_file(url, 0, None).await?;
+		let mut content = Vec::new();
+		while let Some(chunk) = response.chunk().await? {
+			content.extend_from_slice(&chunk);
+			if content.len() >= most {
+				content.truncate(most);
+				break;
+			}
+		}
+		Ok(content)
 	}
 
 	pub async fn search(&self, query: &SearchQuery) -> Result<SearchResults, ApiError> {

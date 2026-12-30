@@ -55,6 +55,8 @@ use crate::{
 };
 
 mod bots;
+mod transfers;
+mod writing;
 pub use bots::{BotAction, Bots};
 
 const NAVIGATION_WIDTH: f32 = 240.0;
@@ -70,6 +72,8 @@ pub enum Section {
 	Keys,
 	Notifications,
 	Sounds,
+	Writing,
+	Transfers,
 	Appearance,
 	Start,
 	Bots,
@@ -154,6 +158,8 @@ pub fn settings(view: &View, ui: &mut UiContext, page: &SettingsPage) -> WidgetR
 			(Section::Keys, PhosphorIcon::Keyboard, t!("keys.title")),
 			(Section::Notifications, PhosphorIcon::Bell, t!("settings.notifications")),
 			(Section::Sounds, PhosphorIcon::SpeakerHigh, t!("sounds.title")),
+			(Section::Writing, PhosphorIcon::TextAa, t!("writing.title")),
+			(Section::Transfers, PhosphorIcon::Swap, t!("transfers.title")),
 			(Section::Appearance, PhosphorIcon::Palette, t!("settings.appearance")),
 			(Section::Start, PhosphorIcon::Browser, t!("start.title")),
 			(Section::Bots, PhosphorIcon::Robot, t!("bots.title")),
@@ -223,6 +229,8 @@ pub fn settings(view: &View, ui: &mut UiContext, page: &SettingsPage) -> WidgetR
 					Section::Keys => content.keys(ui),
 					Section::Notifications => content.notifications(ui),
 					Section::Sounds => content.sounds(ui),
+					Section::Writing => content.writing(ui),
+					Section::Transfers => content.transfers(ui),
 					Section::Appearance => content.appearance(ui),
 					Section::Start => content.start(ui),
 					Section::Bots => content.bots(ui),
@@ -881,6 +889,7 @@ impl Content<'_> {
 			(KeyAction::Leave, t!("keys.leave")),
 			(KeyAction::Hush, t!("keys.hush")),
 			(KeyAction::Window, t!("keys.window")),
+			(KeyAction::Switcher, t!("keys.switcher")),
 			(KeyAction::NextUnread, t!("keys.next_unread")),
 			(KeyAction::PreviousUnread, t!("keys.previous_unread")),
 		];
@@ -1421,6 +1430,13 @@ impl Content<'_> {
 		}
 		ui.add_child(self.column, row);
 		self.note(ui, wk!(), &t!("settings.zoom_about"), theme.text_tertiary);
+		self.divider(ui, wk!());
+		let (name, about) = (t!("status.show"), t!("status.show_about"));
+		let is_on = self.switch(ui, wk!(), &name, &about, self.settings().show_status_bar);
+		self.change(|settings| settings.show_status_bar = is_on);
+		let (name, about) = (t!("call.everywhere"), t!("call.everywhere_about"));
+		let is_on = self.switch(ui, wk!(), &name, &about, self.settings().show_call_everywhere);
+		self.change(|settings| settings.show_call_everywhere = is_on);
 	}
 }
 

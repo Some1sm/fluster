@@ -64,11 +64,14 @@ pub use presence::Visibility;
 use presence::WindowRequest;
 
 mod context;
+mod diagram;
 #[cfg(target_os = "linux")]
 mod file_drop;
 mod format;
+mod highlight;
 mod images;
 mod keys;
+mod math;
 mod presence;
 mod text;
 mod theme;
@@ -392,7 +395,8 @@ impl UingApp<KeyEvent> for MainScene {
 						Key::Character("v") => TextInputAction::Paste,
 						_ => break 'text_input,
 					},
-					false if text.is_empty() => break 'text_input,
+					// Escape has a text, too, but nobody can see it.
+					false if text.chars().all(char::is_control) => break 'text_input,
 					false => TextInputAction::Commit,
 				},
 
@@ -712,6 +716,39 @@ impl SceneState {
 		}
 
 		let chat = &mut self.chat;
+		if chat.switcher.is_some() {
+			match key_event.logical_key {
+				Key::Named(NamedKey::Escape) => {
+					chat.switcher = None;
+					self.settle_frames = SETTLE_FRAMES;
+				}
+				Key::Named(NamedKey::ArrowDown) => chat.move_in_switcher(true),
+				Key::Named(NamedKey::ArrowUp) => chat.move_in_switcher(false),
+				_ if is_enter => {
+					if let Some(switcher) = &mut chat.switcher {
+						switcher.submit = !key_event.repeat;
+					}
+				}
+				_ => return false,
+			}
+			return true;
+		}
+		let is_escape = key_event.logical_key == Key::Named(NamedKey::Escape);
+		if is_escape && chat.menu.is_none() && chat.close_file_dialog(&self.net) {
+			self.settle_frames = SETTLE_FRAMES;
+			return true;
+		}
+		if chat.has_viewer() && chat.menu.is_none() {
+			match key_event.logical_key {
+				Key::Named(NamedKey::Escape) => chat.close_viewer(&self.net),
+				Key::Named(NamedKey::Space) => chat.toggle_media(),
+				Key::Named(NamedKey::ArrowRight | NamedKey::PageDown) => chat.move_in_viewer(true),
+				Key::Named(NamedKey::ArrowLeft | NamedKey::PageUp) => chat.move_in_viewer(false),
+				_ => return false,
+			}
+			self.settle_frames = SETTLE_FRAMES;
+			return true;
+		}
 		if chat.share.is_some() && key_event.logical_key == Key::Named(NamedKey::Escape) {
 			chat.share = None;
 			self.settle_frames = SETTLE_FRAMES;
@@ -758,6 +795,15 @@ impl SceneState {
 				Key::Named(NamedKey::Escape) => chat.cancel_search = true,
 				_ => return false,
 			}
+			return true;
+		}
+		if is_escape && is_focused(Some(pages::chat::file_search_key().hash())) {
+			chat.stop_file_search();
+			self.settle_frames = SETTLE_FRAMES;
+			return true;
+		}
+		if is_enter && is_focused(Some(pages::chat::path_key().hash())) {
+			chat.submit_path = !key_event.repeat;
 			return true;
 		}
 		if is_focused(chat.composer_key) {
@@ -814,7 +860,7 @@ impl SceneState {
 					None => path,
 				})
 				.collect::<Vec<PathBuf>>();
-			net::add_files(channel, &paths, &self.net.event_sender());
+			net::add_files(channel, None, &paths, &self.net.event_sender());
 			return true;
 		}
 		if clipboard.get_text().is_ok_and(|text| !text.is_empty()) {
@@ -848,9 +894,13 @@ impl SceneState {
 	fn drop_files(&mut self, paths: &[PathBuf]) {
 		self.chat.is_dragging = false;
 		if let Some(channel) = self.chat.channel {
+			if let Some(folder) = self.chat.open_folder() {
+				net::add_files(channel, Some(folder.to_owned()), paths, &self.net.event_sender());
+				return;
+			}
 			// Next to a call, they would be nowhere to be seen without it.
 			self.chat.settings.show_voice_chat = true;
-			net::add_files(channel, paths, &self.net.event_sender());
+			net::add_files(channel, None, paths, &self.net.event_sender());
 		}
 	}
 
@@ -890,6 +940,7 @@ impl SceneState {
 				self.chat.invite_key = Some(pages::chat::invite_key().hash());
 				self.chat.thread_key = Some(pages::chat::thread_key().hash());
 				self.chat.listen_for_keys(&self.net);
+				self.chat.send_transfer_settings(&self.net);
 			}
 			// The network thread turns this one into a SignedOut.
 			Event::SessionExpired => {}
@@ -935,7 +986,7 @@ impl SceneState {
 				}
 			},
 			Event::Update(update) => {
-				self.chat.before_update(&update, &self.net);
+				self.chat.before_update(&update, &self.store, &self.net);
 				if matches!(update, net::types::Update::Ready(_)) {
 					self.images.retry_failed();
 				}
@@ -976,7 +1027,36 @@ impl SceneState {
 			}
 			Event::Dragging(is_there) => self.chat.is_dragging = is_there,
 			Event::Dropped(paths) => self.drop_files(&paths),
-			Event::Files { channel, files } => self.chat.add_files(channel, files, &self.net),
+			Event::Files { channel, folder, files } => match folder {
+				Some(folder) => self.chat.add_uploads(channel, &folder, files, &self.net),
+				None => self.chat.add_files(channel, files, &self.net),
+			},
+			Event::ChannelFiles {
+				channel,
+				is_change,
+				result,
+			} => self.chat.on_channel_files(channel, is_change, result, &self.net),
+			Event::Transfers(transfers) => self.chat.transfers = transfers,
+			Event::Uploaded {
+				channel,
+				is_last,
+				replaced,
+			} => (self.chat).on_uploaded(channel, is_last, replaced, &self.store, &self.net),
+			Event::FileGone { channel, message } => self.chat.on_file_missing(channel, message, &self.store, &self.net),
+			Event::FolderPicked(folder) => {
+				let mut settings = self.chat.settings.clone();
+				settings.transfers.folder = Some(folder);
+				self.chat.change_settings(settings);
+				self.chat.send_transfer_settings(&self.net);
+			}
+			Event::Looked(id, result) => {
+				if let Some((url, page)) = self.chat.on_looked(id, result, &self.net) {
+					self.images.add(ui, renderer, url, Some(page));
+				}
+			}
+			Event::Saved(result) => self.chat.on_saved(result),
+			Event::SavedOne { message, is_saved } => self.chat.on_saved_one(message, is_saved, &self.net),
+			Event::Mentions(result) => self.chat.on_mentions(result),
 			Event::NotificationUsed {
 				channel,
 				message,

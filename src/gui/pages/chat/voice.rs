@@ -208,10 +208,32 @@ pub fn panel(view: &View, ui: &mut UiContext) -> Option<WidgetReaction> {
 				ui.add_child(place, text);
 			}
 		}
-		if place.l_clicked() {
-			view.act(Action::OpenChannel(call.channel));
+		// Next to other messages, the call can stay visible.
+		if view.chat.channel != Some(call.channel) {
+			let is_on = view.chat.settings.show_call_everywhere;
+			let button = (ButtonBuilder::new())
+				.style(match is_on {
+					true => ButtonStyle::Secondary,
+					false => ButtonStyle::GhostMuted,
+				})
+				.size(ButtonSize::Small)
+				.icon_start(Some(PhosphorIcon::PictureInPicture))
+				.anchorigin(uing::Anchor::TOP_RIGHT)
+				.build(ui, theme, wk!());
+			if button.l_clicked() {
+				let mut settings = view.chat.settings.clone();
+				settings.show_call_everywhere = !is_on;
+				view.act(Action::ChangeSettings(Box::new(settings)));
+			} else if place.l_clicked() {
+				view.act(Action::OpenChannel(call.channel));
+			}
+			let head = ui.build_widget(wk!()).size_wh(FILL, HUG_ROUND).build();
+			ui.add_child(head, place);
+			ui.add_child(head, button);
+			ui.add_child(panel, head);
+		} else {
+			ui.add_child(panel, place);
 		}
-		ui.add_child(panel, place);
 		if call.phase == Phase::Connected {
 			connection(view, ui, panel.id(), &call.quality);
 		}
@@ -459,6 +481,16 @@ pub fn strip(view: &View, ui: &mut UiContext, channel: &Channel) -> Option<Widge
 	Some(banner)
 }
 
+/// The call that we're in, above the messages of another channel.
+pub fn elsewhere(view: &View, ui: &mut UiContext) -> Option<WidgetReaction> {
+	let call = view.chat.calls.current.as_ref()?;
+	let channel = view.store.channel(call.channel)?;
+	view.chat
+		.settings
+		.show_call_everywhere
+		.then(|| stage(view, ui, channel, fixed(STRIP_HEIGHT)))
+}
+
 /// One of the boxes on the stage.
 struct Tile<'a> {
 	state: &'a VoiceState,
@@ -482,7 +514,7 @@ pub fn chat_panel(view: &View, ui: &mut UiContext, channel: &Channel) -> (Widget
 		)
 		.clip_content()
 		.build();
-	details::tabs(view, ui, panel.id(), true);
+	details::tabs(view, ui, panel.id(), channel, None);
 	let list = messages::message_list(view, ui, channel);
 	ui.add_child(panel, list);
 	let (footer, input) = composer::composer(view, ui, channel);

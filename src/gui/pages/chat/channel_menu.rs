@@ -25,7 +25,7 @@ use rust_i18n::t;
 use uing::{UiContext, wk};
 
 use super::{
-	Action,
+	Action, Side,
 	details::channel_icon,
 	menu::{Card, Page, Serious},
 };
@@ -81,8 +81,11 @@ fn first(card: &Card, ui: &mut UiContext, channel: &Channel) {
 	}
 	if !is_category && channel.guild_id.is_some() {
 		if card.item(ui, wk!(), PhosphorIcon::Info, &t!("channel.details")) {
-			card.finish(Action::ShowDetails(channel.id));
+			card.finish(Action::ShowSide(channel.id, Side::Details));
 		}
+	}
+	if channel.has_messages() && card.item(ui, wk!(), PhosphorIcon::FolderOpen, &t!("files.browse")) {
+		card.finish(Action::ShowSide(channel.id, Side::Files));
 	}
 	if can_invite(card, channel) {
 		card.page(ui, wk!(), PhosphorIcon::UserPlus, &t!("channel.invite"), Page::Invite);

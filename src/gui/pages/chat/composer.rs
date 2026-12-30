@@ -27,7 +27,10 @@ use uing::{
 	wk,
 };
 
-use super::{Action, View, has_hash, last_own_message};
+use super::{
+	Action, View, has_hash, last_own_message, markup,
+	menu::{About, Card, Menu, Page},
+};
 use crate::gui::components::label::Label;
 use crate::{
 	gui::{
@@ -40,6 +43,7 @@ use crate::{
 		theme::*,
 	},
 	net::types::Channel,
+	settings::Toolbar,
 };
 
 const MAX_HEIGHT: f32 = 220.0;
@@ -72,7 +76,16 @@ pub fn composer(view: &View, ui: &mut UiContext, channel: &Channel) -> (WidgetRe
 	let key = wk!();
 	let has_selection =
 		(ui.get_text_input(key.hash())).is_some_and(|input| !input.editor.raw_selection().is_collapsed());
-	if view.chat.show_formats || has_selection {
+	let writing = &view.chat.settings.writing;
+	if writing.shows_preview {
+		preview(view, ui, footer.id(), key);
+	}
+	let is_toolbar_shown = match writing.toolbar {
+		Toolbar::Hidden => false,
+		Toolbar::Dynamic => has_selection,
+		Toolbar::Always => true,
+	};
+	if is_toolbar_shown {
 		format_buttons(view, ui, footer.id());
 	}
 	if let Some(format) = view.chat.format {
@@ -111,18 +124,20 @@ pub fn composer(view: &View, ui: &mut UiContext, channel: &Channel) -> (WidgetRe
 		}
 		ui.add_child(row, attach);
 	}
-	let formats = ButtonBuilder::new()
-		.style(match view.chat.show_formats {
-			true => ButtonStyle::Secondary,
-			false => ButtonStyle::GhostMuted,
-		})
-		.icon_start(Some(PhosphorIcon::Code))
-		.anchorigin(uing::Anchor::BOTTOM_LEFT)
-		.build(ui, theme, wk!());
-	if formats.l_clicked() {
-		view.act(Action::ToggleFormats);
+	if writing.toolbar != Toolbar::Hidden {
+		let formats = ButtonBuilder::new()
+			.style(match writing.toolbar {
+				Toolbar::Always => ButtonStyle::Secondary,
+				_ => ButtonStyle::GhostMuted,
+			})
+			.icon_start(Some(PhosphorIcon::TextAa))
+			.anchorigin(uing::Anchor::BOTTOM_LEFT)
+			.build(ui, theme, wk!());
+		if formats.l_clicked() {
+			view.act(Action::ToggleFormats);
+		}
+		ui.add_child(row, formats);
 	}
-	ui.add_child(row, formats);
 	let border = match view.chat.is_dragging {
 		true => theme.brand_primary,
 		false => theme.background_modifier_accent,
@@ -178,6 +193,44 @@ pub fn composer(view: &View, ui: &mut UiContext, channel: &Channel) -> (WidgetRe
 	(footer, (key, input.id()))
 }
 
+/// What the message is going to look like, as soon as that's something else than what was typed.
+fn preview(view: &View, ui: &mut UiContext, footer: WidgetId, input: WidgetKey) {
+	const MAX_HEIGHT: f32 = 220.0;
+
+	let theme = view.theme;
+	let text = ui.get_text_input_content(input.hash()).unwrap_or_default();
+	if text.is_empty() || !markup::has_markup(view, text) {
+		return;
+	}
+	let text = text.to_owned();
+	let content_key = wk!();
+	let height = (ui.widgets.get_from_key_hash(content_key.hash())).map(|widget| widget.solved_rect().size.y);
+	// It's known in the next frame.
+	ui.maybe_request_next_frame(height.is_none());
+	let holder = (ui.build_widget(wk!()))
+		.size_wh(FILL, HUG_ROUND)
+		.pad_trbl(0.0, 0.0, SPACING_2, 0.0)
+		.flex_col(SPACING_1)
+		.build();
+	markup::caption(view, ui, wk!(), holder.id(), PhosphorIcon::Eye, &t!("format.preview"));
+	let area = (ui.build_widget(wk!()))
+		.size_wh(FILL, fixed(height.unwrap_or(24.0).min(MAX_HEIGHT)))
+		.clip_content()
+		.scrollable()
+		.build();
+	let content = (ui.build_widget(content_key))
+		.size_wh(FILL, HUG_ROUND)
+		.flex_col(SPACING_1)
+		.pad_hv(SPACING_3, SPACING_2)
+		.color(theme.background_secondary)
+		.border_radius(Vec4::splat(RADIUS_MD))
+		.build();
+	markup::draw(view, ui, wk!(), content.id(), &text, None);
+	ui.add_child(area, content);
+	ui.add_child(holder, area);
+	ui.add_child(footer, holder);
+}
+
 /// For the selected text, or for what is typed next.
 fn format_buttons(view: &View, ui: &mut UiContext, footer: WidgetId) {
 	let row = (ui.build_widget(wk!()))
@@ -185,29 +238,96 @@ fn format_buttons(view: &View, ui: &mut UiContext, footer: WidgetId) {
 		.flex_row_wrap(SPACING_1)
 		.pad_hv(0.0, SPACING_1)
 		.build();
-	for (i, format) in Format::ALL.into_iter().enumerate() {
-		let (icon, label) = match format {
-			Format::CodeBlock => (PhosphorIcon::CodeBlock, Some(t!("format.code_block"))),
-			Format::Code => (PhosphorIcon::Code, Some(t!("format.code"))),
-			Format::Bold => (PhosphorIcon::TextB, None),
-			Format::Italic => (PhosphorIcon::TextItalic, None),
-			Format::Underline => (PhosphorIcon::TextUnderline, None),
-			Format::Strikethrough => (PhosphorIcon::TextStrikethrough, None),
-			Format::Spoiler => (PhosphorIcon::EyeSlash, Some(t!("format.spoiler"))),
-			Format::Quote => (PhosphorIcon::Quotes, Some(t!("format.quote"))),
-		};
+	let formats = [
+		(Format::Bold, PhosphorIcon::TextB),
+		(Format::Italic, PhosphorIcon::TextItalic),
+		(Format::Strikethrough, PhosphorIcon::TextStrikethrough),
+		(Format::Underline, PhosphorIcon::TextUnderline),
+		(Format::Link, PhosphorIcon::Link),
+		(Format::Quote, PhosphorIcon::Quotes),
+		(Format::CodeBlock, PhosphorIcon::CodeBlock),
+		(Format::Spoiler, PhosphorIcon::EyeSlash),
+	];
+	for (i, (format, icon)) in formats.into_iter().enumerate() {
 		let button = (ButtonBuilder::new())
 			.style(ButtonStyle::GhostMuted)
 			.size(ButtonSize::Small)
 			.icon_start(Some(icon))
-			.label(label.as_deref())
 			.build(ui, view.theme, wk!(i));
 		if button.l_clicked() {
 			view.act(Action::Format(format));
 		}
 		ui.add_child(row, button);
 	}
+	let menus = [
+		(Page::Lists, PhosphorIcon::ListBullets, None),
+		(Page::Headings, PhosphorIcon::TextH, None),
+		(Page::Others, PhosphorIcon::DotsThree, Some(t!("format.others"))),
+	];
+	for (i, (page, icon, label)) in menus.into_iter().enumerate() {
+		let button = (ButtonBuilder::new())
+			.style(ButtonStyle::GhostMuted)
+			.size(ButtonSize::Small)
+			.icon_start(Some(icon))
+			.label(label.as_deref())
+			.icon_end(Some(PhosphorIcon::CaretRight))
+			.build(ui, view.theme, wk!(i));
+		if button.l_clicked() {
+			view.act(Action::OpenMenu(Menu {
+				about: About::Formats,
+				page,
+				at: ui.mouse().pos,
+				sure: None,
+			}));
+		}
+		ui.add_child(row, button);
+	}
 	ui.add_child(footer, row);
+}
+
+/// The buttons that don't fit above the text field.
+pub fn format_menu(card: &Card, ui: &mut UiContext) {
+	let formats = match card.menu.page {
+		Page::Headings => vec![
+			(
+				Format::Heading(1),
+				PhosphorIcon::TextH,
+				t!("format.heading", level => 1),
+			),
+			(
+				Format::Heading(2),
+				PhosphorIcon::TextH,
+				t!("format.heading", level => 2),
+			),
+			(
+				Format::Heading(3),
+				PhosphorIcon::TextH,
+				t!("format.heading", level => 3),
+			),
+			(Format::Small, PhosphorIcon::TextAa, t!("format.small")),
+		],
+		Page::Lists => vec![
+			(Format::Bullets, PhosphorIcon::ListBullets, t!("format.bullets")),
+			(Format::Numbers, PhosphorIcon::ListNumbers, t!("format.numbers")),
+			(Format::Tasks, PhosphorIcon::ListChecks, t!("format.tasks")),
+		],
+		_ => vec![
+			(Format::Code, PhosphorIcon::Code, t!("format.code")),
+			(Format::Highlight, PhosphorIcon::Highlighter, t!("format.highlight")),
+			(Format::Table, PhosphorIcon::Table, t!("format.table")),
+			(Format::Math, PhosphorIcon::Function, t!("format.math")),
+			(Format::Diagram, PhosphorIcon::TreeStructure, t!("format.diagram")),
+			(Format::Footnote, PhosphorIcon::Asterisk, t!("format.footnote")),
+			(Format::Center, PhosphorIcon::TextAlignCenter, t!("format.center")),
+			(Format::Right, PhosphorIcon::TextAlignRight, t!("format.right")),
+			(Format::Rule, PhosphorIcon::Minus, t!("format.rule")),
+		],
+	};
+	for (i, (format, icon, label)) in formats.into_iter().enumerate() {
+		if card.item(ui, wk!(i), icon, &label) {
+			card.finish(Action::Format(format));
+		}
+	}
 }
 
 /// The files that the next message is going to have.
@@ -254,7 +374,7 @@ fn chosen_files(view: &View, ui: &mut UiContext, footer: WidgetId) {
 }
 
 /// Leave out the middle of long names, because the end says what kind of file it is.
-fn shorten(name: &str) -> String {
+pub fn shorten(name: &str) -> String {
 	const START: usize = 24;
 	const END: usize = 12;
 

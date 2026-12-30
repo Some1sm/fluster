@@ -55,11 +55,12 @@ use crate::{
 		new_nonce,
 		notifications::{Notification, NotificationAction, NotificationKind},
 		open_in_browser,
+		transfers::{Transfer, TransferCommand},
 		types::{Channel, Emoji, Id, Message, Overwrite, Quiet, Status, Update, channel_type, message_type},
 		upload::{MAX_FILES, Upload},
 	},
 	poke,
-	settings::{KeyAction, Settings, SoundEvent, SoundFile},
+	settings::{KeyAction, Settings, SoundEvent, SoundFile, Toolbar},
 	store::{Page, Pending, Store},
 	voice::{
 		CameraTest, Engine, Frames, KeySource, Programs, StreamId, TalkKey, VoiceCommand, VoiceEvent, list_devices,
@@ -72,7 +73,11 @@ mod channel_menu;
 mod composer;
 mod details;
 mod edit_channel;
+mod files;
+pub use files::{path_key, search_key as file_search_key};
 mod home;
+mod inbox;
+mod markup;
 mod members;
 pub use home::invite_key;
 mod menu;
@@ -85,8 +90,12 @@ pub use settings::{BotAction, Bots, Section, SettingsPage, zoom_in, zoom_out};
 mod person;
 mod share;
 mod sidebar;
+mod status;
+mod switcher;
+pub use switcher::switcher_key;
 mod threads;
 pub use threads::thread_key;
+mod viewer;
 mod voice;
 
 /// The server shows "is typing" for 10 seconds.
@@ -106,6 +115,13 @@ pub enum Connection {
 	Online,
 	Reconnecting,
 	Offline,
+}
+
+/// What can be next to a channel, apart from its messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+	Details,
+	Files,
 }
 
 #[derive(Debug)]
@@ -141,10 +157,25 @@ pub enum Action {
 	CloseEditor,
 	ChangeChannel(Id, ChannelChanges),
 	DeleteChannel(Id),
-	/// Go to a channel, and show what there is to know about it.
-	ShowDetails(Id),
-	ToggleDetails,
-	CloseDetails,
+	/// Go to a channel, and show something about it.
+	ShowSide(Id, Side),
+	ToggleSide(Side),
+	CloseSide,
+	/// Open a channel anywhere.
+	GoTo(Id),
+	/// Something that only the other thread has to do with.
+	Tell(Box<Command>),
+
+	Files(files::FilesAction),
+	Look(viewer::Source),
+	Viewer(viewer::ViewerAction),
+	Inbox(inbox::InboxAction),
+	/// Put a message aside for later, or forget it again.
+	Save(Id, Id, bool),
+	ToggleTransfers,
+	CloseSwitcher,
+	/// Another line is chosen, or something else was typed.
+	ChangeSwitcher(usize, String),
 	OpenUrl(String),
 	Toast(String),
 	AcceptInvite,
@@ -238,6 +269,8 @@ pub enum Action {
 	/// This message and what came after it.
 	MarkUnread(Id),
 	RevealSpoilers(Id),
+	/// Also the ones that aren't drawn on their own.
+	DrawDiagrams(Id),
 
 	/// These places of a member list are on the screen.
 	WatchMembers(Option<WatchedMembers>),
@@ -270,8 +303,6 @@ pub struct ChatState {
 	watched_members: Option<WatchedMembers>,
 	/// Whether files are above the window, that could be dropped.
 	pub is_dragging: bool,
-	/// Whether the buttons for bold text and so on are shown all the time.
-	show_formats: bool,
 	/// A key for one of them was pressed.
 	pub format: Option<Format>,
 	/// Base URLs of the server.
@@ -292,6 +323,7 @@ pub struct ChatState {
 	confirm_delete: Option<Id>,
 	confirm_sign_out: bool,
 	revealed: HashSet<Id>,
+	drawn_diagrams: HashSet<Id>,
 	toast: Option<(String, Instant)>,
 	last_typing: Option<Instant>,
 	/// Members that the gateway was already asked about.
@@ -340,8 +372,19 @@ pub struct ChatState {
 	pub editor: Option<edit_channel::Editor>,
 	/// Enter was pressed in the text field of one of them.
 	pub submit_menu: bool,
-	/// Whether there is something about the open channel next to it.
-	show_details: bool,
+	/// What is next to the open channel.
+	side: Option<Side>,
+	library: files::Library,
+	/// Whether the files of the open channel are on the screen, and the channel whose folder is in the text field.
+	is_files_shown: bool,
+	path_channel: Option<Id>,
+	viewer: Option<viewer::Viewer>,
+	/// Counts what was opened.
+	last_look: u64,
+	pub transfers: Vec<Transfer>,
+	show_transfers: bool,
+	inbox: inbox::Inbox,
+	pub switcher: Option<switcher::Switcher>,
 	/// When we last poked someone, and when we last heard someone's poke.
 	sent_pokes: HashMap<Id, Instant>,
 	heard_pokes: HashMap<Id, Instant>,
@@ -367,6 +410,7 @@ pub struct ChatState {
 	pub search_key: Option<WidgetKeyHash>,
 	pub thread_key: Option<WidgetKeyHash>,
 	pub submit_search: bool,
+	pub submit_path: bool,
 	pub cancel_search: bool,
 	pub submit: bool,
 	pub submit_invite: bool,
@@ -417,12 +461,17 @@ impl<'a> View<'a> {
 		(self.chat.channel != Some(parent.id) || !parent.is_forum()).then_some((threads, parent))
 	}
 
-	/// Only channels of communities have any.
-	fn shows_details(&self) -> bool {
-		self.chat.show_details
-			&& self.chat.search.is_none()
-			&& self.shown_threads().is_none()
-			&& (self.chat.channel.and_then(|id| self.store.channel(id))).is_some_and(|c| c.guild_id.is_some())
+	/// What is really next to the open channel. Something else can be in front of it.
+	fn shown_side(&self) -> Option<Side> {
+		let channel = self.chat.channel.and_then(|id| self.store.channel(id))?;
+		self.chat.side.filter(|side| {
+			let is_there = match side {
+				// Only channels of communities have any.
+				Side::Details => channel.guild_id.is_some(),
+				Side::Files => channel.has_messages(),
+			};
+			is_there && self.chat.search.is_none() && self.shown_threads().is_none()
+		})
 	}
 
 	fn names(&self) -> StoreNames<'a> {
@@ -449,6 +498,7 @@ pub fn chat(state: &mut SceneState, ui: &mut UiContext) -> WidgetReaction {
 	let mut composer = None;
 	let mut search_input = None;
 	let mut thread_input = None;
+	let mut is_files_shown = false;
 	let window_frame = (ui.build_widget(wk!()))
 		.color(view.theme.background_secondary)
 		.size_fill()
@@ -492,7 +542,7 @@ pub fn chat(state: &mut SceneState, ui: &mut UiContext) -> WidgetReaction {
 				Some(channel) => {
 					let header = messages::header(&view, ui, channel);
 					ui.add_child(main, header);
-					if let Some(strip) = voice::strip(&view, ui, channel) {
+					if let Some(strip) = voice::strip(&view, ui, channel).or_else(|| voice::elsewhere(&view, ui)) {
 						ui.add_child(main, strip);
 					}
 					let list = messages::message_list(&view, ui, channel);
@@ -517,10 +567,14 @@ pub fn chat(state: &mut SceneState, ui: &mut UiContext) -> WidgetReaction {
 			let panel = threads::panel(&view, ui, threads, parent);
 			ui.add_child(window_frame, panel);
 			thread_input = ui.widgets.get_id_from_key_hash(thread_key().hash());
-		} else if view.shows_details()
+		} else if let Some(side) = view.shown_side()
 			&& let Some(channel) = view.chat.channel.and_then(|id| view.store.channel(id))
 		{
-			let panel = details::panel(&view, ui, channel);
+			let panel = match side {
+				Side::Details => details::panel(&view, ui, channel),
+				Side::Files => files::panel(&view, ui, channel),
+			};
+			is_files_shown = side == Side::Files;
 			ui.add_child(window_frame, panel);
 		} else if let Some(channel) = view.chat.channel.and_then(|id| view.store.channel(id))
 			&& channel.is_voice()
@@ -541,7 +595,21 @@ pub fn chat(state: &mut SceneState, ui: &mut UiContext) -> WidgetReaction {
 	}
 
 	let root = ui.build_widget(wk!()).size_fill().build();
-	ui.add_child(root, window_frame);
+	let column = ui.build_widget(wk!()).size_fill().flex_col(0.0).build();
+	ui.add_child(column, window_frame);
+	if view.chat.settings.show_status_bar {
+		let bar = status::bar(&view, ui);
+		ui.add_child(column, bar);
+	}
+	ui.add_child(root, column);
+	if view.chat.show_transfers {
+		let list = status::transfers(&view, ui);
+		ui.add_child(root, list);
+	}
+	if view.chat.inbox.is_open {
+		let inbox = inbox::overlay(&view, ui);
+		ui.add_child(root, inbox);
+	}
 	if let Some(stream) = &view.chat.fullscreen {
 		let cover = voice::fullscreen(&view, ui, stream);
 		ui.add_child(root, cover);
@@ -559,6 +627,16 @@ pub fn chat(state: &mut SceneState, ui: &mut UiContext) -> WidgetReaction {
 		ui.add_child(root, dialog);
 	}
 
+	files::dialogs(&view, ui, root.id());
+	if let Some(viewer) = &view.chat.viewer {
+		let overlay = viewer::overlay(&view, ui, viewer);
+		ui.add_child(root, overlay);
+	}
+	if let Some(switcher) = &view.chat.switcher {
+		let overlay = switcher::overlay(&view, ui, switcher);
+		ui.add_child(root, overlay);
+	}
+
 	if let Some(menu) = &view.chat.menu {
 		let menu = menu::menu(&view, ui, menu);
 		ui.add_child(root, menu);
@@ -573,6 +651,7 @@ pub fn chat(state: &mut SceneState, ui: &mut UiContext) -> WidgetReaction {
 	chat.submit_setting = false;
 	chat.submit_menu = false;
 	chat.submit_search = false;
+	chat.submit_path = false;
 	chat.cancel_search = false;
 	chat.cancel = false;
 	chat.edit_last = false;
@@ -613,6 +692,24 @@ pub fn chat(state: &mut SceneState, ui: &mut UiContext) -> WidgetReaction {
 		set_text_input(ui, menu::menu_input_key(), "");
 		ui.focus_on(ui.widgets.get_id_from_key_hash(menu::menu_input_key().hash()));
 	}
+	chat.is_files_shown = is_files_shown;
+	if is_files_shown && chat.path_channel != chat.channel {
+		chat.path_channel = chat.channel;
+		chat.show_path();
+		ui.request_next_frame();
+	} else if !is_files_shown {
+		chat.path_channel = None;
+	} else {
+		chat.fill_path(ui);
+	}
+	chat.fill_file_dialog(ui);
+	if let Some(switcher) = &mut chat.switcher {
+		switcher.submit = false;
+		if std::mem::take(&mut switcher.is_new) {
+			set_text_input(ui, switcher_key(), "");
+			ui.focus_on(ui.widgets.get_id_from_key_hash(switcher_key().hash()));
+		}
+	}
 	if let Some(editor) = &mut chat.editor
 		&& std::mem::take(&mut editor.is_new)
 		&& let Some(channel) = store.channel(editor.channel)
@@ -642,7 +739,10 @@ pub fn chat(state: &mut SceneState, ui: &mut UiContext) -> WidgetReaction {
 	}
 	chat.load_what_is_shown(store, net);
 	for url in state.images.take_wanted() {
-		net.send(Command::FetchImage(url));
+		match viewer::is_page(&url) {
+			true => chat.draw_page(&url, net),
+			false => net.send(Command::FetchImage(url)),
+		}
 	}
 
 	root
@@ -838,7 +938,7 @@ impl ChatState {
 		let test = (self.settings_page.as_ref())
 			.and_then(|page| page.camera_test.as_ref())
 			.map(|test| &test.frames);
-		call.into_iter().chain(test).collect()
+		call.into_iter().chain(test).chain(self.viewer_frames()).collect()
 	}
 
 	pub fn change_settings(&mut self, settings: Settings) {
@@ -853,6 +953,12 @@ impl ChatState {
 		}
 		self.settings = settings;
 		self.are_settings_unsaved = true;
+	}
+
+	/// Tell the other thread how files should go back and forth.
+	pub fn send_transfer_settings(&self, net: &NetHandle) {
+		let settings = self.settings.transfers.clone();
+		net.send(Command::Transfer(TransferCommand::Settings(settings)));
 	}
 
 	/// What the next key is going to be for.
@@ -931,6 +1037,10 @@ impl ChatState {
 			KeyAction::Talk | KeyAction::Hush => return,
 			// Only the window knows what to do.
 			KeyAction::Window => return,
+			KeyAction::Switcher => {
+				self.toggle_switcher(ui);
+				return;
+			}
 			KeyAction::NextUnread | KeyAction::PreviousUnread => {
 				if let Some(channel) = self.next_unread(store, action == KeyAction::NextUnread) {
 					self.go_to(channel, store, net, ui);
@@ -944,6 +1054,31 @@ impl ChatState {
 			KeyAction::Leave => Action::LeaveCall,
 		};
 		self.act(action, store, net, ui);
+	}
+
+	pub fn toggle_switcher(&mut self, ui: &mut UiContext) {
+		let is_open = self.switcher.is_some();
+		if is_open {
+			ui.focus_on(None);
+		} else {
+			self.menu = None;
+		}
+		self.switcher = (!is_open).then(|| switcher::Switcher {
+			is_new: true,
+			..Default::default()
+		});
+		ui.request_next_frame();
+	}
+
+	/// Go up and down in the list of the switcher.
+	pub fn move_in_switcher(&mut self, is_down: bool) {
+		if let Some(switcher) = &mut self.switcher {
+			// The end of the list is only known where it's drawn.
+			switcher.chosen = match is_down {
+				true => switcher.chosen + 1,
+				false => switcher.chosen.saturating_sub(1),
+			};
+		}
 	}
 
 	/// The next channel with something new, from top to bottom and then from the start again.
@@ -1074,12 +1209,30 @@ impl ChatState {
 				&& self.settings.show_voice_chat
 				&& self.search.is_none()
 				&& self.threads.is_none()
-				&& !self.show_details)
+				&& self.side.is_none())
 	}
 
 	/// Whether there is a text field in front of the page.
 	pub fn has_menu_input(&self) -> bool {
-		self.editor.is_some() || self.menu.is_some_and(|menu| menu.page == menu::Page::Poke)
+		self.editor.is_some()
+			|| self.library.dialog.is_some()
+			|| self.menu.is_some_and(|menu| menu.page == menu::Page::Poke)
+	}
+
+	/// Whether there's a dialog about files. Escape closes it.
+	pub fn close_file_dialog(&mut self, net: &NetHandle) -> bool {
+		if self.library.dialog.take().is_some() {
+			return true;
+		}
+		let has_doubles = self.library.has_doubles();
+		if has_doubles {
+			self.skip_doubles(net);
+		}
+		has_doubles
+	}
+
+	pub fn has_viewer(&self) -> bool {
+		self.viewer.is_some()
 	}
 
 	/// Someone pokes us, unless it's an ordinary message or happens too often. Returns whether that was news enough.
@@ -1415,9 +1568,10 @@ impl ChatState {
 	}
 
 	/// The store is about to take in this update.
-	pub fn before_update(&mut self, update: &Update, net: &NetHandle) {
+	pub fn before_update(&mut self, update: &Update, store: &Store, net: &NetHandle) {
 		let effects = self.calls.on_update(update);
 		self.carry_out(effects, net);
+		self.update_files(update, store);
 
 		match update {
 			// It was read somewhere else.
@@ -1426,6 +1580,8 @@ impl ChatState {
 				self.connection = Connection::Online;
 				self.requested_members.clear();
 				self.watched_members = None;
+				self.library.forget();
+				self.forget_inbox();
 				// The new session doesn't know what the old one was subscribed to.
 				if let Some(guild) = self.guild {
 					net.send(Command::Subscribe(guild));
@@ -1542,6 +1698,7 @@ impl ChatState {
 		self.confirm_delete = None;
 		self.last_typing = None;
 		self.revealed.clear();
+		self.drawn_diagrams.clear();
 		self.generation += 1;
 		self.list.take();
 	}
@@ -1582,6 +1739,11 @@ impl ChatState {
 				parent: threads.parent,
 				before,
 			});
+		}
+
+		if store.is_ready {
+			self.load_files(store, net);
+			self.load_inbox(net);
 		}
 
 		let Some(channel) = self.channel else { return };
@@ -1725,21 +1887,50 @@ impl ChatState {
 			Action::CloseEditor => self.editor = None,
 			Action::ChangeChannel(channel, changes) => net.send(Command::ChangeChannel(channel, changes)),
 			Action::DeleteChannel(channel) => net.send(Command::DeleteChannel(channel)),
-			Action::ShowDetails(channel) => {
-				self.open_channel(channel, store, ui);
+			Action::ShowSide(channel, side) => {
+				self.go_to(channel, store, net, ui);
 				self.close_search(net);
 				self.threads = None;
-				self.show_details = true;
+				self.side = Some(side);
 			}
-			Action::ToggleDetails => {
+			Action::ToggleSide(side) => {
 				// Behind one of the others, they weren't visible.
-				let was_shown = self.show_details && self.search.is_none() && self.threads.is_none();
+				let was_shown = self.side == Some(side) && self.search.is_none() && self.threads.is_none();
 				self.close_search(net);
 				self.threads = None;
-				self.show_details = !was_shown;
+				self.side = (!was_shown).then_some(side);
 			}
-			Action::CloseDetails => {
-				self.show_details = false;
+			Action::GoTo(channel) => self.go_to(channel, store, net, ui),
+			Action::Tell(command) => net.send(*command),
+			Action::Files(action) => self.act_on_files(action, store, net, ui),
+			Action::Look(source) => {
+				// Or what is typed would go to something behind it.
+				ui.focus_on(None);
+				self.look(source, net);
+			}
+			Action::Viewer(action) => self.act_on_viewer(action, net, ui),
+			Action::Inbox(action) => {
+				if self.act_on_inbox(action) {
+					let channels = sidebar::all_channels(store).into_iter();
+					let unread = channels.filter(|channel| channel.has_messages() && store.is_unread(channel));
+					for channel in unread.map(|channel| channel.id).collect::<Vec<_>>() {
+						self.act(Action::MarkChannelRead(channel), store, net, ui);
+					}
+				}
+			}
+			Action::Save(channel, message, save) => net.send(Command::Save { channel, message, save }),
+			Action::ToggleTransfers => self.show_transfers = !self.show_transfers,
+			Action::CloseSwitcher => {
+				self.switcher = None;
+				ui.focus_on(None);
+			}
+			Action::ChangeSwitcher(chosen, typed) => {
+				if let Some(switcher) = &mut self.switcher {
+					(switcher.chosen, switcher.typed) = (chosen, typed);
+				}
+			}
+			Action::CloseSide => {
+				self.side = None;
 				if (self.channel.and_then(|id| store.channel(id))).is_some_and(Channel::is_voice) {
 					// The messages would be in the same place.
 					self.show_voice_chat(false, net);
@@ -1765,7 +1956,11 @@ impl ChatState {
 			Action::ChangeSettings(settings) => {
 				let is_new_camera = settings.camera != self.settings.camera;
 				let is_everywhere_new = settings.keys.everywhere != self.settings.keys.everywhere;
+				let are_transfers_new = settings.transfers != self.settings.transfers;
 				self.change_settings(*settings);
+				if are_transfers_new {
+					self.send_transfer_settings(net);
+				}
 				if is_everywhere_new {
 					self.listen_for_keys(net);
 				}
@@ -2118,6 +2313,10 @@ impl ChatState {
 				self.revealed.insert(message);
 				self.forget_size(message);
 			}
+			Action::DrawDiagrams(message) => {
+				self.drawn_diagrams.insert(message);
+				self.forget_size(message);
+			}
 
 			Action::WatchMembers(watched) => {
 				if let Some((guild, channel, ranges)) = watched.clone() {
@@ -2134,9 +2333,9 @@ impl ChatState {
 					.is_some_and(Channel::is_voice);
 				let is_hidden = self.search.is_some()
 					|| self.threads.is_some()
-					|| self.show_details
+					|| self.side.is_some()
 					|| (is_voice && settings.show_voice_chat);
-				self.show_details = false;
+				self.side = None;
 				if is_voice {
 					self.show_voice_chat(false, net);
 				}
@@ -2148,7 +2347,12 @@ impl ChatState {
 			}
 			Action::ToggleConnection => self.show_connection = !self.show_connection,
 			Action::ToggleFormats => {
-				self.show_formats = !self.show_formats;
+				let mut settings = self.settings.clone();
+				settings.writing.toolbar = match settings.writing.toolbar {
+					Toolbar::Always => Toolbar::Dynamic,
+					_ => Toolbar::Always,
+				};
+				self.change_settings(settings);
 				if let Some(key) = self.composer_key {
 					ui.focus_on(ui.widgets.get_id_from_key_hash(key));
 				}
@@ -2157,7 +2361,7 @@ impl ChatState {
 			Action::Submit => self.submit(store, net, ui),
 			Action::PickFiles => {
 				if let Some(channel) = self.channel {
-					net.send(Command::PickFiles(channel));
+					net.send(Command::PickFiles(channel, None));
 				}
 			}
 			Action::RemoveFile(index) => {
@@ -2219,7 +2423,7 @@ impl ChatState {
 		if show {
 			self.close_search(net);
 			self.threads = None;
-			self.show_details = false;
+			self.side = None;
 		}
 		let mut settings = self.settings.clone();
 		settings.show_voice_chat = show;

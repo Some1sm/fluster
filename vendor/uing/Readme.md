@@ -9,9 +9,11 @@ What is different:
   mouse fit to it. Before, it always had the size for a scale of 100 %.
 - Images that have their real size are drawn exactly on the pixels of the screen.
 - `UiContext::copy_to_clipboard` copies any text, not only what is selected.
-- `TextProps::spans` gives parts of a text another style: bold, italic, underlined, crossed out or monospaced.
+- `TextProps::spans` gives parts of a text another style: bold, italic, underlined, crossed out,
+  monospaced, or in another color.
 - Text inputs have actions for going to the start and the end of the line or of the text, and
   `UiContext::select_input_text` selects a part of one.
+- A click on a text that is gone right after it, like the one of a button that closes a dialog, doesn't select anything.
 - What gets the focus because of a click keeps it. Before, letting go of the mouse button took it away again.
 - The lists of what can have the focus and of selectable texts always end. Before, they could go in circles when things
   on the screen changed their order, and the program stopped answering until it had used up the memory.

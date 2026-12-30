@@ -78,7 +78,7 @@ use cursor_icon::CursorIcon;
 use frienderer::glam::Vec2;
 use frienderer::parley::PlainEditor;
 
-use frienderer::Color;
+use frienderer::{Color, TextBrush};
 
 mod context;
 mod layout;
@@ -201,7 +201,7 @@ pub enum TextInputAction {
 /// State of a text input.
 #[derive(Clone)]
 pub struct TextInputState {
-	pub editor: PlainEditor<()>,
+	pub editor: PlainEditor<TextBrush>,
 	pub color: Color,
 	pub multiline: bool,
 	pub italic: bool,
@@ -212,7 +212,7 @@ pub struct TextInputState {
 impl TextInputState {
 	/// Create a new text input state using these text properties.
 	fn new(text_props: &TextProps) -> Self {
-		let mut editor = PlainEditor::<()>::new(text_props.font_size);
+		let mut editor = PlainEditor::<TextBrush>::new(text_props.font_size);
 		editor.set_alignment(text_props.align);
 		editor.set_quantize(true);
 		let style_set = editor.edit_styles();

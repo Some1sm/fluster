@@ -33,6 +33,7 @@ use winit::window::CursorIcon;
 use super::{
 	Action, Connection, Section, View,
 	details::channel_icon,
+	inbox::InboxAction,
 	menu::About,
 	settings::{status_color, status_name},
 	voice,
@@ -86,6 +87,24 @@ pub fn guild_list(view: &View, ui: &mut UiContext) -> WidgetReaction {
 			view.act(Action::OpenGuild(None));
 		}
 		ui.add_child(list, home);
+		let is_open = view.chat.inbox.is_open;
+		let inbox = guild_button(view, ui, wk!(), is_open, false, 0, |ui, key| {
+			let theme = view.theme;
+			let icon = (ui.build_widget(wk!([key])))
+				.size_fixed(GUILD_ICON_SIZE, GUILD_ICON_SIZE)
+				.border_radius(Vec4::splat(RADIUS_XL))
+				.color(theme.background_tertiary)
+				.build();
+			let glyph = phosphor_icon(ui, wk!([key]), PhosphorIcon::Tray, 22.0, WHITE)
+				.center()
+				.build();
+			ui.add_child(icon, glyph);
+			icon
+		});
+		if inbox.l_clicked() {
+			view.act(Action::Inbox(InboxAction::Toggle));
+		}
+		ui.add_child(list, inbox);
 
 		for guild in &view.store.guilds {
 			let is_open = view.chat.guild == Some(guild.id);
@@ -165,7 +184,7 @@ fn guild_button(
 	button
 }
 
-fn mention_badge(view: &View, ui: &mut UiContext, key: WidgetKey, count: u32, on_icon: bool) -> WidgetReaction {
+pub fn mention_badge(view: &View, ui: &mut UiContext, key: WidgetKey, count: u32, on_icon: bool) -> WidgetReaction {
 	let badge = (ui.build_widget(key))
 		.size_wh(HUG_ROUND, fixed(18.0))
 		.pad_hv(SPACING_1_5, 0.0)
