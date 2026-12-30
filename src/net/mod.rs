@@ -41,19 +41,26 @@ use crate::{
 	bots::{Bot, Proof, ProofKind, Token},
 	poke,
 	session::{self, Session},
-	settings::KeyAction,
+	settings::{KeyAction, SoundEvent, SoundFile},
 	store::Page,
-	voice::{Devices, VoiceEvent},
+	voice::{Devices, VoiceEvent, sounds},
 };
 use api::{Api, ApiError, LoginOutcome, ResetError, SearchQuery, SearchResults};
-use desktop::{Desktop, DesktopKeys, ListenForKeys, Notification, NotificationAction};
+use desktop::{Choice, DesktopKeys, ListenForKeys};
 use gateway::{GatewayCommand, OwnVoiceState};
+use notifications::{Desktop, Notification, NotificationAction};
+use secrets::{SecretError, Secrets};
+use tray::{Tray, TrayAction, TrayState};
 use types::{Channel, Emoji, Id, Message, NotificationLevel, Overwrite, Quiet, Status, Update};
 
 pub mod altcha;
 pub mod api;
 pub mod desktop;
 pub mod gateway;
+pub mod instance;
+pub mod notifications;
+mod secrets;
+pub mod tray;
 pub mod types;
 pub mod upload;
 
@@ -191,6 +198,14 @@ pub enum Command {
 
 	/// Show the dialog that picks files to send to this channel.
 	PickFiles(Id),
+	/// The same for a file to play when this happens.
+	PickSound(SoundEvent),
+	/// What the icon in the tray shows. Nothing means that there is none.
+	Tray(Option<TrayState>),
+	/// Keep the token where the desktop keeps passwords, or in a file.
+	KeepLogin {
+		in_wallet: bool,
+	},
 	/// A picture that is going to be sent to this channel.
 	EncodeImage {
 		channel: Id,
@@ -299,6 +314,20 @@ pub enum Event {
 	Devices(Devices),
 	CameraTestFailed(String),
 	DesktopKeys(DesktopKeys),
+	/// Whether the person told the desktop that they don't want to be disturbed.
+	DesktopQuiet(bool),
+	/// Whether there's a tray, and our icon is in it.
+	TrayReady(bool),
+	/// A click on the icon, and what lets the window come to the front.
+	Tray(TrayAction, Option<String>),
+	/// Someone started Fluster again.
+	ShowWindow(Option<String>),
+	SoundPicked(SoundEvent, Result<SoundFile, String>),
+	/// Where the token is now, and what went wrong if it should be somewhere else.
+	LoginPlace {
+		in_wallet: bool,
+		error: Option<String>,
+	},
 	Bots(BotAnswer),
 
 	Resumed,
@@ -340,7 +369,11 @@ pub enum Event {
 	},
 	NotificationUsed {
 		channel: Id,
+		/// The one that it was about.
+		message: Option<Id>,
 		action: NotificationAction,
+		/// Lets the window come to the front.
+		token: Option<String>,
 	},
 	/// Something about a call. The number says which connection it comes from.
 	Voice(u64, VoiceEvent),
@@ -390,7 +423,7 @@ pub struct Image {
 pub struct Events {
 	sender: mpsc::Sender<Event>,
 	/// These don't wait for the window to be drawn, because that can take a while when nobody sees it.
-	presses: mpsc::Sender<KeyAction>,
+	presses: mpsc::Sender<(KeyAction, Option<String>)>,
 	wake: Arc<dyn Fn() + Send + Sync>,
 	/// The network thread has to act on some of them itself.
 	expired: UnboundedSender<()>,
@@ -402,9 +435,10 @@ impl Events {
 		(self.wake)();
 	}
 
-	/// A key was pressed while another window had the keyboard.
-	pub fn press(&self, action: KeyAction) {
-		if self.presses.send(action).is_ok() {
+	/// A key was pressed while another window had the keyboard. The desktop can also say that our window may come to
+	/// the front because of it.
+	pub fn press(&self, action: KeyAction, token: Option<String>) {
+		if self.presses.send((action, token)).is_ok() {
 			(self.wake)();
 		}
 	}
@@ -423,7 +457,7 @@ impl Events {
 pub struct NetHandle {
 	commands: UnboundedSender<Command>,
 	events: mpsc::Receiver<Event>,
-	presses: mpsc::Receiver<KeyAction>,
+	presses: mpsc::Receiver<(KeyAction, Option<String>)>,
 	event_sender: Events,
 }
 
@@ -436,7 +470,7 @@ impl NetHandle {
 		self.events.try_recv().ok()
 	}
 
-	pub fn next_press(&self) -> Option<KeyAction> {
+	pub fn next_press(&self) -> Option<(KeyAction, Option<String>)> {
 		self.presses.try_recv().ok()
 	}
 
@@ -486,6 +520,15 @@ pub fn spawn(window: String, wake: impl Fn() + Send + Sync + 'static) -> NetHand
 /// What login tasks report back.
 enum LoginStep {
 	Done(Arc<Api>, String),
+	/// The same with the token from the last time.
+	Restored(Arc<Api>, String),
+	/// The token was put where the desktop keeps passwords.
+	Kept {
+		token: String,
+		result: Result<(), SecretError>,
+		/// Someone asked for it, and wants to know if it didn't work.
+		is_asked: bool,
+	},
 	Totp {
 		api: Arc<Api>,
 		server: String,
@@ -508,6 +551,7 @@ struct Net {
 	/// What the desktop calls our window.
 	window: String,
 	desktop: Desktop,
+	tray: Option<Tray>,
 	/// The task that watches the keys for other windows, and the way to change them.
 	key_task: Option<(JoinHandle<()>, UnboundedSender<()>)>,
 }
@@ -529,10 +573,12 @@ async fn run(
 	let (login_sender, mut login_steps) = unbounded_channel();
 	let (fetched_sender, mut fetched) = unbounded_channel::<String>();
 
+	let http = Api::new_http_client().expect("cannot start the HTTP client");
 	let mut net = Net {
-		http: Api::new_http_client().expect("cannot start the HTTP client"),
+		desktop: Desktop::new(http.clone(), events.clone()),
+		http,
 		window,
-		desktop: Desktop::new(events.clone()),
+		tray: None,
 		key_task: None,
 		events,
 		session: session::load(),
@@ -543,6 +589,9 @@ async fn run(
 		fetching: HashSet::new(),
 	};
 
+	// It has to stay around, or nobody finds us anymore.
+	let _instance = (instance::be_found(net.events.clone()).await)
+		.inspect_err(|e| tracing::info!("Other programs can't find Fluster: {e}"));
 	net.restore_session();
 
 	loop {
@@ -563,16 +612,27 @@ async fn run(
 
 impl Net {
 	fn restore_session(&mut self) {
-		let Some(token) = self.session.token.clone() else {
+		let token = self.session.token.clone();
+		if token.is_none() && !self.session.in_wallet {
 			self.events.send(Event::SignedOut { error: None });
 			return;
-		};
+		}
 
 		self.events.send(Event::SigningIn);
 		let server = self.session.server.clone();
 		let (http, events) = (self.http.clone(), self.events.clone());
 		let steps = self.login_steps.clone();
 		self.start_login(async move {
+			let token = match token {
+				Some(token) => token,
+				None => match token_from_wallet(&server).await {
+					Ok(token) => token,
+					Err(e) => {
+						let error = Some(t!("login.no_wallet", error => e).into_owned());
+						return events.send(Event::SignedOut { error });
+					}
+				},
+			};
 			let mut wait = 2;
 			// A network that isn't up yet, like right after a boot, is no reason to forget who we are.
 			let api = loop {
@@ -588,7 +648,7 @@ impl Net {
 					}
 				}
 			};
-			let _ = steps.send(LoginStep::Done(api.with_token(token), server));
+			let _ = steps.send(LoginStep::Restored(api.with_token(token), server));
 		});
 	}
 
@@ -606,21 +666,82 @@ impl Net {
 	/// Forget the token, here and on disk. The server's address stays for the next time.
 	fn go_offline(&mut self) {
 		self.online = None;
+		if self.session.in_wallet {
+			self.empty_wallet();
+		}
+		self.session.in_wallet = false;
 		self.session.token = None;
 		session::save(&self.session);
 	}
 
+	/// Put the token where the desktop keeps passwords. If it may not ask, this only works while that is open.
+	fn fill_wallet(&self, may_ask: bool) {
+		let (server, steps) = (self.session.server.clone(), self.login_steps.clone());
+		let Some(token) = self.session.token.clone() else {
+			return;
+		};
+		tokio::spawn(async move {
+			let result = async { Secrets::open(may_ask).await?.store(&server, &token).await }.await;
+			let _ = steps.send(LoginStep::Kept {
+				token,
+				result,
+				is_asked: may_ask,
+			});
+		});
+	}
+
+	fn empty_wallet(&self) {
+		let server = self.session.server.clone();
+		tokio::spawn(async move {
+			let result = async { Secrets::open(false).await?.delete(&server).await }.await;
+			if let Err(e) = result {
+				tracing::warn!("The old login is still in the password store: {e}");
+			}
+		});
+	}
+
+	fn tell_login_place(&self, error: Option<String>) {
+		self.events.send(Event::LoginPlace {
+			in_wallet: self.session.in_wallet,
+			error,
+		});
+	}
+
 	fn on_login_step(&mut self, step: LoginStep) {
+		let is_restored = matches!(step, LoginStep::Restored(..));
 		match step {
+			LoginStep::Kept {
+				token,
+				result,
+				is_asked,
+			} => {
+				let error = match result {
+					// Someone could have signed out in the meantime.
+					Ok(()) if self.session.token.as_ref() == Some(&token) => {
+						self.session.in_wallet = true;
+						session::save(&self.session);
+						None
+					}
+					Ok(()) => return self.empty_wallet(),
+					Err(e) if is_asked => Some(t!("login.no_wallet", error => e).into_owned()),
+					Err(e) => {
+						tracing::info!("The login stays in a file, because there's no open password store: {e}");
+						None
+					}
+				};
+				self.tell_login_place(error);
+			}
 			LoginStep::Totp { api, server, ticket } => {
 				self.totp = Some((api, server, ticket));
 				self.events.send(Event::LoginNeedsTotp { error: None });
 			}
-			LoginStep::Done(api, server) => {
+			LoginStep::Done(api, server) | LoginStep::Restored(api, server) => {
 				self.totp = None;
 				let session = Session {
 					server,
 					token: Some(api.token().to_owned()),
+					in_wallet: is_restored && self.session.in_wallet,
+					prefers_file: self.session.prefers_file,
 				};
 				if session != self.session {
 					self.session = session;
@@ -632,6 +753,11 @@ impl Net {
 					webapp: api.discovery.endpoints.webapp.trim_end_matches('/').to_owned(),
 					max_file_size: api.discovery.max_file_size(),
 				});
+
+				self.tell_login_place(None);
+				if !self.session.in_wallet && !self.session.prefers_file {
+					self.fill_wallet(false);
+				}
 
 				let (gateway, commands) = unbounded_channel();
 				tokio::spawn(gateway::run(Arc::clone(&api), commands, self.events.clone()));
@@ -752,13 +878,25 @@ impl Net {
 				}
 			}
 
-			Command::Notify(notification) => {
-				let desktop = self.desktop.clone();
-				tokio::spawn(async move { desktop.notify(notification).await });
+			Command::Notify(notification) => self.desktop.notify(notification),
+			Command::CloseNotification(channel) => self.desktop.close(channel),
+			Command::Tray(None) => self.tray = None,
+			Command::Tray(Some(state)) => match &self.tray {
+				Some(tray) => tray.change(state),
+				None => self.tray = Some(Tray::new(state, events)),
+			},
+			Command::KeepLogin { in_wallet: true } => {
+				self.session.prefers_file = false;
+				self.fill_wallet(true);
 			}
-			Command::CloseNotification(channel) => {
-				let desktop = self.desktop.clone();
-				tokio::spawn(async move { desktop.close(channel).await });
+			Command::KeepLogin { in_wallet: false } => {
+				let was_in_wallet = std::mem::take(&mut self.session.in_wallet);
+				self.session.prefers_file = true;
+				session::save(&self.session);
+				if was_in_wallet {
+					self.empty_wallet();
+				}
+				self.tell_login_place(None);
 			}
 			Command::ListenForKeys(wanted) => {
 				if let Some((task, _)) = self.key_task.take() {
@@ -780,10 +918,24 @@ impl Net {
 				let window = self.window.clone();
 				tokio::spawn(async move {
 					let title = t!("chat.pick_files");
-					match desktop::pick_files(&window, &title).await {
+					match desktop::pick_files(&window, &title, Choice::Files).await {
 						Ok(paths) => add_files(channel, &paths, &events),
 						Err(e) => events.send(Event::Error(format!("Could not open the file dialog: {e}"))),
 					}
+				});
+			}
+			Command::PickSound(event) => {
+				let window = self.window.clone();
+				tokio::spawn(async move {
+					let title = t!("sounds.pick");
+					let paths = match desktop::pick_files(&window, &title, Choice::Sound).await {
+						Ok(paths) => paths,
+						Err(e) => return events.send(Event::Error(format!("Could not open the file dialog: {e}"))),
+					};
+					let Some(path) = paths.into_iter().next() else { return };
+					let adopted = tokio::task::spawn_blocking(move || sounds::adopt(event, &path)).await;
+					let result = adopted.unwrap_or_else(|e| Err(e.to_string()));
+					events.send(Event::SoundPicked(event, result));
 				});
 			}
 			Command::EncodeImage { channel, image } => drop(tokio::task::spawn_blocking(move || {
@@ -1180,6 +1332,23 @@ fn format_code(code: &str) -> String {
 	match code.len() {
 		8 if code.is_ascii() => format!("{}-{}", &code[..4], &code[4..]),
 		_ => code.to_owned(),
+	}
+}
+
+/// Right after logging in, it can take a while until the desktop has its password store.
+async fn token_from_wallet(server: &str) -> Result<String, SecretError> {
+	const TRIES: u32 = 15;
+	let mut tries = 0;
+	loop {
+		let result = async { Secrets::open(true).await?.load(server).await }.await;
+		tries += 1;
+		match result {
+			Err(SecretError::Bus(e)) if tries < TRIES => {
+				tracing::info!("There's no password store yet: {e}");
+				sleep(Duration::from_secs(2)).await;
+			}
+			result => return result,
+		}
 	}
 }
 

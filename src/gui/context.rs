@@ -21,7 +21,10 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use super::keys;
+use super::{
+	keys,
+	presence::{Presence, Visibility, WindowRequest},
+};
 use dioxus_devtools::subsecond;
 use uing::glam::{UVec2, Vec2, uvec2, vec2};
 use uing::windowing::{ImeEvent, Modifiers, MouseButton, TouchPhase, UingApp};
@@ -46,9 +49,12 @@ pub trait Scene: UingApp<KeyEvent> {
 	/// The keyboard goes to this window from now on, or to another one.
 	fn on_focus(&mut self, is_focused: bool);
 	/// Someone used the proxy. Unlike drawing, this also happens while nobody can see the window.
-	fn on_wake(&mut self);
-	/// The last chance to do something.
-	fn on_close(&mut self);
+	fn on_wake(&mut self, renderer: &mut Renderer);
+	/// Someone wants to close the window. Returns whether that's the end, and then this is the last chance to do
+	/// something.
+	fn on_close(&mut self) -> bool;
+	/// What should happen to the window.
+	fn take_request(&mut self) -> Option<WindowRequest>;
 }
 
 pub struct WinitUingAppState {
@@ -61,9 +67,30 @@ pub struct WinitUingAppState {
 	cursor: Vec2,
 	renderer: Renderer,
 	uing_app: Box<dyn Scene>,
+	presence: Presence,
+	visibility: Visibility,
 }
 
 impl WinitUingAppState {
+	/// Hidden windows aren't drawn. If something asked for it anyway, it would look like the desktop did.
+	fn request_redraw(&self) {
+		if self.visibility.is_shown() {
+			self.window.request_redraw();
+		}
+	}
+
+	/// Do what the interface wants to happen to the window. Returns whether the program goes on.
+	fn carry_out(&mut self) -> bool {
+		while let Some(request) = self.uing_app.take_request() {
+			match request {
+				WindowRequest::Show(token) => self.presence.show(token),
+				WindowRequest::Hide => self.presence.hide(),
+				WindowRequest::Quit => return false,
+			}
+		}
+		true
+	}
+
 	/// Use the scale that the desktop and the person want.
 	fn update_scale(&mut self, viewport: UVec2) {
 		let scale_factor = self.window_scale * self.uing_app.zoom();
@@ -73,12 +100,12 @@ impl WinitUingAppState {
 			(self.renderer).resize(viewport.x as i32, viewport.y as i32, scale_factor);
 			// The mouse is still at the same pixel, but that's another place now.
 			self.uing_app.on_cursor_moved(self.cursor / scale_factor);
-			self.window.request_redraw();
+			self.request_redraw();
 		}
 	}
 }
 
-type MakeScene = fn(Arc<Window>, EventLoopProxy<()>, f32, Vec2) -> Box<dyn Scene>;
+type MakeScene = fn(Arc<Window>, EventLoopProxy<()>, Visibility, f32, Vec2) -> Box<dyn Scene>;
 
 pub struct FlusterApp {
 	win_attribs: WindowAttributes,
@@ -91,12 +118,20 @@ pub struct FlusterApp {
 	waiting_buttons: VecDeque<(bool, MouseButton)>,
 	had_button_this_frame: bool,
 	make_uing_app: MakeScene,
+	/// Whether there's a window at the start.
+	visibility: Visibility,
 
 	viewport: UVec2,
 }
 
 impl FlusterApp {
-	pub fn new(win_attribs: WindowAttributes, proxy: EventLoopProxy<()>, make_scene: MakeScene) -> Self {
+	pub fn new(
+		win_attribs: WindowAttributes,
+		proxy: EventLoopProxy<()>,
+		make_scene: MakeScene,
+		is_hidden: bool,
+	) -> Self {
+		let win_attribs = win_attribs.with_visible(!is_hidden);
 		let graphics_context = GraphicsContext::new(&win_attribs);
 
 		Self {
@@ -108,6 +143,7 @@ impl FlusterApp {
 			waiting_buttons: VecDeque::new(),
 			had_button_this_frame: false,
 			make_uing_app: make_scene,
+			visibility: Visibility::new(!is_hidden),
 
 			viewport: UVec2::default(),
 		}
@@ -125,10 +161,12 @@ impl ApplicationHandler for FlusterApp {
 			}
 		};
 
-		let hr_window = Arc::clone(&window);
+		let (hr_window, visibility) = (Arc::clone(&window), self.visibility.clone());
 		subsecond::register_handler(Arc::new(move || {
 			request_hot_reload_patch();
-			hr_window.request_redraw();
+			if visibility.is_shown() {
+				hr_window.request_redraw();
+			}
 		}));
 
 		let win_size = window.inner_size();
@@ -138,13 +176,14 @@ impl ApplicationHandler for FlusterApp {
 		let scene = (self.make_uing_app)(
 			Arc::clone(&window),
 			self.proxy.clone(),
+			self.visibility.clone(),
 			scale_factor,
 			self.viewport.as_vec2(),
 		);
 
-		window.request_redraw();
-
 		let mut state = WinitUingAppState {
+			presence: Presence::new(&window, self.visibility.clone()),
+			visibility: self.visibility.clone(),
 			window,
 			window_scale: scale_factor,
 			scale_factor,
@@ -153,12 +192,16 @@ impl ApplicationHandler for FlusterApp {
 			uing_app: scene,
 		};
 		state.update_scale(self.viewport);
+		state.request_redraw();
 		self.state = Some(state);
 	}
 
-	fn user_event(&mut self, _event_loop: &ActiveEventLoop, (): ()) {
+	fn user_event(&mut self, event_loop: &ActiveEventLoop, (): ()) {
 		if let Some(state) = self.state.as_mut() {
-			state.uing_app.on_wake();
+			state.uing_app.on_wake(&mut state.renderer);
+			if !state.carry_out() {
+				event_loop.exit();
+			}
 		}
 	}
 
@@ -173,14 +216,14 @@ impl ApplicationHandler for FlusterApp {
 				self.graphics_context.resize(size);
 				self.viewport = UVec2::new(size.width, size.height);
 				if let Some(state) = self.state.as_mut() {
-					state.window.request_redraw();
+					state.request_redraw();
 					(state.renderer).resize(self.viewport.x as i32, self.viewport.y as i32, state.scale_factor);
 				}
 			}
 
 			WindowEvent::CursorMoved { position, .. } => {
 				if let Some(state) = self.state.as_mut() {
-					state.window.request_redraw();
+					state.request_redraw();
 					state.cursor = vec2(position.x as f32, position.y as f32);
 					(state.uing_app).on_cursor_moved(state.cursor / state.scale_factor);
 				}
@@ -188,7 +231,7 @@ impl ApplicationHandler for FlusterApp {
 
 			WindowEvent::MouseWheel { delta, phase, .. } => {
 				if let Some(s) = self.state.as_mut() {
-					s.window.request_redraw();
+					s.request_redraw();
 
 					let delta = match delta {
 						MouseScrollDelta::LineDelta(x, y) => vec2(x, y) * 64.0,
@@ -208,7 +251,7 @@ impl ApplicationHandler for FlusterApp {
 
 			WindowEvent::MouseInput { state, button, .. } => {
 				if let Some(s) = self.state.as_mut() {
-					s.window.request_redraw();
+					s.request_redraw();
 
 					let button = match button {
 						winit::event::MouseButton::Left => MouseButton::Left,
@@ -239,28 +282,27 @@ impl ApplicationHandler for FlusterApp {
 
 			WindowEvent::Focused(is_focused) => {
 				if let Some(state) = self.state.as_mut() {
-					state.window.request_redraw();
+					state.request_redraw();
 					state.uing_app.on_focus(is_focused);
 				}
 			}
 
 			WindowEvent::CloseRequested => {
-				if let Some(state) = self.state.as_mut() {
-					state.uing_app.on_close();
+				if self.state.as_mut().is_none_or(|state| state.uing_app.on_close()) {
+					event_loop.exit();
 				}
-				event_loop.exit();
 			}
 
 			WindowEvent::HoveredFile(_) | WindowEvent::HoveredFileCancelled => {
 				if let Some(state) = self.state.as_mut() {
-					state.window.request_redraw();
+					state.request_redraw();
 					(state.uing_app).on_dragged_file(matches!(event, WindowEvent::HoveredFile(_)));
 				}
 			}
 
 			WindowEvent::DroppedFile(path) => {
 				if let Some(state) = self.state.as_mut() {
-					state.window.request_redraw();
+					state.request_redraw();
 					state.uing_app.on_dropped_file(path);
 				}
 			}
@@ -274,14 +316,14 @@ impl ApplicationHandler for FlusterApp {
 				};
 
 				if let Some(state) = self.state.as_mut() {
-					state.window.request_redraw();
+					state.request_redraw();
 					state.uing_app.on_ime(&ime);
 				}
 			}
 
 			WindowEvent::ModifiersChanged(modifiers) => {
 				if let Some(state) = self.state.as_mut() {
-					state.window.request_redraw();
+					state.request_redraw();
 
 					let modifiers = modifiers.state();
 					state.uing_app.on_modifiers_changed(Modifiers {
@@ -305,13 +347,15 @@ impl ApplicationHandler for FlusterApp {
 				event: ref key_event, ..
 			} => {
 				if let Some(state) = self.state.as_mut() {
-					state.window.request_redraw();
+					state.request_redraw();
 					state.uing_app.on_key_input(key_event);
 				}
 			}
 
 			WindowEvent::RedrawRequested => {
-				if let Some(state) = self.state.as_mut() {
+				if let Some(state) = self.state.as_mut()
+					&& state.presence.on_redraw()
+				{
 					handle_hot_reload_patch_request(|| {
 						state.uing_app.ui_mut().request_widget_tree_reset();
 						state.uing_app.ui_mut().request_next_frame();
@@ -324,21 +368,27 @@ impl ApplicationHandler for FlusterApp {
 					(state.uing_app).on_redraw(&mut state.renderer, viewport, scale_factor);
 
 					self.graphics_context.swap_buffers();
+					state.presence.after_redraw();
 
 					self.had_button_this_frame = false;
 					if let Some((is_pressed, button)) = self.waiting_buttons.pop_front() {
 						self.had_button_this_frame = true;
 						state.uing_app.on_mouse_button(is_pressed, button);
-						state.window.request_redraw();
+						state.request_redraw();
 					}
 
 					if state.uing_app.ui_mut().next_frame_requested() {
-						state.window.request_redraw();
+						state.request_redraw();
 					}
 				}
 			}
 
 			_ => {}
 		};
+		if let Some(state) = self.state.as_mut()
+			&& !state.carry_out()
+		{
+			event_loop.exit();
+		}
 	}
 }

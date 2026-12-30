@@ -17,7 +17,11 @@
  * along with Fluster. If not, see <https://www.gnu.org/licenses/>.
  */
 
-use std::{path::PathBuf, sync::Arc};
+use std::{
+	path::PathBuf,
+	sync::Arc,
+	time::{Duration, Instant},
+};
 
 use dioxus_devtools::subsecond;
 use uing::{
@@ -30,7 +34,7 @@ use winit::{
 	event::{ElementState, KeyEvent},
 	event_loop::EventLoopProxy,
 	keyboard::{Key, NamedKey},
-	window::{Fullscreen, UserAttentionType, Window},
+	window::{Fullscreen, Window},
 };
 
 use crate::{
@@ -45,13 +49,19 @@ use crate::{
 		videos::Videos,
 		window_name::WindowName,
 	},
-	net::{self, Event, NetHandle},
+	net::{
+		self, Event, NetHandle,
+		notifications::NotificationAction,
+		tray::{TrayAction, TrayState},
+	},
 	session,
 	settings::{KeyAction, Settings},
 	store::{Page, Store},
 	voice::{KeySource, Programs},
 };
 pub use context::*;
+pub use presence::Visibility;
+use presence::WindowRequest;
 
 mod context;
 #[cfg(target_os = "linux")]
@@ -59,6 +69,7 @@ mod file_drop;
 mod format;
 mod images;
 mod keys;
+mod presence;
 mod text;
 mod theme;
 mod videos;
@@ -93,6 +104,9 @@ enum PageId {
 /// frames until everything is where it belongs.
 const SETTLE_FRAMES: u8 = 3;
 
+/// After logging in, it can take a while until the desktop has a tray.
+const TRAY_PATIENCE: Duration = Duration::from_secs(20);
+
 static FLUSTER_LOGO_128_PNG: &[u8] = include_bytes!("../assets/images/fluster-logo-nocircle-128x128.png");
 
 struct SceneState {
@@ -105,6 +119,17 @@ struct SceneState {
 	lone_modifier: Option<String>,
 	is_fullscreen: bool,
 	is_mouse_hidden: bool,
+	visibility: Visibility,
+	request: Option<WindowRequest>,
+	start: Instant,
+	/// What the icon in the tray shows. There's none without this.
+	tray: Option<TrayState>,
+	is_tray_ready: bool,
+	had_tray: bool,
+	/// The person told the desktop that they don't want to be disturbed.
+	is_desktop_quiet: bool,
+	/// The first time that we're online is the start of everything, and later ones are not.
+	was_online: bool,
 	viewport: Vec2,
 	theme: Theme,
 
@@ -125,16 +150,24 @@ pub struct MainScene {
 }
 
 impl MainScene {
-	pub fn new(window: Arc<Window>, wake: EventLoopProxy<()>, scale_factor: f32, viewport: Vec2) -> Self {
+	pub fn new(
+		window: Arc<Window>,
+		wake: EventLoopProxy<()>,
+		visibility: Visibility,
+		scale_factor: f32,
+		viewport: Vec2,
+	) -> Self {
 		rust_i18n::set_locale("en");
 
 		let theme = theme_dark();
 
 		let window_name = WindowName::new(&window);
 		let net = net::spawn(window_name.as_str().to_owned(), {
-			let window = Arc::clone(&window);
+			let (window, visibility) = (Arc::clone(&window), visibility.clone());
 			move || {
-				window.request_redraw();
+				if visibility.is_shown() {
+					window.request_redraw();
+				}
 				let _ = wake.send_event(());
 			}
 		});
@@ -179,6 +212,14 @@ impl MainScene {
 				lone_modifier: None,
 				is_fullscreen: false,
 				is_mouse_hidden: false,
+				visibility,
+				request: None,
+				start: Instant::now(),
+				tray: None,
+				is_tray_ready: false,
+				had_tray: false,
+				is_desktop_quiet: false,
+				was_online: false,
 				viewport,
 				theme,
 				logo_128: None,
@@ -217,6 +258,7 @@ impl MainScene {
 			PageId::Chat => pages::chat::chat(state, ui),
 		};
 		state.update_window();
+		state.update_tray();
 		page
 	}
 }
@@ -238,18 +280,42 @@ impl Scene for MainScene {
 		if !is_focused {
 			// Nobody will tell us when it's released.
 			self.state.chat.talk_key.press(KeySource::Window, false);
+			self.state.chat.hush_key.press(KeySource::Window, false);
 			self.state.lone_modifier = None;
 		}
 	}
 
-	fn on_wake(&mut self) {
-		while let Some(action) = self.state.net.next_press() {
-			self.state.use_key(action, KeySource::Desktop, &mut self.ui);
+	fn on_wake(&mut self, renderer: &mut Renderer) {
+		let (state, ui) = (&mut self.state, &mut self.ui);
+		while let Some((action, token)) = state.net.next_press() {
+			state.use_key(action, KeySource::Desktop, token, ui);
+		}
+		// Otherwise, that happens when the window is drawn.
+		if !state.visibility.is_shown() {
+			while let Some(event) = state.net.next_event() {
+				state.on_event(event, ui, renderer);
+			}
+			state.chat.tidy_up();
+			state.chat.save_settings();
+			state.update_tray();
+			state.show_if_needed();
 		}
 	}
 
-	fn on_close(&mut self) {
-		self.state.chat.quit(&self.state.store, &self.state.net);
+	fn on_close(&mut self) -> bool {
+		let state = &mut self.state;
+		let start = &state.chat.settings.start;
+		if state.page_id == PageId::Chat && state.is_tray_ready && start.tray && start.close_to_tray {
+			state.chat.explain_tray(&state.net);
+			state.hide();
+			return false;
+		}
+		state.chat.quit(&state.store, &state.net);
+		true
+	}
+
+	fn take_request(&mut self) -> Option<WindowRequest> {
+		self.state.request.take()
 	}
 }
 
@@ -485,7 +551,7 @@ impl SceneState {
 
 		if let Some(action) = self.chat.choosing_key() {
 			let chosen = match action {
-				KeyAction::Talk => (is_pressed && !is_repeat).then_some(name),
+				_ if action.is_held() => (is_pressed && !is_repeat).then_some(name),
 				_ => is_used.then_some(&*full_name),
 			};
 			if let Some(name) = chosen {
@@ -495,20 +561,24 @@ impl SceneState {
 			return is_pressed;
 		}
 
-		let toggles = KeyAction::ALL.into_iter().filter(|action| *action != KeyAction::Talk);
+		let toggles = KeyAction::ALL.into_iter().filter(|action| !action.is_held());
 		// If the desktop has a key for it, that's the only one.
 		let toggles = toggles.filter(|action| self.chat.desktop_key_name(*action).is_none());
 		let mut toggles = toggles.filter(|action| self.chat.settings.key(*action) == Some(&full_name));
 		if let Some(action) = toggles.next()
-			&& self.chat.calls.current.is_some()
+			&& (self.chat.calls.current.is_some() || !action.is_for_calls())
 			&& !is_writing
 		{
 			if is_used {
-				self.use_key(action, KeySource::Window, ui);
+				self.use_key(action, KeySource::Window, None, ui);
 			}
 			return true;
 		}
 
+		if self.chat.settings.key(KeyAction::Hush) == Some(name) && self.chat.calls.current.is_some() {
+			(self.chat.hush_key).press(KeySource::Window, is_pressed && !is_writing);
+			return !is_writing;
+		}
 		let sound = &self.chat.settings.sound;
 		if !sound.push_to_talk || sound.talk_key.as_deref() != Some(name) {
 			return false;
@@ -518,13 +588,88 @@ impl SceneState {
 		!is_writing
 	}
 
-	/// Do what a key is for. If there is no call, it's for nothing.
-	fn use_key(&mut self, action: KeyAction, source: KeySource, ui: &mut UiContext) {
+	/// Do what a key is for. Most of them are for nothing if there is no call.
+	fn use_key(&mut self, action: KeyAction, source: KeySource, token: Option<String>, ui: &mut UiContext) {
 		if self.page_id == PageId::Chat {
-			(self.chat).use_key(action, source, &mut self.store, &self.net, ui);
+			let is_new = (self.chat).use_key(action, source, &mut self.store, &self.net, ui);
+			if is_new && action == KeyAction::Window {
+				self.toggle_window(token);
+			}
 			self.settle_frames = SETTLE_FRAMES;
-			self.window.request_redraw();
+			if self.visibility.is_shown() {
+				self.window.request_redraw();
+			}
 		}
+	}
+
+	fn hide(&mut self) {
+		self.chat.fullscreen = None;
+		self.chat.save_settings();
+		self.request = Some(WindowRequest::Hide);
+	}
+
+	/// Hide the window if someone looks at it, and bring it to the front otherwise.
+	fn toggle_window(&mut self, token: Option<String>) {
+		let is_in_front = self.visibility.is_shown() && self.window.has_focus();
+		if !is_in_front {
+			self.request = Some(WindowRequest::Show(token));
+		} else if self.is_tray_ready {
+			self.hide();
+		} else {
+			self.window.set_minimized(true);
+		}
+	}
+
+	/// Without a tray, nobody would find the hidden window. Once there was one, it's going to come back.
+	fn show_if_needed(&mut self) {
+		if self.request.is_none() && !self.had_tray && self.start.elapsed() >= TRAY_PATIENCE {
+			self.request = Some(WindowRequest::Show(None));
+		}
+	}
+
+	fn update_tray(&mut self) {
+		let start = &self.chat.settings.start;
+		let state = start.tray.then(|| {
+			let store = &self.store;
+			let guilds = store.guilds.iter().map(|guild| store.guild_unread(guild));
+			let (has_unread, mentions) = guilds.fold((false, store.dm_mentions()), |sum, guild| {
+				(sum.0 || guild.0, sum.1 + guild.1)
+			});
+			TrayState {
+				is_window_shown: self.visibility.is_shown(),
+				has_unread,
+				mentions,
+				call: (self.chat.calls.current.as_ref())
+					.map(|call| (store.channel(call.channel)).map_or(String::new(), |c| store.channel_name(c))),
+				is_muted: self.chat.calls.is_muted(),
+				is_deaf: self.chat.calls.is_deaf(),
+			}
+		});
+		if state != self.tray {
+			self.is_tray_ready &= state.is_some();
+			self.net.send(net::Command::Tray(state.clone()));
+			self.tray = state;
+		}
+	}
+
+	fn on_tray(&mut self, action: TrayAction, token: Option<String>, ui: &mut UiContext) {
+		let action = match action {
+			TrayAction::Toggle => return self.toggle_window(token),
+			TrayAction::Show => {
+				self.request = Some(WindowRequest::Show(token));
+				return;
+			}
+			TrayAction::Hide => return self.hide(),
+			TrayAction::Quit => {
+				self.chat.quit(&self.store, &self.net);
+				self.request = Some(WindowRequest::Quit);
+				return;
+			}
+			TrayAction::Mute => KeyAction::Mute,
+			TrayAction::Deafen => KeyAction::Deafen,
+			TrayAction::Leave => KeyAction::Leave,
+		};
+		self.chat.switch(action, &mut self.store, &self.net, ui);
 	}
 
 	/// Keys that mean something else here than in other text inputs.
@@ -694,6 +839,7 @@ impl SceneState {
 		self.chat.save_settings();
 		self.net.send(net::Command::ListenForKeys(None));
 		self.chat = ChatState::new(std::mem::take(&mut self.chat.settings));
+		self.chat.is_desktop_quiet = self.is_desktop_quiet;
 		ui.focus_on(None);
 	}
 
@@ -711,6 +857,10 @@ impl SceneState {
 		match event {
 			Event::SignedOut { error } => {
 				self.sign_out(ui);
+				if !self.visibility.is_shown() {
+					// Nothing works until someone signs in again.
+					self.request = Some(WindowRequest::Show(None));
+				}
 				self.login.phase = LoginPhase::Idle;
 				self.login.error = error;
 			}
@@ -750,6 +900,22 @@ impl SceneState {
 			}
 			Event::CameraTestFailed(error) => self.chat.on_camera_test_failed(&error),
 			Event::DesktopKeys(keys) => self.chat.desktop_keys = Some(keys),
+			Event::DesktopQuiet(is_quiet) => {
+				self.is_desktop_quiet = is_quiet;
+				self.chat.is_desktop_quiet = is_quiet;
+			}
+			Event::TrayReady(is_ready) => {
+				self.is_tray_ready = is_ready && self.tray.is_some();
+				self.had_tray |= self.is_tray_ready;
+				if !is_ready {
+					// Look again when it should be there.
+					(self.net).send(net::Command::TickIn(TRAY_PATIENCE.saturating_sub(self.start.elapsed())));
+				}
+			}
+			Event::Tray(action, token) => self.on_tray(action, token, ui),
+			Event::ShowWindow(token) => self.request = Some(WindowRequest::Show(token)),
+			Event::SoundPicked(event, result) => self.chat.on_sound_picked(event, result, &self.net),
+			Event::LoginPlace { in_wallet, error } => self.chat.login_place = Some((in_wallet, error)),
 			Event::Bots(answer) => self.chat.bots.on_answer(answer, ui),
 
 			Event::Ping(time) => self.chat.ping = Some(time),
@@ -772,16 +938,21 @@ impl SceneState {
 				if matches!(update, net::types::Update::Ready(_)) {
 					self.images.retry_failed();
 				}
+				let is_ready = matches!(update, net::types::Update::Ready(_));
 				let message = match &update {
 					net::types::Update::MessageCreate(message) => Some(message.clone()),
 					_ => None,
 				};
 				self.store.apply(update);
 				if let Some(message) = message {
-					let is_focused = self.window.has_focus();
+					let is_focused = self.visibility.is_shown() && self.window.has_focus();
 					(self.chat).notify(&message, &self.store, &self.net, is_focused);
 				}
 				self.chat.after_update(&self.store, &self.net);
+				self.chat.go_on_with_start(&mut self.store, &self.net, ui);
+				if is_ready && !std::mem::replace(&mut self.was_online, true) {
+					self.chat.start(&mut self.store, &self.net, ui);
+				}
 			}
 
 			Event::Messages { channel, page, result } => {
@@ -805,17 +976,22 @@ impl SceneState {
 			Event::Dragging(is_there) => self.chat.is_dragging = is_there,
 			Event::Dropped(paths) => self.drop_files(&paths),
 			Event::Files { channel, files } => self.chat.add_files(channel, files, &self.net),
-			Event::NotificationUsed { channel, action } => {
-				(self.chat).on_notification(channel, action, &mut self.store, &self.net, ui);
-				if action != net::desktop::NotificationAction::DeclineCall {
-					self.window.set_minimized(false);
-					self.window.focus_window();
-					// Not every desktop lets a window come to the front by itself.
-					(self.window).request_user_attention(Some(UserAttentionType::Informational));
+			Event::NotificationUsed {
+				channel,
+				message,
+				action,
+				token,
+			} => {
+				if matches!(action, NotificationAction::Open | NotificationAction::AnswerCall) {
+					self.request = Some(WindowRequest::Show(token));
 				}
+				(self.chat).on_notification(channel, message, action, &mut self.store, &self.net, ui);
 			}
 			Event::Voice(session, event) => self.chat.on_voice(session, event, &self.net),
-			Event::Sent { channel, nonce, result } => self.store.finish_sending(channel, &nonce, result),
+			Event::Sent { channel, nonce, result } => {
+				self.chat.on_sent(channel, &nonce, &result, &self.store, &self.net);
+				self.store.finish_sending(channel, &nonce, result);
+			}
 			Event::DmOpened(channel) => {
 				let id = channel.id;
 				self.store.add_dm(channel);

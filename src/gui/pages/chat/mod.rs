@@ -42,7 +42,7 @@ use crate::{
 	gui::{
 		SceneState,
 		format::{self, Format},
-		images::Images,
+		images::{Images, avatar_url},
 		keys, set_text_input,
 		text::{self, StoreNames},
 		theme::{FONT_SIZE_SM, SPACING_1_5, SPACING_4, Theme},
@@ -51,20 +51,23 @@ use crate::{
 	net::{
 		ChannelChanges, Command, Friendship, Invite, Moderation, NetHandle, Person,
 		api::SearchResults,
-		desktop::{DesktopKeys, ListenForKeys, Notification, NotificationAction},
-		new_nonce, open_in_browser,
+		desktop::{DesktopKeys, ListenForKeys},
+		new_nonce,
+		notifications::{Notification, NotificationAction, NotificationKind},
+		open_in_browser,
 		types::{Channel, Emoji, Id, Message, Overwrite, Quiet, Status, Update, channel_type, message_type},
 		upload::{MAX_FILES, Upload},
 	},
 	poke,
-	settings::{KeyAction, Settings},
+	settings::{KeyAction, Settings, SoundEvent, SoundFile},
 	store::{Page, Pending, Store},
 	voice::{
-		CameraTest, Engine, Frames, KeySource, Programs, Ringtone, StreamId, TalkKey, VoiceCommand, VoiceEvent,
-		list_devices,
+		CameraTest, Engine, Frames, KeySource, Programs, StreamId, TalkKey, VoiceCommand, VoiceEvent, list_devices,
+		sounds::{self, Player},
 	},
 };
 
+mod autostart;
 mod channel_menu;
 mod composer;
 mod details;
@@ -92,6 +95,8 @@ const TOAST_DURATION: Duration = Duration::from_secs(8);
 const SAME_PRESS: Duration = Duration::from_millis(200);
 /// In fullscreen, when the mouse stays where it is.
 const HIDE_MOUSE_AFTER: Duration = Duration::from_secs(3);
+/// What was wanted for the start only counts if its community shows up by then.
+const START_PATIENCE: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub enum Connection {
@@ -161,6 +166,16 @@ pub enum Action {
 	TestSpeakers,
 	TestCamera(bool),
 	TestNotification,
+	TestSound(SoundEvent),
+	PickSound(SoundEvent),
+	/// Whether the desktop starts Fluster after logging in.
+	StartWithDesktop(bool),
+	/// Join this channel whenever Fluster starts.
+	JoinAtStart(Option<Id>),
+	/// Where the token is.
+	KeepLogin {
+		in_wallet: bool,
+	},
 	Bots(BotAction),
 
 	/// Show the threads of this channel, or hide them.
@@ -295,6 +310,8 @@ pub struct ChatState {
 
 	/// Whether the key for push to talk is held.
 	pub talk_key: TalkKey,
+	/// The same for the one that keeps us quiet.
+	pub hush_key: TalkKey,
 	/// Only there if the desktop was asked for some.
 	pub desktop_keys: Option<DesktopKeys>,
 	last_press: Option<(KeyAction, KeySource, Instant)>,
@@ -319,10 +336,20 @@ pub struct ChatState {
 	/// When we last poked someone, and when we last heard someone's poke.
 	sent_pokes: HashMap<Id, Instant>,
 	heard_pokes: HashMap<Id, Instant>,
-	poke_sound: Option<(Ringtone, Instant)>,
+	/// What can be heard right now, except for calls.
+	playing: Vec<(SoundEvent, Player)>,
+	/// The person told the desktop that they don't want to be disturbed.
+	pub is_desktop_quiet: bool,
+	/// Whether the desktop keeps the token, and what went wrong if it should but doesn't.
+	pub login_place: Option<(bool, Option<String>)>,
+	/// Answers from notifications that are still on their way.
+	quick_replies: HashSet<String>,
+	/// What to do once the channel is there, and when we started to wait for it.
+	open_at_start: Option<(Id, Instant)>,
+	join_at_start: Option<(Id, Instant)>,
 	/// Where the mouse is, and since when.
 	mouse: Option<(Vec2, Instant)>,
-	ringtone: Option<Ringtone>,
+	ringtone: Option<Player>,
 	/// The conversation whose call we were told about.
 	ringing: Option<Id>,
 
@@ -687,8 +714,108 @@ impl ChatState {
 		if self.calls.current.is_none() {
 			self.share = None;
 		}
-		(self.poke_sound).take_if(|(_, start)| start.elapsed() >= Ringtone::ONCE);
+		self.tidy_up();
 		self.editor.take_if(|editor| store.channel(editor.channel).is_none());
+	}
+
+	/// Let go of what is over. This also has to happen while there's no window.
+	pub fn tidy_up(&mut self) {
+		self.playing.retain(|(_, player)| !player.is_over());
+	}
+
+	/// Play the sound for this, if there is one. The same one isn't played on top of itself.
+	fn play(&mut self, event: SoundEvent, net: &NetHandle) {
+		if self
+			.playing
+			.iter()
+			.any(|(other, player)| *other == event && !player.is_over())
+		{
+			return;
+		}
+		if let Some(samples) = sounds::samples(event, &self.settings.sounds) {
+			self.play_samples(event, samples, net);
+		}
+	}
+
+	fn play_samples(&mut self, event: SoundEvent, samples: sounds::Samples, net: &NetHandle) {
+		self.playing.retain(|(other, _)| *other != event);
+		match Player::start(&self.settings.sound, samples, false) {
+			Ok(player) => {
+				net.send(Command::TickIn(player.lasts().unwrap_or_default()));
+				self.playing.push((event, player));
+			}
+			Err(e) => tracing::warn!("Cannot play a sound: {e}"),
+		}
+	}
+
+	pub fn on_sound_picked(&mut self, event: SoundEvent, result: Result<SoundFile, String>, net: &NetHandle) {
+		match result {
+			Ok(file) => {
+				let mut settings = self.settings.clone();
+				settings.sounds.change(event, |sound| sound.file = Some(file));
+				self.change_settings(settings);
+				self.play(event, net);
+			}
+			Err(e) => self.show_toast(t!("sounds.unreadable", error => e).into_owned(), net),
+		}
+	}
+
+	/// We're online for the first time.
+	pub fn start(&mut self, store: &mut Store, net: &NetHandle, ui: &mut UiContext) {
+		let start = &self.settings.start;
+		let now = Instant::now();
+		self.open_at_start = (start.last_channel.filter(|_| start.restore_channel)).map(|channel| (channel, now));
+		self.join_at_start = start.join.map(|channel| (channel, now));
+		if start.join.is_some() {
+			self.calls.start_with(start.is_muted, start.is_deaf);
+		}
+		self.go_on_with_start(store, net, ui);
+	}
+
+	/// Do what was wanted for the start as soon as it's possible.
+	pub fn go_on_with_start(&mut self, store: &mut Store, net: &NetHandle, ui: &mut UiContext) {
+		for wanted in [&mut self.open_at_start, &mut self.join_at_start] {
+			wanted.take_if(|(_, since)| since.elapsed() > START_PATIENCE);
+		}
+		// Whoever went somewhere else in the meantime wants to be there.
+		self.open_at_start.take_if(|_| self.channel.is_some());
+		if let Some((channel, _)) = self
+			.open_at_start
+			.take_if(|(channel, _)| store.channel(*channel).is_some())
+		{
+			self.open_channel(channel, store, ui);
+			if let Some(guild) = self.guild {
+				net.send(Command::Subscribe(guild));
+			}
+		}
+		self.join_at_start.take_if(|_| self.calls.current.is_some());
+		if let Some((channel, _)) = self
+			.join_at_start
+			.take_if(|(channel, _)| store.channel(*channel).is_some())
+		{
+			let action = match self.channel.is_some() || self.open_at_start.is_some() {
+				true => Action::JoinVoice(channel),
+				false => Action::OpenVoice(channel),
+			};
+			self.act(action, store, net, ui);
+		}
+	}
+
+	/// Someone who closes the window for the first time may think that this was the end.
+	pub fn explain_tray(&mut self, net: &NetHandle) {
+		if !self.settings.start.knows_tray {
+			self.settings.start.knows_tray = true;
+			self.are_settings_unsaved = true;
+			net.send(Command::Notify(Notification {
+				// No channel has this number, so clicking on it only brings the window back.
+				channel: Id(0),
+				title: t!("tray.still_here").into_owned(),
+				body: t!("tray.still_here_about").into_owned(),
+				message: None,
+				picture: None,
+				kind: NotificationKind::Info,
+			}));
+		}
 	}
 
 	/// Whether the mouse only is in the way of a picture that covers everything.
@@ -711,7 +838,7 @@ impl ChatState {
 			|| settings.screen != now.screen
 			|| settings.wanted_sound() != now.wanted_sound()
 			|| settings.people != now.people
-			|| settings.notifications.call_sounds != now.notifications.call_sounds;
+			|| settings.sounds != now.sounds;
 		if is_for_calls && let Some(engine) = &self.engine {
 			engine.send(VoiceCommand::Change(Box::new(settings.clone())));
 		}
@@ -759,13 +886,15 @@ impl ChatState {
 		let wish = |action| Some((action, keys::for_desktop(self.settings.key(action)?)?));
 		let wanted = (self.settings.keys.everywhere).then(|| ListenForKeys {
 			talk_key: self.talk_key.clone(),
+			hush_key: self.hush_key.clone(),
 			wishes: KeyAction::ALL.into_iter().filter_map(wish).collect(),
 		});
 		self.desktop_keys = None;
 		net.send(Command::ListenForKeys(wanted));
 	}
 
-	/// Do what a key is for. Outside of calls nobody would see that something changed, so nothing does.
+	/// Do what a key is for. Outside of calls nobody would see that something changed, so most of them do nothing then.
+	/// Returns whether it was really pressed, and not only seen twice.
 	pub fn use_key(
 		&mut self,
 		action: KeyAction,
@@ -773,18 +902,32 @@ impl ChatState {
 		store: &mut Store,
 		net: &NetHandle,
 		ui: &mut UiContext,
-	) {
-		if self.calls.current.is_none() || self.choosing_key().is_some() {
-			return;
+	) -> bool {
+		if (action.is_for_calls() && self.calls.current.is_none()) || self.choosing_key().is_some() {
+			return false;
 		}
 		let now = Instant::now();
 		let last = self.last_press.replace((action, source, now));
 		if last.is_some_and(|(what, who, when)| what == action && who != source && now - when < SAME_PRESS) {
-			return;
+			return false;
 		}
+		self.switch(action, store, net, ui);
+		true
+	}
+
+	/// The same without a key, for example from the tray.
+	pub fn switch(&mut self, action: KeyAction, store: &mut Store, net: &NetHandle, ui: &mut UiContext) {
 		let action = match action {
-			// That one is watched elsewhere, because it matters when it's released.
-			KeyAction::Talk => return,
+			// Those are watched elsewhere, because it matters when they're released.
+			KeyAction::Talk | KeyAction::Hush => return,
+			// Only the window knows what to do.
+			KeyAction::Window => return,
+			KeyAction::NextUnread | KeyAction::PreviousUnread => {
+				if let Some(channel) = self.next_unread(store, action == KeyAction::NextUnread) {
+					self.go_to(channel, store, net, ui);
+				}
+				return;
+			}
 			KeyAction::Mute => Action::ToggleMute,
 			KeyAction::Deafen => Action::ToggleDeaf,
 			KeyAction::Camera => Action::ToggleCamera,
@@ -792,6 +935,30 @@ impl ChatState {
 			KeyAction::Leave => Action::LeaveCall,
 		};
 		self.act(action, store, net, ui);
+	}
+
+	/// The next channel with something new, from top to bottom and then from the start again.
+	fn next_unread(&self, store: &Store, is_forward: bool) -> Option<Id> {
+		let mut channels = sidebar::all_channels(store);
+		if !is_forward {
+			channels.reverse();
+		}
+		let here = channels.iter().position(|channel| self.channel == Some(channel.id));
+		// The one that is open comes last, or never.
+		channels.rotate_left(here.map_or(0, |here| here + 1));
+		(channels.into_iter())
+			.filter(|channel| channel.has_messages() && self.channel != Some(channel.id))
+			.find(|channel| store.is_unread(channel))
+			.map(|channel| channel.id)
+	}
+
+	/// Open a channel that can be in another community.
+	fn go_to(&mut self, channel: Id, store: &mut Store, net: &NetHandle, ui: &UiContext) {
+		let old = self.guild;
+		self.open_channel(channel, store, ui);
+		if let Some(guild) = self.guild.filter(|guild| old != Some(*guild)) {
+			net.send(Command::Subscribe(guild));
+		}
 	}
 
 	pub fn save_settings(&mut self) {
@@ -811,8 +978,8 @@ impl ChatState {
 					}
 					let (is_muted, is_deaf) = (self.calls.is_muted(), self.calls.is_deaf());
 					let (settings, events) = (self.settings.clone(), net.event_sender());
-					let talk_key = self.talk_key.clone();
-					let engine = Engine::start(session, grant, is_muted, is_deaf, settings, talk_key, events);
+					let keys = (self.talk_key.clone(), self.hush_key.clone());
+					let engine = Engine::start(session, grant, is_muted, is_deaf, settings, keys, events);
 					self.engine = Some(engine);
 				}
 				Effect::HangUp => {
@@ -872,8 +1039,10 @@ impl ChatState {
 		if let Some(channel) = ringing.and_then(|id| store.channel(id))
 			&& !store.is_busy()
 		{
-			if self.settings.notifications.ringtone {
-				self.ringtone = (Ringtone::start(&self.settings.sound))
+			if !self.is_desktop_quiet
+				&& let Some(samples) = sounds::samples(SoundEvent::Call, &self.settings.sounds)
+			{
+				self.ringtone = (Player::start(&self.settings.sound, samples, true))
 					.inspect_err(|e| tracing::warn!("Cannot ring: {e}"))
 					.ok();
 			}
@@ -881,10 +1050,9 @@ impl ChatState {
 				channel: channel.id,
 				title: store.channel_name(channel),
 				body: t!("call.calls_you").into_owned(),
-				is_call: true,
-				is_urgent: false,
-				// That's the ringtone.
-				has_sound: false,
+				message: None,
+				picture: (channel.recipients.first()).and_then(|user| self.picture_of(user.id, store)),
+				kind: NotificationKind::Call,
 			}));
 		}
 		self.ringing = ringing;
@@ -920,10 +1088,9 @@ impl ChatState {
 		self.heard_pokes.insert(author, Instant::now());
 
 		let title = t!("poke.received", name => store.user_name(None, author));
-		self.poke_sound = (Ringtone::poke(&self.settings.sound))
-			.inspect_err(|e| tracing::warn!("Cannot make the sound of a poke: {e}"))
-			.ok()
-			.map(|sound| (sound, Instant::now()));
+		if !self.is_desktop_quiet {
+			self.play(SoundEvent::Poke, net);
+		}
 		let names = StoreNames { store, guild: None };
 		let toast = match text.is_empty() {
 			true => title.clone().into_owned(),
@@ -938,11 +1105,17 @@ impl ChatState {
 				true => text::preview(text, &names),
 				false => String::new(),
 			},
-			is_call: false,
-			is_urgent: true,
-			has_sound: false,
+			message: Some(message.id),
+			picture: self.picture_of(author, store),
+			kind: NotificationKind::Poke,
 		}));
 		true
+	}
+
+	/// For notifications.
+	fn picture_of(&self, user: Id, store: &Store) -> Option<String> {
+		let hash = store.users.get(&user)?.avatar.as_deref()?;
+		Some(avatar_url(&self.media, user, hash))
 	}
 
 	/// There's a new link to one of our channels.
@@ -967,7 +1140,8 @@ impl ChatState {
 		// A call that rings has its own notification.
 		let is_ringing = message.kind == message_type::CALL && self.ringing == Some(message.channel_id);
 		let wanted = &self.settings.notifications;
-		if is_seen || is_ringing || !wanted.messages || !store.should_notify(message) {
+		let is_unwanted = !wanted.messages || (message.kind == message_type::PINNED && !wanted.pins);
+		if is_seen || is_ringing || is_unwanted || !store.should_notify(message) {
 			return;
 		}
 		let Some(channel) = store.channel(message.channel_id) else {
@@ -999,22 +1173,86 @@ impl ChatState {
 				true => text::describe(message, &names),
 				false => messages::system_text(message, author),
 			},
-			is_call: false,
-			is_urgent: false,
-			has_sound: wanted.sound,
+			message: Some(message.id),
+			picture: self.picture_of(message.author.id, store),
+			kind: NotificationKind::Message {
+				can_reply: channel.guild_id.is_none()
+					|| store.is_allowed(channel, crate::net::types::permission::SEND_MESSAGES),
+			},
 		}));
+		if !self.is_desktop_quiet {
+			self.play(
+				match channel.kind == channel_type::DM || store.is_named_in(message) {
+					true => SoundEvent::Mention,
+					false => SoundEvent::Message,
+				},
+				net,
+			);
+		}
+	}
+
+	/// Someone wrote an answer into a notification.
+	fn reply_quickly(&mut self, channel: Id, message: Option<Id>, text: &str, store: &mut Store, net: &NetHandle) {
+		let text = text.trim();
+		let Some(place) = store.channel(channel).filter(|_| !text.is_empty()) else {
+			return;
+		};
+		let pending = Pending {
+			nonce: new_nonce(),
+			content: text.to_owned(),
+			// Between only two people, it's clear what this is about.
+			reply_to: message.filter(|_| place.kind != channel_type::DM),
+			..Pending::default()
+		};
+		send(&pending, channel, net);
+		self.quick_replies.insert(pending.nonce.clone());
+		store.open_log(channel).pending.push(pending);
+	}
+
+	/// Nobody sees it in the channel when an answer from a notification didn't arrive.
+	pub fn on_sent(
+		&mut self,
+		channel: Id,
+		nonce: &str,
+		result: &Result<Box<Message>, String>,
+		store: &Store,
+		net: &NetHandle,
+	) {
+		if self.quick_replies.remove(nonce)
+			&& let Err(e) = result
+		{
+			let name = store.channel(channel).map(|channel| store.channel_name(channel));
+			net.send(Command::Notify(Notification {
+				channel,
+				title: t!("notification.not_sent", name => name.unwrap_or_default()).into_owned(),
+				body: e.clone(),
+				message: None,
+				picture: None,
+				kind: NotificationKind::Info,
+			}));
+		}
 	}
 
 	pub fn on_notification(
 		&mut self,
 		channel: Id,
+		message: Option<Id>,
 		action: NotificationAction,
 		store: &mut Store,
 		net: &NetHandle,
 		ui: &mut UiContext,
 	) {
 		match action {
-			NotificationAction::Open => self.open_channel(channel, store, ui),
+			NotificationAction::Open => self.go_to(channel, store, net, ui),
+			NotificationAction::MarkRead => self.act(Action::MarkChannelRead(channel), store, net, ui),
+			NotificationAction::Mute => {
+				let hour = Quiet::For(Duration::from_secs(60 * 60));
+				self.act(Action::MuteChannel(channel, hour), store, net, ui);
+			}
+			NotificationAction::Reply(text) => {
+				self.reply_quickly(channel, message, &text, store, net);
+				self.act(Action::MarkChannelRead(channel), store, net, ui);
+			}
 			NotificationAction::AnswerCall => self.act(Action::Answer(channel), store, net, ui),
 			NotificationAction::DeclineCall => self.act(Action::Decline(channel), store, net, ui),
 		}
@@ -1231,6 +1469,9 @@ impl ChatState {
 		self.channel = Some(channel);
 		self.is_newly_open = true;
 		self.last_channels.insert(guild, channel);
+		if self.settings.start.last_channel.replace(channel) != Some(channel) {
+			self.are_settings_unsaved = true;
+		}
 		self.compose = Some(self.drafts.remove(&channel).unwrap_or_default());
 	}
 
@@ -1241,6 +1482,7 @@ impl ChatState {
 		}
 		let page = self.settings_page.get_or_insert_default();
 		page.section = section;
+		page.starts_with_desktop = autostart::is_on();
 		page.open_picker = None;
 		page.stop_tests();
 		if section == Section::Voice {
@@ -1565,10 +1807,11 @@ impl ChatState {
 				if let Some(page) = &mut self.settings_page {
 					page.speaker_problem = None;
 					page.speaker_test = None;
-					match Ringtone::start(&self.settings.sound) {
-						Ok(ringtone) => {
-							page.speaker_test = Some((ringtone, Instant::now()));
-							net.send(Command::TickIn(Ringtone::ONCE));
+					let samples = sounds::built_in(SoundEvent::Call);
+					match Player::start(&self.settings.sound, samples, false) {
+						Ok(player) => {
+							net.send(Command::TickIn(player.lasts().unwrap_or_default()));
+							page.speaker_test = Some(player);
 						}
 						Err(e) => {
 							page.speaker_problem = Some(t!("settings.sound_problem", error => e).into_owned());
@@ -1587,10 +1830,33 @@ impl ChatState {
 				channel: Id(0),
 				title: t!("settings.test_title").into_owned(),
 				body: t!("settings.test_body").into_owned(),
-				is_call: false,
-				is_urgent: false,
-				has_sound: self.settings.notifications.sound,
+				message: None,
+				picture: self.picture_of(store.me.id, store),
+				kind: NotificationKind::Info,
 			})),
+			Action::TestSound(event) => {
+				// It's also there to be heard when it's turned off.
+				let mut sounds = self.settings.sounds.clone();
+				sounds.change(event, |sound| sound.is_on = true);
+				if let Some(samples) = sounds::samples(event, &sounds) {
+					self.play_samples(event, samples, net);
+				}
+			}
+			Action::PickSound(event) => net.send(Command::PickSound(event)),
+			Action::StartWithDesktop(is_on) => {
+				if let Err(e) = autostart::set(is_on) {
+					self.show_toast(t!("start.failed", error => e).into_owned(), net);
+				}
+				if let Some(page) = &mut self.settings_page {
+					page.starts_with_desktop = autostart::is_on();
+				}
+			}
+			Action::JoinAtStart(channel) => {
+				let mut settings = self.settings.clone();
+				settings.start.join = channel;
+				self.change_settings(settings);
+			}
+			Action::KeepLogin { in_wallet } => net.send(Command::KeepLogin { in_wallet }),
 
 			Action::ToggleThreads(parent) => match self.threads.take() {
 				Some(threads) if threads.parent == parent && self.search.is_none() => {}
@@ -1683,12 +1949,16 @@ impl ChatState {
 			}
 			Action::LeaveCall => self.leave_call(store, net),
 			Action::ToggleMute => {
+				let was_muted = self.calls.is_muted();
 				let effects = self.calls.toggle_mute();
 				self.carry_out(effects, net);
+				self.after_mute(was_muted, net);
 			}
 			Action::ToggleDeaf => {
+				let was_muted = self.calls.is_muted();
 				let effects = self.calls.toggle_deaf();
 				self.carry_out(effects, net);
+				self.after_mute(was_muted, net);
 			}
 			Action::ToggleCamera => {
 				// Only one of them can have the camera.
@@ -1899,6 +2169,20 @@ impl ChatState {
 					store.open_log(channel).pending.retain(|p| p.nonce != nonce);
 				}
 			}
+		}
+	}
+
+	/// With a key in another window, this is the only way to notice that it worked.
+	fn after_mute(&mut self, was_muted: bool, net: &NetHandle) {
+		let is_muted = self.calls.is_muted();
+		if self.calls.current.is_some() && is_muted != was_muted {
+			self.play(
+				match is_muted {
+					true => SoundEvent::MicrophoneOff,
+					false => SoundEvent::MicrophoneOn,
+				},
+				net,
+			);
 		}
 	}
 

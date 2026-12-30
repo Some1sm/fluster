@@ -1139,6 +1139,7 @@ impl UiContext {
 								uv_size,
 								color: 0xffffffff,
 								texture: Some(image.handle),
+								radius: props.border_radius,
 								..Default::default()
 							}));
 						}

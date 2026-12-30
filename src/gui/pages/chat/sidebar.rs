@@ -49,7 +49,7 @@ use crate::{
 		theme::*,
 	},
 	net::types::{Channel, Id, channel_type, relationship},
-	store::Guild,
+	store::{Guild, Store},
 };
 
 pub fn guild_list(view: &View, ui: &mut UiContext) -> WidgetReaction {
@@ -253,8 +253,7 @@ pub fn channel_list(view: &View, ui: &mut UiContext) -> WidgetReaction {
 				}
 			}
 			None => {
-				let mut dms: Vec<&Channel> = view.store.dms.iter().collect();
-				dms.sort_by_key(|c| std::cmp::Reverse(c.last_message_id.unwrap_or(c.id)));
+				let dms = ordered_dms(view.store);
 				for channel in &dms {
 					let row = dm_row(view, ui, channel);
 					ui.add_child(list, row);
@@ -312,6 +311,24 @@ pub fn ordered_channels(guild: &Guild) -> Vec<&Channel> {
 		ordered.extend(children(Some(category.id)));
 	}
 	ordered
+}
+
+/// The latest first.
+fn ordered_dms(store: &Store) -> Vec<&Channel> {
+	let mut dms: Vec<&Channel> = store.dms.iter().collect();
+	dms.sort_by_key(|c| std::cmp::Reverse(c.last_message_id.unwrap_or(c.id)));
+	dms
+}
+
+/// Everything that is on the left, in the order from top to bottom: private conversations first, then one community after
+/// another. Threads come after their channel.
+pub fn all_channels(store: &Store) -> Vec<&Channel> {
+	let mut all = ordered_dms(store);
+	for channel in store.guilds.iter().flat_map(ordered_channels) {
+		all.push(channel);
+		all.extend(store.threads_of(channel));
+	}
+	all
 }
 
 fn row_colors(view: &View, is_open: bool) -> ButtonColors {

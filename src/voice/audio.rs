@@ -23,7 +23,6 @@
 
 use std::{
 	collections::{HashMap, VecDeque},
-	f32::consts::TAU,
 	fmt::Display,
 	sync::{
 		Arc, Mutex,
@@ -46,8 +45,9 @@ use livekit::webrtc::{
 use super::{
 	number_names,
 	processing::{Chain, ComfortNoise, Ducker, Heard, Leveler, Listener, Meter, TalkKey, WebRtc, gain},
+	sounds::Samples,
 };
-use crate::settings::SoundSettings;
+use crate::settings::{SoundEvent, SoundSettings};
 
 /// What WebRTC works with.
 pub const RATE: u32 = 48_000;
@@ -80,6 +80,8 @@ struct Knobs {
 	is_muted: AtomicBool,
 	is_deaf: AtomicBool,
 	talk_key: TalkKey,
+	/// Nobody hears us while it's held.
+	hush_key: TalkKey,
 	meter: Meter,
 	chimes: Mutex<Chimes>,
 	/// Is told whether the others can hear us, after every block.
@@ -96,7 +98,12 @@ impl Knobs {
 
 impl Audio {
 	/// What the microphone hears goes to the source, except while it's muted.
-	pub fn new(settings: &SoundSettings, source: NativeAudioSource, talk_key: TalkKey, on_talking: OnTalking) -> Self {
+	pub fn new(
+		settings: &SoundSettings,
+		source: NativeAudioSource,
+		(talk_key, hush_key): (TalkKey, TalkKey),
+		on_talking: OnTalking,
+	) -> Self {
 		let mut audio = Self {
 			problems: Vec::new(),
 			source,
@@ -106,6 +113,7 @@ impl Audio {
 				is_muted: AtomicBool::new(false),
 				is_deaf: AtomicBool::new(false),
 				talk_key,
+				hush_key,
 				meter: Meter::default(),
 				chimes: Mutex::default(),
 				on_talking,
@@ -154,9 +162,9 @@ impl Audio {
 		self.knobs.is_deaf.store(is_deaf, Ordering::Relaxed);
 	}
 
-	/// Tell us that someone came or left.
-	pub fn chime(&self, chime: Chime) {
-		self.knobs.chimes.lock().unwrap().add(chime);
+	/// Play something together with the voices.
+	pub fn chime(&self, event: SoundEvent, samples: Samples) {
+		self.knobs.chimes.lock().unwrap().add(event, samples);
 	}
 
 	/// Something else that can be heard, until the result is dropped. The volume of people can be evened out.
@@ -195,7 +203,7 @@ impl Audio {
 		let (source, knobs) = (self.source.clone(), Arc::clone(&self.knobs));
 		let (mut chain, mut listener) = (Chain::default(), Listener::default());
 		record(knobs.settings().microphone.as_deref(), move |block| {
-			if knobs.is_muted.load(Ordering::Relaxed) {
+			if knobs.is_muted.load(Ordering::Relaxed) || knobs.hush_key.is_held() {
 				knobs.meter.set(Default::default());
 				(knobs.on_talking)(false);
 				return;
@@ -294,107 +302,37 @@ impl Mixer {
 	}
 }
 
-/// A sound that isn't part of a call, until it's dropped.
-pub struct Ringtone {
-	_stream: Stream,
-}
-
-impl Ringtone {
-	/// How long it takes until it starts over.
-	const PERIOD: u32 = 3;
-	/// After this time, it was heard once.
-	pub const ONCE: Duration = Duration::from_millis(1500);
-
-	/// Someone calls us.
-	pub fn start(settings: &SoundSettings) -> Result<Self, String> {
-		Self::play(settings, ring, Self::PERIOD * RATE)
-	}
-
-	/// Someone pokes us. It's only heard once.
-	pub fn poke(settings: &SoundSettings) -> Result<Self, String> {
-		Self::play(settings, poke, u32::MAX)
-	}
-
-	/// The tune gets the time in seconds. It starts over after this many samples.
-	fn play(settings: &SoundSettings, tune: fn(f32) -> f32, period: u32) -> Result<Self, String> {
-		let mut position = 0;
-		let volume = gain(settings.speaker_volume);
-		let stream = play(settings.speakers.as_deref(), move |block| {
-			for frame in block {
-				let sample = volume * tune(position as f32 / RATE as f32);
-				position = (position + 1) % period;
-				*frame = [sample, sample];
-			}
-		})?;
-		Ok(Self { _stream: stream })
-	}
-}
-
-/// What happened in a call.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Chime {
-	Joined,
-	Left,
-}
-
 /// The ones that are still to be heard, one after another.
 #[derive(Default)]
 struct Chimes {
-	waiting: VecDeque<Chime>,
+	waiting: VecDeque<(SoundEvent, Samples)>,
 	/// How many samples of the first one were played.
 	position: usize,
 }
 
 impl Chimes {
 	/// When many people come at once, once is enough.
-	fn add(&mut self, chime: Chime) {
-		if self.waiting.back() != Some(&chime) {
-			self.waiting.push_back(chime);
+	fn add(&mut self, event: SoundEvent, samples: Samples) {
+		if self.waiting.back().is_none_or(|(last, _)| *last != event) {
+			self.waiting.push_back((event, samples));
 		}
 	}
 
 	fn add_to(&mut self, block: &mut [Frame]) {
 		for frame in block {
-			let Some(chime) = self.waiting.front() else {
+			let Some((_, samples)) = self.waiting.front() else {
 				return;
 			};
-			// Up is someone who comes, and down is someone who leaves.
-			let notes = match chime {
-				Chime::Joined => [587.3, 880.0],
-				Chime::Left => [587.3, 392.0],
-			};
-			match play_notes(&notes, 0.16, self.position as f32 / RATE as f32) {
-				Some(sample) => {
-					self.position += 1;
-					*frame = frame.map(|other| other + sample);
-				}
-				None => {
-					self.waiting.pop_front();
-					self.position = 0;
-				}
+			if let Some([left, right]) = samples.get(self.position) {
+				*frame = [frame[0] + left, frame[1] + right];
+			}
+			self.position += 1;
+			if self.position >= samples.len() {
+				self.waiting.pop_front();
+				self.position = 0;
 			}
 		}
 	}
-}
-
-/// Four short notes that fade out, then silence. The time is in seconds and starts over after three of them.
-fn ring(time: f32) -> f32 {
-	const NOTES: [f32; 4] = [659.3, 880.0, 659.3, 880.0];
-	play_notes(&NOTES, 0.22, time).unwrap_or_default()
-}
-
-/// Twice up, quick and high, so that nobody takes it for something else.
-fn poke(time: f32) -> f32 {
-	const NOTES: [f32; 7] = [1046.5, 1318.5, 1568.0, 0.0, 1046.5, 1318.5, 1568.0];
-	1.6 * play_notes(&NOTES, 0.1, time).unwrap_or_default()
-}
-
-/// Notes that fade out, one after another. Nothing means that they are over. The times are in seconds.
-fn play_notes(notes: &[f32], length: f32, time: f32) -> Option<f32> {
-	let note = notes.get((time / length) as usize)?;
-	let time = time % length;
-	let volume = 0.12 * (time / 0.005).min(1.0) * (1.0 - time / length);
-	Some(volume * (TAU * note * time).sin())
 }
 
 /// Shows how loud the microphone is, records what you say, and plays it the way that others would hear it.
@@ -687,7 +625,7 @@ fn find_device(
 }
 
 /// Play what the function makes, one block after another.
-fn play(id: Option<&str>, mut make: impl FnMut(&mut [Frame]) + Send + 'static) -> Result<Stream, String> {
+pub fn play(id: Option<&str>, mut make: impl FnMut(&mut [Frame]) + Send + 'static) -> Result<Stream, String> {
 	let device = find_device(id, speakers, Host::default_output_device);
 	let device = device.ok_or("there are no speakers")?;
 	let ranges = device.supported_output_configs().map_err(|e| e.to_string())?.collect();
@@ -854,7 +792,7 @@ pub fn to_i16(sample: f32) -> i16 {
 }
 
 /// Changes the sample rate, by drawing straight lines between the samples. Only odd devices need this.
-struct Resampler {
+pub struct Resampler {
 	/// How far the input moves per frame of the output.
 	step: f64,
 	/// Where the next frame of the output is, counted from the last frame of the input.
@@ -863,7 +801,7 @@ struct Resampler {
 }
 
 impl Resampler {
-	fn new(from: u32, to: u32) -> Self {
+	pub fn new(from: u32, to: u32) -> Self {
 		Self {
 			step: f64::from(from) / f64::from(to),
 			position: 1.0,
@@ -871,7 +809,7 @@ impl Resampler {
 		}
 	}
 
-	fn push(&mut self, frame: Frame, mut out: impl FnMut(Frame)) {
+	pub fn push(&mut self, frame: Frame, mut out: impl FnMut(Frame)) {
 		while self.position <= 1.0 {
 			let position = self.position as f32;
 			out(std::array::from_fn(|i| {
@@ -886,7 +824,10 @@ impl Resampler {
 
 #[cfg(test)]
 mod tests {
+	use std::f32::consts::TAU;
+
 	use super::*;
+	use crate::voice::sounds::built_in;
 
 	#[test]
 	fn mixing() {
@@ -957,31 +898,20 @@ mod tests {
 	}
 
 	#[test]
-	fn ringing() {
-		let loudest = |from: f32, to: f32| {
-			let samples = (0..1000).map(|i| ring(from + (to - from) * i as f32 / 1000.0).abs());
-			samples.fold(0.0, f32::max)
-		};
-		assert!(loudest(0.0, 0.2) > 0.05);
-		assert!(loudest(0.0, 0.88) < 0.2);
-		assert_eq!(loudest(0.9, 3.0), 0.0);
-	}
-
-	#[test]
 	fn chimes() {
 		let mut chimes = Chimes::default();
-		let mut second = |added: &[Chime]| {
-			added.iter().for_each(|chime| chimes.add(*chime));
+		let mut second = |added: &[SoundEvent]| {
+			(added.iter()).for_each(|event| chimes.add(*event, built_in(*event)));
 			let mut block = vec![[0.0; 2]; RATE as usize];
 			chimes.add_to(&mut block);
 			// How long there is something to hear.
 			block.iter().rposition(|frame| frame[0].abs() > 0.001).unwrap_or(0) as f32 / RATE as f32
 		};
 		assert_eq!(second(&[]), 0.0);
-		let once = second(&[Chime::Joined]);
+		let once = second(&[SoundEvent::Joined]);
 		assert!((0.25..0.33).contains(&once), "{once}");
-		assert_eq!(second(&[Chime::Joined, Chime::Joined, Chime::Joined]), once);
-		assert!(second(&[Chime::Joined, Chime::Left]) > 1.8 * once);
+		assert_eq!(second(&[SoundEvent::Joined; 3]), once);
+		assert!(second(&[SoundEvent::Joined, SoundEvent::Left]) > 1.8 * once);
 		assert_eq!(second(&[]), 0.0);
 	}
 

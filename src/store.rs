@@ -606,7 +606,7 @@ impl Store {
 	}
 
 	/// Whether a message is addressed at us, as far as we want that.
-	fn is_named_in(&self, message: &Message) -> bool {
+	pub fn is_named_in(&self, message: &Message) -> bool {
 		let settings = self.guild_settings.get(&message.guild_id);
 		let minds_everyone = !settings.is_some_and(|settings| settings.suppress_everyone);
 		let minds_roles = !settings.is_some_and(|settings| settings.suppress_roles);

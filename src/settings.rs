@@ -74,6 +74,8 @@ pub struct Settings {
 	pub people: BTreeMap<Id, PersonSound>,
 	pub keys: KeySettings,
 	pub notifications: NotificationSettings,
+	pub sounds: Sounds,
+	pub start: StartSettings,
 	pub music_bot: MusicBotSettings,
 }
 
@@ -193,27 +195,52 @@ pub enum VoiceMode {
 	Hybrid,
 }
 
-/// Something that a key can do in a call.
+/// Something that a key can do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum KeyAction {
-	/// Push to talk. This is the only one where it matters how long the key is held.
+	/// Push to talk. With this one and the next one, it matters how long the key is held.
 	Talk,
+	/// Nobody hears us while it's held.
+	Hush,
 	Mute,
 	Deafen,
 	Camera,
 	Screen,
 	Leave,
+	/// Show the window, or hide it.
+	Window,
+	NextUnread,
+	PreviousUnread,
 }
 
 impl KeyAction {
-	pub const ALL: [Self; 6] = [
+	pub const ALL: [Self; 10] = [
 		Self::Talk,
+		Self::Hush,
 		Self::Mute,
 		Self::Deafen,
 		Self::Camera,
 		Self::Screen,
 		Self::Leave,
+		Self::Window,
+		Self::NextUnread,
+		Self::PreviousUnread,
 	];
+
+	/// Whether it makes sense while another window has the keyboard.
+	pub fn is_for_desktop(self) -> bool {
+		!matches!(self, Self::NextUnread | Self::PreviousUnread)
+	}
+
+	/// Whether there has to be a call.
+	pub fn is_for_calls(self) -> bool {
+		self.is_for_desktop() && self != Self::Window
+	}
+
+	/// Whether it does something for as long as the key is held.
+	pub fn is_held(self) -> bool {
+		matches!(self, Self::Talk | Self::Hush)
+	}
 
 	/// The desktop remembers its keys by this name. KDE Plasma only asks about names that it has never seen, and
 	/// remembers a closed dialog as "no key". These are new, because the dialog used to be hidden behind our window.
@@ -225,11 +252,15 @@ impl KeyAction {
 			Self::Camera => "camera",
 			Self::Screen => "screen",
 			Self::Leave => "leave",
+			Self::Hush => "hush",
+			Self::Window => "window",
+			Self::NextUnread => "next_unread",
+			Self::PreviousUnread => "previous_unread",
 		}
 	}
 }
 
-/// The keys for calls, except for the one for push to talk. They can have others in front, like "Ctrl+Shift+KeyM".
+/// The keys, except for the one for push to talk. They can have others in front, like "Ctrl+Shift+KeyM".
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct KeySettings {
@@ -238,6 +269,10 @@ pub struct KeySettings {
 	pub camera: Option<String>,
 	pub screen: Option<String>,
 	pub leave: Option<String>,
+	pub hush: Option<String>,
+	pub window: Option<String>,
+	pub next_unread: Option<String>,
+	pub previous_unread: Option<String>,
 	/// Ask the desktop for keys that work in other windows too. It had another name in the file when it was off by
 	/// default, so that nobody keeps that by accident.
 	#[serde(rename = "from_desktop")]
@@ -271,12 +306,10 @@ pub enum Codec {
 #[serde(default)]
 pub struct NotificationSettings {
 	pub messages: bool,
-	pub sound: bool,
 	/// Whether they say what is in the message.
 	pub show_text: bool,
-	pub ringtone: bool,
-	/// When someone joins or leaves the call that we are in.
-	pub call_sounds: bool,
+	/// Also when someone pins a message.
+	pub pins: bool,
 	/// Make noise when someone pokes us. Without it, a poke is a message like any other.
 	pub pokes: bool,
 }
@@ -300,6 +333,8 @@ impl Default for Settings {
 			people: BTreeMap::new(),
 			keys: KeySettings::default(),
 			notifications: NotificationSettings::default(),
+			sounds: Sounds::default(),
+			start: StartSettings::default(),
 			music_bot: MusicBotSettings::default(),
 		}
 	}
@@ -340,6 +375,10 @@ impl Default for KeySettings {
 			camera: None,
 			screen: None,
 			leave: None,
+			hush: None,
+			window: None,
+			next_unread: Some("Alt+Shift+ArrowDown".into()),
+			previous_unread: Some("Alt+Shift+ArrowUp".into()),
 			everywhere: true,
 		}
 	}
@@ -363,11 +402,153 @@ impl Default for NotificationSettings {
 	fn default() -> Self {
 		Self {
 			messages: true,
-			sound: true,
 			show_text: true,
-			ringtone: true,
-			call_sounds: true,
+			pins: true,
 			pokes: true,
+		}
+	}
+}
+
+/// Something that can be heard when it happens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SoundEvent {
+	Message,
+	/// A message that is for us in particular.
+	Mention,
+	Poke,
+	/// Someone calls us. This one goes on until someone answers.
+	Call,
+	/// Someone joins the call that we're in.
+	Joined,
+	Left,
+	/// Our own microphone.
+	MicrophoneOn,
+	MicrophoneOff,
+}
+
+impl SoundEvent {
+	pub const ALL: [Self; 8] = [
+		Self::Message,
+		Self::Mention,
+		Self::Poke,
+		Self::Call,
+		Self::Joined,
+		Self::Left,
+		Self::MicrophoneOn,
+		Self::MicrophoneOff,
+	];
+
+	/// The name of the file that someone chose for it.
+	pub fn id(self) -> &'static str {
+		match self {
+			Self::Message => "message",
+			Self::Mention => "mention",
+			Self::Poke => "poke",
+			Self::Call => "call",
+			Self::Joined => "joined",
+			Self::Left => "left",
+			Self::MicrophoneOn => "microphone_on",
+			Self::MicrophoneOff => "microphone_off",
+		}
+	}
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EventSound {
+	pub is_on: bool,
+	/// In percent, on top of the one for all of them.
+	pub volume: u32,
+	/// Something else than the sound that comes with Fluster.
+	pub file: Option<SoundFile>,
+}
+
+/// Our own copy of a file, so that it doesn't matter what happens to the original.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SoundFile {
+	/// What the original was called.
+	pub name: String,
+	pub path: PathBuf,
+}
+
+impl Default for EventSound {
+	fn default() -> Self {
+		Self {
+			is_on: true,
+			volume: 100,
+			file: None,
+		}
+	}
+}
+
+/// What there is to hear outside of voices.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Sounds {
+	/// Of all of them, in percent.
+	pub volume: u32,
+	/// The ones where something was changed.
+	events: BTreeMap<SoundEvent, EventSound>,
+}
+
+impl Default for Sounds {
+	fn default() -> Self {
+		Self {
+			volume: 100,
+			events: BTreeMap::new(),
+		}
+	}
+}
+
+impl Sounds {
+	pub fn get(&self, event: SoundEvent) -> EventSound {
+		self.events.get(&event).cloned().unwrap_or_default()
+	}
+
+	pub fn change(&mut self, event: SoundEvent, change: impl FnOnce(&mut EventSound)) {
+		let mut sound = self.get(event);
+		change(&mut sound);
+		match sound == EventSound::default() {
+			true => self.events.remove(&event),
+			false => self.events.insert(event, sound),
+		};
+	}
+}
+
+/// What happens when Fluster starts, and when its window is closed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StartSettings {
+	/// Stay in the tray without a window until someone asks for it.
+	pub is_hidden: bool,
+	/// The icon in the tray.
+	pub tray: bool,
+	/// Closing the window only hides it, if there is a tray.
+	pub close_to_tray: bool,
+	/// Someone who closes the window for the first time gets told where it went.
+	pub knows_tray: bool,
+	/// The voice channel to join.
+	pub join: Option<Id>,
+	pub is_muted: bool,
+	pub is_deaf: bool,
+	/// Go back to the channel that was open the last time.
+	pub restore_channel: bool,
+	pub last_channel: Option<Id>,
+}
+
+impl Default for StartSettings {
+	fn default() -> Self {
+		Self {
+			is_hidden: false,
+			tray: true,
+			close_to_tray: true,
+			knows_tray: false,
+			join: None,
+			is_muted: false,
+			is_deaf: false,
+			restore_channel: true,
+			last_channel: None,
 		}
 	}
 }
@@ -413,6 +594,10 @@ impl Settings {
 			KeyAction::Camera => &self.keys.camera,
 			KeyAction::Screen => &self.keys.screen,
 			KeyAction::Leave => &self.keys.leave,
+			KeyAction::Hush => &self.keys.hush,
+			KeyAction::Window => &self.keys.window,
+			KeyAction::NextUnread => &self.keys.next_unread,
+			KeyAction::PreviousUnread => &self.keys.previous_unread,
 		}
 		.as_deref()
 	}
@@ -480,6 +665,10 @@ impl Settings {
 			KeyAction::Camera => &mut self.keys.camera,
 			KeyAction::Screen => &mut self.keys.screen,
 			KeyAction::Leave => &mut self.keys.leave,
+			KeyAction::Hush => &mut self.keys.hush,
+			KeyAction::Window => &mut self.keys.window,
+			KeyAction::NextUnread => &mut self.keys.next_unread,
+			KeyAction::PreviousUnread => &mut self.keys.previous_unread,
 		}
 	}
 }
@@ -489,9 +678,15 @@ fn path() -> Option<PathBuf> {
 }
 
 fn load_from(path: &Path) -> Option<Settings> {
-	let mut settings: Settings = serde_json::from_slice(&fs::read(path).ok()?)
+	let file = fs::read(path).ok()?;
+	let mut settings: Settings = serde_json::from_slice(&file)
 		.inspect_err(|e| tracing::warn!("Ignoring {}: {e}", path.display()))
 		.ok()?;
+	read_old_sounds(&file, &mut settings.sounds);
+	settings.sounds.volume = settings.sounds.volume.min(MAX_VOLUME);
+	for sound in settings.sounds.events.values_mut() {
+		sound.volume = sound.volume.min(MAX_VOLUME);
+	}
 	// Someone may have written it by hand.
 	settings.zoom = settings.zoom.clamp(MIN_ZOOM, MAX_ZOOM);
 	let sound = &mut settings.sound;
@@ -515,6 +710,34 @@ fn load_from(path: &Path) -> Option<Settings> {
 	screen.bitrate = screen.bitrate.clamp(MIN_BITRATE, MAX_BITRATE);
 	settings.music_bot.clamp();
 	Some(settings)
+}
+
+/// Before there was a page about sounds, some of them could be turned off with the notifications.
+fn read_old_sounds(file: &[u8], sounds: &mut Sounds) {
+	#[derive(Deserialize)]
+	struct Old {
+		sounds: Option<serde::de::IgnoredAny>,
+		#[serde(default)]
+		notifications: BTreeMap<String, bool>,
+	}
+	let Ok(old) = serde_json::from_slice::<Old>(file) else {
+		return;
+	};
+	if old.sounds.is_some() {
+		return;
+	}
+	let events = [
+		("sound", vec![SoundEvent::Message, SoundEvent::Mention]),
+		("ringtone", vec![SoundEvent::Call]),
+		("call_sounds", vec![SoundEvent::Joined, SoundEvent::Left]),
+	];
+	for (name, events) in events {
+		if old.notifications.get(name) == Some(&false) {
+			for event in events {
+				sounds.change(event, |sound| sound.is_on = false);
+			}
+		}
+	}
 }
 
 fn save_to(path: &Path, settings: &Settings) -> io::Result<()> {
@@ -571,7 +794,8 @@ mod tests {
 			..Settings::default()
 		};
 		settings.sound.microphone = Some("alsa_input.usb".into());
-		settings.notifications.sound = false;
+		settings.sounds.change(SoundEvent::Poke, |sound| sound.volume = 30);
+		settings.start.join = Some(Id(1523499834597638144));
 		settings.screen.codec = Codec::H264;
 		settings.screen.max_height = None;
 		let quiet = PersonSound {
@@ -608,6 +832,20 @@ mod tests {
 		let mut settings = load_from(&path).unwrap();
 		assert!(settings.keys.everywhere);
 		settings.keys.everywhere = false;
+		save_to(&path, &settings).unwrap();
+		assert_eq!(load_from(&path), Some(settings));
+
+		// Whoever turned a sound off doesn't want to hear it again.
+		fs::write(
+			&path,
+			r#"{"notifications": {"messages": true, "sound": false, "ringtone": true}}"#,
+		)
+		.unwrap();
+		let mut settings = load_from(&path).unwrap();
+		let is_on = |settings: &Settings, event| settings.sounds.get(event).is_on;
+		assert!(!is_on(&settings, SoundEvent::Message) && !is_on(&settings, SoundEvent::Mention));
+		assert!(is_on(&settings, SoundEvent::Call) && is_on(&settings, SoundEvent::Left));
+		settings.sounds.change(SoundEvent::Message, |sound| sound.is_on = true);
 		save_to(&path, &settings).unwrap();
 		assert_eq!(load_from(&path), Some(settings));
 

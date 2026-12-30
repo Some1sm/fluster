@@ -780,6 +780,7 @@ pub struct Call {
 pub mod message_type {
 	pub const DEFAULT: u32 = 0;
 	pub const CALL: u32 = 3;
+	pub const PINNED: u32 = 6;
 	pub const THREAD_CREATED: u32 = 18;
 	pub const REPLY: u32 = 19;
 	/// The first one in a thread, with a copy of the message that it's about.

@@ -3,7 +3,7 @@ name = "fluster"
 description = "A native desktop client for Fluxer."
 authors = ["Speykious", "Some1sm"]
 license = "AGPL-3.0"
-version = "0.13.0"
+version = "0.14.0"
 edition = "2024"
 repository = "https://github.com/Some1sm/fluster"
 
@@ -49,6 +49,17 @@ livekit-protocol = "=0.7.1"
 nnnoiseless = { version = "0.5.2", default-features = false }
 webrtc-sys = "=0.3.23"
 cxx = "1.0"
+# Reads the sound files that people choose for their notifications.
+symphonia = { version = "0.6.1", default-features = false, features = [
+	"aac",
+	"flac",
+	"isomp4",
+	"mp3",
+	"ogg",
+	"pcm",
+	"vorbis",
+	"wav",
+] }
 
 # Windowing
 arboard = { version = "3.6", features = ["wayland-data-control"] }
@@ -78,7 +89,8 @@ v4l = "0.14"
 # The same ones that winit has. They tell the desktop which window its dialogs belong to.
 url = "2.5"
 wayland-client = { version = "0.31", features = ["system"] }
-wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+wayland-protocols-plasma = { version = "0.3", features = ["client"] }
 zbus = { version = "5", default-features = false, features = ["tokio"] }
 
 

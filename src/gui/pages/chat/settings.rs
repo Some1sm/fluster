@@ -18,7 +18,7 @@
  */
 //! The settings page. It covers everything next to the list of communities.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rust_i18n::t;
 use uing::{
@@ -43,12 +43,15 @@ use crate::{
 		keys,
 		theme::*,
 	},
-	net::{desktop::DesktopKeys, types::Status},
+	net::{
+		desktop::DesktopKeys,
+		types::{Id, Status, channel_type},
+	},
 	settings::{
 		Codec, KeyAction, MAX_BITRATE, MAX_NOISE_STRENGTH, MAX_TALK_RELEASE, MAX_VOLUME, MAX_ZOOM, MIN_BITRATE,
-		MIN_ZOOM, NoiseFilter, Settings, SharedSound, SoundSettings, VoiceMode,
+		MIN_ZOOM, NoiseFilter, Settings, SharedSound, SoundEvent, SoundSettings, VoiceMode,
 	},
-	voice::{CameraTest, Devices, Ringtone, SoundTest, StreamId, TestPhase},
+	voice::{CameraTest, Devices, SoundTest, StreamId, TestPhase, sounds::Player},
 };
 
 mod bots;
@@ -66,7 +69,9 @@ pub enum Section {
 	Screen,
 	Keys,
 	Notifications,
+	Sounds,
 	Appearance,
+	Start,
 	Bots,
 }
 
@@ -79,6 +84,7 @@ pub enum Picker {
 	Community,
 	MusicChannel,
 	MusicRole,
+	StartChannel,
 }
 
 impl Picker {
@@ -97,10 +103,12 @@ pub struct SettingsPage {
 	pub sound_test: SoundTest,
 	/// The next key is going to do this.
 	pub choosing_key: Option<KeyAction>,
-	pub speaker_test: Option<(Ringtone, Instant)>,
+	pub speaker_test: Option<Player>,
 	pub speaker_problem: Option<String>,
 	pub camera_test: Option<CameraTest>,
 	pub camera_problem: Option<String>,
+	/// Whether there's a file for that. It's looked up when a section is opened.
+	pub starts_with_desktop: bool,
 }
 
 impl SettingsPage {
@@ -119,9 +127,7 @@ impl SettingsPage {
 		if self.section == Section::Voice {
 			self.sound_test.update(&settings.sound);
 		}
-		if (self.speaker_test.as_ref()).is_some_and(|(_, start)| start.elapsed() >= Ringtone::ONCE) {
-			self.speaker_test = None;
-		}
+		self.speaker_test.take_if(|player| player.is_over());
 	}
 }
 
@@ -147,7 +153,9 @@ pub fn settings(view: &View, ui: &mut UiContext, page: &SettingsPage) -> WidgetR
 			(Section::Screen, PhosphorIcon::Monitor, t!("settings.screen")),
 			(Section::Keys, PhosphorIcon::Keyboard, t!("keys.title")),
 			(Section::Notifications, PhosphorIcon::Bell, t!("settings.notifications")),
+			(Section::Sounds, PhosphorIcon::SpeakerHigh, t!("sounds.title")),
 			(Section::Appearance, PhosphorIcon::Palette, t!("settings.appearance")),
+			(Section::Start, PhosphorIcon::Browser, t!("start.title")),
 			(Section::Bots, PhosphorIcon::Robot, t!("bots.title")),
 		];
 		for (i, (section, icon, name)) in sections.into_iter().enumerate() {
@@ -214,7 +222,9 @@ pub fn settings(view: &View, ui: &mut UiContext, page: &SettingsPage) -> WidgetR
 					Section::Screen => content.screen(ui),
 					Section::Keys => content.keys(ui),
 					Section::Notifications => content.notifications(ui),
+					Section::Sounds => content.sounds(ui),
 					Section::Appearance => content.appearance(ui),
+					Section::Start => content.start(ui),
 					Section::Bots => content.bots(ui),
 				}
 				ui.add_child(area, column);
@@ -636,6 +646,21 @@ impl Content<'_> {
 		let (label, url) = (t!("settings.website"), view.chat.webapp.clone());
 		self.button(ui, wk!(), PhosphorIcon::Browser, &label, Action::OpenUrl(url));
 
+		if let Some((in_wallet, problem)) = &view.chat.login_place {
+			self.divider(ui, wk!());
+			self.heading(ui, wk!(), &t!("login.place"));
+			let (about, label) = match in_wallet {
+				true => (t!("login.in_wallet"), t!("login.use_file")),
+				false => (t!("login.in_file"), t!("login.use_wallet")),
+			};
+			self.note(ui, wk!(), &about, theme.text_tertiary);
+			if let Some(problem) = problem {
+				self.note(ui, wk!(), problem, theme.status_danger);
+			}
+			let action = Action::KeepLogin { in_wallet: !in_wallet };
+			self.button(ui, wk!(), PhosphorIcon::Key, &label, action);
+		}
+
 		self.divider(ui, wk!());
 		// The first click only asks.
 		let (label, action) = match view.chat.confirm_sign_out {
@@ -854,6 +879,10 @@ impl Content<'_> {
 			(KeyAction::Camera, t!("keys.camera")),
 			(KeyAction::Screen, t!("keys.screen")),
 			(KeyAction::Leave, t!("keys.leave")),
+			(KeyAction::Hush, t!("keys.hush")),
+			(KeyAction::Window, t!("keys.window")),
+			(KeyAction::NextUnread, t!("keys.next_unread")),
+			(KeyAction::PreviousUnread, t!("keys.previous_unread")),
 		];
 		for (i, (action, name)) in keys.into_iter().enumerate() {
 			self.key(ui, wk!(i), action, &name);
@@ -877,7 +906,7 @@ impl Content<'_> {
 		ui.add_child(labels, name);
 		let from_desktop = self.view.chat.desktop_key_name(action);
 		let ours = self.settings().key(action).filter(|_| from_desktop.is_none());
-		let is_desktop_ready = self.is_desktop_ready();
+		let is_desktop_ready = self.is_desktop_ready() && action.is_for_desktop();
 		if is_desktop_ready && let Some(name) = ours {
 			let tp = theme.tp_regular(FONT_SIZE_XS).color(theme.text_tertiary);
 			let text = t!("keys.only_here", key => keys::describe(name));
@@ -1181,31 +1210,192 @@ impl Content<'_> {
 		if self.view.store.is_busy() {
 			let color = self.theme().text_warning;
 			self.note(ui, wk!(), &t!("settings.busy"), color);
+		} else if self.view.chat.is_desktop_quiet {
+			let color = self.theme().text_warning;
+			self.note(ui, wk!(), &t!("settings.desktop_quiet"), color);
 		}
 
 		let (name, about) = (t!("settings.messages"), t!("settings.messages_about"));
 		let is_on = self.switch(ui, wk!(), &name, &about, chosen.messages);
 		self.change(|settings| settings.notifications.messages = is_on);
 		if chosen.messages {
-			let is_on = self.switch(ui, wk!(), &t!("settings.message_sound"), "", chosen.sound);
-			self.change(|settings| settings.notifications.sound = is_on);
 			let (name, about) = (t!("settings.show_text"), t!("settings.show_text_about"));
 			let is_on = self.switch(ui, wk!(), &name, &about, chosen.show_text);
 			self.change(|settings| settings.notifications.show_text = is_on);
+			let (name, about) = (t!("settings.pins"), t!("settings.pins_about"));
+			let is_on = self.switch(ui, wk!(), &name, &about, chosen.pins);
+			self.change(|settings| settings.notifications.pins = is_on);
 		}
-		self.divider(ui, wk!());
-		let (name, about) = (t!("settings.ringtone"), t!("settings.ringtone_about"));
-		let is_on = self.switch(ui, wk!(), &name, &about, chosen.ringtone);
-		self.change(|settings| settings.notifications.ringtone = is_on);
-		let (name, about) = (t!("settings.call_sounds"), t!("settings.call_sounds_about"));
-		let is_on = self.switch(ui, wk!(), &name, &about, chosen.call_sounds);
-		self.change(|settings| settings.notifications.call_sounds = is_on);
 		let (name, about) = (t!("settings.pokes"), t!("settings.pokes_about"));
 		let is_on = self.switch(ui, wk!(), &name, &about, chosen.pokes);
 		self.change(|settings| settings.notifications.pokes = is_on);
 		self.divider(ui, wk!());
 		let label = t!("settings.test_notification");
 		self.button(ui, wk!(), PhosphorIcon::Bell, &label, Action::TestNotification);
+		self.note(
+			ui,
+			wk!(),
+			&t!("settings.notification_sounds"),
+			self.theme().text_tertiary,
+		);
+	}
+
+	fn sounds(&self, ui: &mut UiContext) {
+		let sounds = &self.settings().sounds;
+		self.title(ui, wk!(), &t!("sounds.title"));
+		self.note(ui, wk!(), &t!("sounds.about"), self.theme().text_tertiary);
+		let volume = self.volume(ui, wk!(), &t!("sounds.volume"), sounds.volume);
+		self.change(|settings| settings.sounds.volume = volume);
+		for (i, event) in SoundEvent::ALL.into_iter().enumerate() {
+			self.divider(ui, wk!(i));
+			self.sound(ui, wk!(i), event);
+		}
+	}
+
+	/// One thing that makes a sound.
+	fn sound(&self, ui: &mut UiContext, key: WidgetKey, event: SoundEvent) {
+		let theme = self.theme();
+		let sound = self.settings().sounds.get(event);
+		let (name, about) = match event {
+			SoundEvent::Message => (t!("sounds.message"), t!("sounds.message_about")),
+			SoundEvent::Mention => (t!("sounds.mention"), t!("sounds.mention_about")),
+			SoundEvent::Poke => (t!("sounds.poke"), t!("sounds.poke_about")),
+			SoundEvent::Call => (t!("sounds.call"), t!("sounds.call_about")),
+			SoundEvent::Joined => (t!("sounds.joined"), "".into()),
+			SoundEvent::Left => (t!("sounds.left"), "".into()),
+			SoundEvent::MicrophoneOn => (t!("sounds.microphone_on"), "".into()),
+			SoundEvent::MicrophoneOff => (t!("sounds.microphone_off"), "".into()),
+		};
+		let is_on = self.switch(ui, key, &name, &about, sound.is_on);
+		if is_on != sound.is_on {
+			self.change(|settings| settings.sounds.change(event, |sound| sound.is_on = is_on));
+		}
+		if !sound.is_on {
+			return;
+		}
+
+		let row = (ui.build_widget(wk!([key])))
+			.size_wh(FILL, HUG_ROUND)
+			.flex_row(SPACING_2)
+			.build();
+		let play = (ButtonBuilder::new())
+			.style(ButtonStyle::Secondary)
+			.size(ButtonSize::Small)
+			.icon_start(Some(PhosphorIcon::Play))
+			.build(ui, theme, wk!([key]));
+		if play.l_clicked() {
+			self.view.act(Action::TestSound(event));
+		}
+		ui.add_child(row, play);
+		const FILE_WIDTH: f32 = 200.0;
+		let file = sound.file.as_ref().map(|file| file.name.as_str());
+		let pick = (ButtonBuilder::new())
+			.style(ButtonStyle::Secondary)
+			.size(ButtonSize::Small)
+			.width(fixed(FILE_WIDTH))
+			.icon_start(Some(PhosphorIcon::File))
+			.label(Some(&match file {
+				Some(name) => shorten(name, 20).into(),
+				None => t!("sounds.choose"),
+			}))
+			.build(ui, theme, wk!([key]));
+		if pick.l_clicked() {
+			self.view.act(Action::PickSound(event));
+		}
+		ui.add_child(row, pick);
+		if file.is_some() {
+			let reset = (ButtonBuilder::new())
+				.style(ButtonStyle::GhostMuted)
+				.size(ButtonSize::Small)
+				.icon_start(Some(PhosphorIcon::X))
+				.build(ui, theme, wk!([key]));
+			if reset.l_clicked() {
+				self.change(|settings| settings.sounds.change(event, |sound| sound.file = None));
+			}
+			ui.add_child(row, reset);
+		}
+		let mut volume = sound.volume;
+		let tp = theme.tp_regular(FONT_SIZE_SM).color(theme.text_tertiary);
+		let number = (ui.label(wk!([key]), &format!("{volume} %"), &tp))
+			.anchorigin(Anchor::CENTER_RIGHT)
+			.build();
+		// Buttons on the left, the number on the right.
+		let width = (self.width - FILE_WIDTH - 170.0).max(60.0);
+		let bar = slider(ui, theme, wk!([key]), width, &mut volume, (0, MAX_VOLUME), 5);
+		let holder = (ui.build_widget(wk!([key])))
+			.size_hug_round()
+			.anchorigin(Anchor::CENTER_RIGHT)
+			.pad_trbl(0.0, 56.0, 0.0, 0.0)
+			.build();
+		ui.add_child(holder, bar);
+		let line = ui.build_widget(wk!([key])).size_wh(FILL, HUG_ROUND).build();
+		ui.add_child(line, row);
+		ui.add_child(line, holder);
+		ui.add_child(line, number);
+		ui.add_child(self.column, line);
+		if volume != sound.volume {
+			self.change(|settings| settings.sounds.change(event, |sound| sound.volume = volume));
+		}
+	}
+
+	/// What happens when Fluster starts, and when its window is closed.
+	fn start(&self, ui: &mut UiContext) {
+		let start = &self.settings().start;
+		self.title(ui, wk!(), &t!("start.title"));
+		let was_on = self.page.starts_with_desktop;
+		let is_on = self.switch(ui, wk!(), &t!("start.with_desktop"), "", was_on);
+		if is_on != was_on {
+			self.view.act(Action::StartWithDesktop(is_on));
+		}
+		if start.tray {
+			let (name, about) = (t!("start.hidden"), t!("start.hidden_about"));
+			let is_on = self.switch(ui, wk!(), &name, &about, start.is_hidden);
+			self.change(|settings| settings.start.is_hidden = is_on);
+		}
+		let (name, about) = (t!("start.restore"), t!("start.restore_about"));
+		let is_on = self.switch(ui, wk!(), &name, &about, start.restore_channel);
+		self.change(|settings| settings.start.restore_channel = is_on);
+
+		self.divider(ui, wk!());
+		let (name, about) = (t!("start.tray"), t!("start.tray_about"));
+		let is_on = self.switch(ui, wk!(), &name, &about, start.tray);
+		self.change(|settings| settings.start.tray = is_on);
+		if start.tray {
+			let (name, about) = (t!("start.close"), t!("start.close_about"));
+			let is_on = self.switch(ui, wk!(), &name, &about, start.close_to_tray);
+			self.change(|settings| settings.start.close_to_tray = is_on);
+		}
+
+		self.divider(ui, wk!());
+		self.heading(ui, wk!(), &t!("start.join"));
+		self.note(ui, wk!(), &t!("start.join_about"), self.theme().text_tertiary);
+		let store = self.view.store;
+		let channels: Vec<_> = (store.guilds.iter())
+			.flat_map(|guild| {
+				(sidebar::ordered_channels(guild).into_iter())
+					.filter(|channel| channel.kind == channel_type::GUILD_VOICE)
+					.map(|channel| {
+						let name = format!("{} — {}", store.channel_name(channel), guild.name);
+						(channel.id.to_string(), name)
+					})
+			})
+			.collect();
+		let choices: Vec<_> = channels.iter().map(|(id, name)| (id.as_str(), name.as_str())).collect();
+		let chosen = start.join.map(|id| id.to_string());
+		let nothing = t!("start.join_nothing");
+		let picked = self.picker(ui, wk!(), Picker::StartChannel, &nothing, &choices, chosen.as_deref());
+		if let Some(id) = picked {
+			let id = id.and_then(|id| id.parse().ok()).map(Id);
+			self.view.act(Action::JoinAtStart(id));
+		}
+		if start.join.is_some() {
+			let is_on = self.switch(ui, wk!(), &t!("start.muted"), "", start.is_muted || start.is_deaf);
+			if !start.is_deaf {
+				self.change(|settings| settings.start.is_muted = is_on);
+			}
+			let is_on = self.switch(ui, wk!(), &t!("start.deaf"), "", start.is_deaf);
+			self.change(|settings| settings.start.is_deaf = is_on);
+		}
 	}
 
 	fn appearance(&self, ui: &mut UiContext) {
@@ -1240,6 +1430,14 @@ pub fn zoom_in(zoom: u32) -> u32 {
 
 pub fn zoom_out(zoom: u32) -> u32 {
 	(zoom - ZOOM_STEP.min(zoom)).max(MIN_ZOOM)
+}
+
+/// Long names lose their end.
+fn shorten(name: &str, most: usize) -> String {
+	match name.char_indices().nth(most) {
+		Some((end, _)) => format!("{}…", name[..end].trim_end()),
+		None => name.to_owned(),
+	}
 }
 
 /// Minutes and seconds.

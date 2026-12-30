@@ -55,10 +55,10 @@ use tokio::{
 
 use crate::{
 	net::{Event, Events, Image, types::Id},
-	settings::{Codec, PersonSound, Settings},
+	settings::{Codec, PersonSound, Settings, SoundEvent},
 };
-use audio::{Audio, Chime};
-pub use audio::{Ringtone, SoundDevice, SoundTest, TestPhase};
+use audio::Audio;
+pub use audio::{SoundDevice, SoundTest, TestPhase};
 use capture::{Capture, CaptureEvent, Source};
 use processing::Listener;
 pub use processing::{KeySource, TalkKey};
@@ -74,6 +74,7 @@ mod processing;
 mod quality;
 mod screen;
 mod screen_sound;
+pub mod sounds;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 /// Sound normally comes every 10 ms.
@@ -400,7 +401,7 @@ impl Engine {
 		is_muted: bool,
 		is_deaf: bool,
 		settings: Settings,
-		talk_key: TalkKey,
+		keys: (TalkKey, TalkKey),
 		events: Events,
 	) -> Self {
 		let (commands, receiver) = unbounded_channel();
@@ -419,7 +420,7 @@ impl Engine {
 				.enable_all()
 				.build();
 			match runtime {
-				Ok(runtime) => runtime.block_on(run(grant, is_muted, is_deaf, settings, talk_key, receiver, output)),
+				Ok(runtime) => runtime.block_on(run(grant, is_muted, is_deaf, settings, keys, receiver, output)),
 				Err(e) => output.send(VoiceEvent::Ended(e.to_string())),
 			}
 		};
@@ -438,7 +439,7 @@ async fn run(
 	is_muted: bool,
 	is_deaf: bool,
 	settings: Settings,
-	talk_key: TalkKey,
+	keys: (TalkKey, TalkKey),
 	mut commands: UnboundedReceiver<VoiceCommand>,
 	output: Output,
 ) {
@@ -490,7 +491,7 @@ async fn run(
 		meter: Meter::default(),
 		people,
 	};
-	call.start_audio(is_deaf, talk_key).await;
+	call.start_audio(is_deaf, keys).await;
 	call.subscribe();
 	call.output.send(VoiceEvent::Connected);
 	for command in early_commands {
@@ -555,12 +556,12 @@ struct Sending {
 }
 
 impl Call {
-	async fn start_audio(&mut self, is_deaf: bool, talk_key: TalkKey) {
+	async fn start_audio(&mut self, is_deaf: bool, keys: (TalkKey, TalkKey)) {
 		let source = Audio::new_source();
 		let track = LocalAudioTrack::create_audio_track("microphone", RtcAudioSource::Native(source.clone()));
 		let (speakers, connection) = (self.speakers.clone(), self.connection.clone());
 		let on_talking = Box::new(move |is_talking| speakers.set(&connection, is_talking));
-		let audio = Audio::new(&self.settings.sound, source, talk_key, on_talking);
+		let audio = Audio::new(&self.settings.sound, source, keys, on_talking);
 		audio.mute(self.is_muted);
 		audio.deafen(is_deaf);
 		self.report_problems(&audio);
@@ -846,9 +847,9 @@ impl Call {
 			RoomEvent::Connected { .. } => self.subscribe(),
 			RoomEvent::ParticipantConnected(_) => {
 				self.subscribe();
-				self.chime(Chime::Joined);
+				self.chime(SoundEvent::Joined);
 			}
-			RoomEvent::ParticipantDisconnected(_) => self.chime(Chime::Left),
+			RoomEvent::ParticipantDisconnected(_) => self.chime(SoundEvent::Left),
 			RoomEvent::TrackPublished {
 				publication,
 				participant,
@@ -879,14 +880,14 @@ impl Call {
 		None
 	}
 
-	fn chime(&self, chime: Chime) {
+	fn chime(&self, event: SoundEvent) {
 		// When we lose the connection, it only looks like everyone leaves and comes back.
 		let is_connected = self.room.connection_state() == ConnectionState::Connected;
 		if let Some(audio) = &self.audio
-			&& self.settings.notifications.call_sounds
 			&& is_connected
+			&& let Some(samples) = sounds::samples(event, &self.settings.sounds)
 		{
-			audio.chime(chime);
+			audio.chime(event, samples);
 		}
 	}
 

@@ -111,6 +111,16 @@ fn first(card: &Card, ui: &mut UiContext, channel: &Channel) {
 		}
 	}
 
+	if channel.kind == channel_type::GUILD_VOICE {
+		let (label, wanted) = match view.chat.settings.start.join == Some(channel.id) {
+			true => (t!("channel.no_join_at_start"), None),
+			false => (t!("channel.join_at_start"), Some(channel.id)),
+		};
+		if card.item(ui, wk!(), PhosphorIcon::SpeakerHigh, &label) {
+			card.finish(Action::JoinAtStart(wanted));
+		}
+	}
+
 	if channel.is_thread() {
 		return;
 	}

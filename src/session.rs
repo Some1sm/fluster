@@ -34,6 +34,12 @@ pub struct Session {
 	/// Kept out of the file after signing out, while the server stays.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub token: Option<String>,
+	/// The desktop keeps the token, so it's not in the file.
+	#[serde(default)]
+	pub in_wallet: bool,
+	/// The person doesn't want it there.
+	#[serde(default)]
+	pub prefers_file: bool,
 }
 
 fn path() -> Option<PathBuf> {
@@ -59,6 +65,9 @@ fn load_from(path: &Path) -> Option<Session> {
 fn save_to(path: &Path, session: &Session) -> io::Result<()> {
 	use io::Write;
 
+	let mut session = session.clone();
+	session.token.take_if(|_| session.in_wallet);
+
 	if let Some(folder) = path.parent() {
 		fs::create_dir_all(folder)?;
 	}
@@ -71,7 +80,7 @@ fn save_to(path: &Path, session: &Session) -> io::Result<()> {
 	#[cfg(unix)]
 	std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
 	let mut file = options.open(&temp)?;
-	file.write_all(&serde_json::to_vec_pretty(session)?)?;
+	file.write_all(&serde_json::to_vec_pretty(&session)?)?;
 	file.sync_all()?;
 	fs::rename(&temp, path)
 }
@@ -90,10 +99,21 @@ mod tests {
 			let session = Session {
 				server: "https://chat.example.com".into(),
 				token,
+				..Session::default()
 			};
 			save_to(&path, &session).unwrap();
 			assert_eq!(load_from(&path), Some(session));
 		}
+		let session = Session {
+			token: Some("secret".into()),
+			in_wallet: true,
+			..Session::default()
+		};
+		save_to(&path, &session).unwrap();
+		assert!(!fs::read_to_string(&path).unwrap().contains("secret"));
+		assert!(load_from(&path).unwrap().in_wallet);
+		fs::write(&path, r#"{"server": "a", "token": "b"}"#).unwrap();
+		assert_eq!(load_from(&path).unwrap().token.as_deref(), Some("b"));
 
 		#[cfg(unix)]
 		{

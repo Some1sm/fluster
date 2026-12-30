@@ -27,6 +27,13 @@ login:
   missing_fields: Enter your username and password first.
   unreachable: Can't reach the server. Fluster keeps trying…
 
+  place: Where your login is kept
+  in_wallet: In the password store of your desktop, for example KWallet. Other users can't read it, and neither can anyone who only has your disk.
+  in_file: In a file that only your user can read.
+  use_wallet: Keep it in the password store
+  use_file: Keep it in a file
+  no_wallet: "The password store of your desktop doesn't work: %{error}"
+
 chat:
   home: Direct messages
   loading: Loading…
@@ -148,6 +155,66 @@ search:
 notification:
   new_message: New message
   open: Open
+  reply: Reply
+  reply_hint: Your answer…
+  mark_read: Mark as read
+  mute: Mute for 1 hour
+  not_sent: "Your message to %{name} didn't arrive"
+
+tray:
+  show: Show Fluster
+  hide: Hide Fluster
+  mute: Mute the microphone
+  deafen: Turn all sound off
+  leave: Leave %{name}
+  quit: Quit
+  unread: New messages
+  mention: 1 message for you
+  mentions: "%{count} messages for you"
+  in_call: "In a call: %{name}"
+  is_muted: Your microphone is off
+  is_deaf: All sound is off
+  still_here: Fluster is still running
+  still_here_about: You find it next to the clock. A right click on it lets you quit, and the settings have a switch for this.
+
+sounds:
+  title: Sounds
+  about: They play on the speakers that you chose for calls. Messages, pokes and calls stay silent while your desktop is on "Do not disturb".
+  volume: Volume of all sounds
+  message: New message
+  message_about: When there's a notification for it.
+  mention: Someone mentions you
+  mention_about: Or answers you, or writes to you directly.
+  poke: Poke
+  poke_about: If you allow them below "Notifications".
+  call: Someone calls you
+  call_about: Rings until you answer. The notification is there either way.
+  joined: Someone joins your call
+  left: Someone leaves your call
+  microphone_on: Your microphone goes on
+  microphone_off: Your microphone goes off
+  choose: Use your own file
+  pick: Choose a sound
+  files: Sounds
+  unreadable: "Can't use that file: %{error}"
+
+start:
+  title: Start and tray
+  with_desktop: Start Fluster when you log in to your computer
+  failed: "That didn't work: %{error}"
+  hidden: Start without a window
+  hidden_about: Fluster only shows up next to the clock. Click it there when you need it.
+  restore: Go back to the last channel
+  restore_about: Opens what you looked at when Fluster was closed.
+  tray: Show Fluster next to the clock
+  tray_about: The icon shows new messages, and has a menu for the microphone and the sound.
+  close: Keep running when the window is closed
+  close_about: You still get messages and calls. Quit with a right click on the icon.
+  join: Join a voice channel at the start
+  join_about: You can also right-click a voice channel for this.
+  join_nothing: Don't join anything
+  muted: With the microphone off
+  deaf: With all sound off
 
 call:
   connected: In a call
@@ -293,14 +360,13 @@ settings:
 
   busy: Your status is "Do not disturb", so there are no notifications right now.
   messages: Show new messages
-  messages_about: Only while you aren't looking at the conversation. Muted channels stay quiet.
-  message_sound: Play a sound with them
+  messages_about: Only while you aren't looking at the conversation. Muted channels stay quiet, unless someone mentions you.
   show_text: Show what's in the message
   show_text_about: Without this, they only say who wrote.
-  ringtone: Ring when someone calls
-  ringtone_about: The notification about the call is there either way.
-  call_sounds: Play a sound when someone joins or leaves
-  call_sounds_about: Only for the call that you are in.
+  pins: Pinned messages
+  pins_about: When someone pins a message in a channel.
+  desktop_quiet: Your desktop is on "Do not disturb", so notifications wait there and make no sound.
+  notification_sounds: Their sounds are below "Sounds". Channels and communities have their own switches when you right-click them.
   pokes: Pokes
   pokes_about: Someone who pokes you is loud and stays on the screen. Turned off, pokes are ordinary messages.
   test_notification: Show one now
@@ -373,6 +439,8 @@ channel:
   invited: "%{name} got an invite."
   notifications: Notifications
   copy_link: Copy the link
+  join_at_start: Join when Fluster starts
+  no_join_at_start: Don't join when Fluster starts
   edit: Edit the channel
   edit_category: Edit the category
   delete: Delete the channel
@@ -488,13 +556,17 @@ share:
 
 keys:
   title: Keys
-  about: "For calls. They can have others in front, like Ctrl or Shift, and mouse buttons work too. Esc keeps the old one."
-  about_desktop: For calls, also while you are in a game or another window. Click a key to change it in the settings of your desktop.
+  about: "They can have others in front, like Ctrl or Shift, and mouse buttons work too. Esc keeps the old one."
+  about_desktop: They also work while you are in a game or another window. Click a key to change it in the settings of your desktop.
   mute: Turn the microphone on or off
   deafen: Turn all sound on or off
   camera: Turn the camera on or off
   screen: Start or stop to share the screen
   leave: Leave the call
+  hush: Microphone off while you hold it
+  window: Show or hide Fluster
+  next_unread: Go to the next unread channel
+  previous_unread: Go to the previous unread channel
   press: Press a key…
   everywhere: Keys for other windows too
   everywhere_about: Your desktop watches the keys, so they work everywhere, and nothing else can use them. Without this, they only work in this window.

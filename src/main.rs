@@ -33,7 +33,7 @@ use winit::{
 	window::{Icon, Theme, Window, WindowAttributes},
 };
 
-use crate::gui::{FlusterApp, MainScene, Scene};
+use crate::gui::{FlusterApp, MainScene, Scene, Visibility};
 
 mod bots;
 mod call;
@@ -71,6 +71,13 @@ fn main() {
 		.with_target("pulseaudio", LevelFilter::OFF);
 	tracing_subscriber::registry().with(format).with(filter).init();
 
+	if net::instance::show_other() {
+		tracing::info!("Fluster runs already, so this one isn't needed.");
+		return;
+	}
+	let start = settings::Settings::load().start;
+	let is_hidden = start.is_hidden && start.tray;
+
 	#[cfg(debug_assertions)]
 	dioxus_devtools::connect_subsecond();
 
@@ -103,11 +110,17 @@ fn main() {
 		WindowAttributesExtX11::with_name(attributes, "fluster", "fluster")
 	};
 
-	let mut app = FlusterApp::new(window_attributes, event_loop.create_proxy(), make_scene);
+	let mut app = FlusterApp::new(window_attributes, event_loop.create_proxy(), make_scene, is_hidden);
 
 	event_loop.run_app(&mut app).unwrap();
 }
 
-fn make_scene(window: Arc<Window>, wake: EventLoopProxy<()>, scale_factor: f32, viewport: Vec2) -> Box<dyn Scene> {
-	Box::new(MainScene::new(window, wake, scale_factor, viewport))
+fn make_scene(
+	window: Arc<Window>,
+	wake: EventLoopProxy<()>,
+	visibility: Visibility,
+	scale_factor: f32,
+	viewport: Vec2,
+) -> Box<dyn Scene> {
+	Box::new(MainScene::new(window, wake, visibility, scale_factor, viewport))
 }

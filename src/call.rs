@@ -105,6 +105,11 @@ impl Calls {
 		self.current.as_ref().is_some_and(|call| call.channel == channel)
 	}
 
+	/// For the start. Later, there are others who have to know about it.
+	pub fn start_with(&mut self, is_muted: bool, is_deaf: bool) {
+		(self.is_muted, self.is_deaf) = (is_muted, is_deaf);
+	}
+
 	/// Enter a voice channel or a call. With `ring`, everyone else in the conversation is called too.
 	pub fn join(&mut self, guild: Option<Id>, channel: Id, ring: bool) -> Vec<Effect> {
 		if self.is_in(channel) {

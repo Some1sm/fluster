@@ -49,10 +49,15 @@ small changes, are in [vendor](vendor). Each one has a Readme.md that says what 
 - **Voice and video**: voice channels, and calls in direct messages and groups with ringing. With your camera,
   screen sharing with sound, and watching what others share, also in fullscreen, all end-to-end encrypted if the server wants that.
 - **Sending files**: with the paperclip, by pasting files or a picture, or by dropping them on the window.
-- **Desktop notifications** for messages and calls. They follow the notification settings of your account, and
-  you can answer or decline a call right there.
+- **Desktop notifications** for messages, pokes and calls, with the picture of who it is. You can write an answer, mark the
+  channel as read or mute it for an hour right there, and answer or decline calls. They follow the notification settings of
+  your account, and the *Do not disturb* of your desktop.
+- **An icon in the tray** with the number of messages for you. A right click on it mutes the microphone, turns all sound
+  off, leaves the call or quits. Closing the window keeps Fluster running there, see [below](#start-and-tray).
+- **Your login in KWallet**, GNOME Keyring or whatever else your desktop has for passwords, see [below](#your-login).
 - **How good the connection is**: ping, lost packets, jitter and speed of the call. Click the line below *In a call*.
-- **A sound** when someone joins or leaves the call that you're in.
+- **Sounds** for messages, mentions, pokes, calls, people who join or leave your call, and your microphone. Each one can be
+  turned off, made louder or quieter, or replaced with a file of yours (WAV, MP3, OGG, FLAC and more).
 - **Search**, in one channel or in a whole community, and jumping to what you found.
 - **Settings**, behind the gear at the bottom left: your status, which microphone, speakers and camera to use and
   how loud, codec, resolution, frame rate and bitrate for screen sharing, what notifications show, and the zoom.
@@ -89,13 +94,29 @@ Calls:
 
 Files and notifications:
 
-- Notifications only come while Fluster runs. There is no tray icon, so closing the window ends it.
-- The camera, the file dialog and notifications only exist on Linux. Fluster isn't tested on anything else.
+- Notifications only come while Fluster runs.
+- On GNOME, the tray needs an extension like *AppIndicator*. Without a tray, closing the window ends Fluster.
+- Fluster only runs on Linux.
 
 It is young, so expect bugs, and keep the official app around for the rest.
 
-The session token is saved in `~/.config/fluster/session.json`, which only your user can read. The settings are
-in `settings.json` next to it.
+## Your login
+
+If the password store of your desktop is open when you sign in, like KWallet usually is, your login goes in there.
+Otherwise it's in `~/.config/fluster/session.json`, which only your user can read. *Settings*, *Account* says where it is,
+and moves it. The other settings are in `settings.json` next to that file.
+
+## Start and tray
+
+*Settings*, *Start and tray* lets you
+
+- start Fluster when you log in to your computer, with or without its window,
+- join a voice channel at the start, if you like with the microphone or all sound off (a right click on the channel does
+  that, too),
+- go back to the channel that you looked at last,
+- turn off the icon in the tray, or let the window end Fluster when it's closed.
+
+There's only one Fluster at a time. Starting it again shows the window of the one that runs.
 
 ## Formatting
 
@@ -195,12 +216,14 @@ fill it in.
 | <kbd>Ctrl</kbd>+<kbd>F</kbd> | Search |
 | <kbd>Ctrl</kbd>+<kbd>+</kbd>, <kbd>−</kbd> or <kbd>0</kbd> | Zoom in, out, or back to 100 % |
 | <kbd>Esc</kbd> | Leave fullscreen, cancel a reply or an edit, or close the search or the settings |
+| <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>↓</kbd> or <kbd>↑</kbd> | Go to the next or the previous unread channel |
 | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>M</kbd> | In a call: turn the microphone on or off |
 | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>D</kbd> | In a call: turn all sound on or off |
 
 The last two work everywhere, for example while you're in a game. Your desktop watches them, if it has the
 [portal](https://flatpak.github.io/xdg-desktop-portal/) for it. KDE Plasma and GNOME do. It asks once which keys to use,
-also for the camera, for sharing the screen, for leaving the call and for push to talk. Later, they are changed in the
+also for the camera, for sharing the screen, for leaving the call, for push to talk, for turning the microphone off while
+you hold a key, and for showing or hiding Fluster. Later, they are changed in the
 settings of the desktop. *Settings*, *Keys* takes you there.
 
 Without the portal, or with *Keys for other windows too* turned off, the keys only work in Fluster's window. You choose
