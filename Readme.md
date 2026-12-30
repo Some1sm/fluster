@@ -182,14 +182,17 @@ restart the bot after a change.
 With Nix:
 
 ```sh
-nix-build -E 'with import <nixpkgs> { }; callPackage ./nix/package.nix { }'
-./result/bin/fluster
+nix run github:Some1sm/fluster
 ```
 
-People who run their own server can make it the default with
-`callPackage ./nix/package.nix { server = "https://chat.example"; }`.
+This compiles it with the nixpkgs in `flake.lock` and takes a few minutes. The WebRTC library for calls comes from
+nixpkgs, so it isn't compiled. To use your own nixpkgs, there's `callPackage ./nix/package.nix { }`.
 
-This takes a few minutes. The WebRTC library for calls comes from nixpkgs, so it isn't compiled.
+People who run their own server can make it the default with
+`fluster.packages.x86_64-linux.default.override { server = "https://chat.example"; }`.
+
+If you build it for other people, [scripts/nix-cache.sh](scripts/nix-cache.sh) uploads the finished build to a branch
+of a git server. With that address in `substituters` and your key in `trusted-public-keys`, Nix downloads it from there.
 
 With Cargo (on NixOS, inside of `nix-shell`):
 
