@@ -35,15 +35,27 @@ out=$(nix build --no-link --print-out-paths .#default)
 echo "Built $out"
 
 # Most of what Fluster needs is in the official cache. That doesn't have to be uploaded again.
-ours=()
-for path in $(nix-store --query --requisites "$out"); do # Sorted: what a path needs comes before it.
+mapfile -t paths < <(nix-store --query --requisites "$out") # Sorted: what a path needs comes before it.
+hashes=()
+for path in "${paths[@]}"; do
 	name=${path#/nix/store/}
-	hash=${name%%-*}
-	code=$(curl --silent --show-error --retry 3 --output "$work/narinfo" --write-out '%{http_code}' "$UPSTREAM/$hash.narinfo")
+	hashes+=("${name%%-*}")
+done
+# `nix copy` checks that everything a path needs is there, so these go next to ours.
+list=$(IFS=,; echo "${hashes[*]}")
+curl --silent --show-error --retry 3 --parallel --output "$work/new/#1.narinfo" \
+	--write-out '%{http_code} %{url}\n' "$UPSTREAM/{$list}.narinfo" > "$work/answers"
+ours=()
+for i in "${!paths[@]}"; do
+	hash=${hashes[$i]}
+	code=$(sed -n "s|^\([0-9]*\) .*/$hash\.narinfo\$|\1|p" "$work/answers")
 	case $code in
-		200) cp "$work/narinfo" "$work/new/$hash.narinfo" ;; # `nix copy` checks that everything a path needs is there.
-		403 | 404) ours+=("$path") ;;
-		*) echo "$UPSTREAM answered $code" >&2; exit 1 ;;
+		200) ;;
+		403 | 404)
+			rm "$work/new/$hash.narinfo" # The error page
+			ours+=("${paths[$i]}")
+			;;
+		*) echo "$UPSTREAM answered '$code' for ${paths[$i]}" >&2; exit 1 ;;
 	esac
 done
 [ ${#ours[@]} -gt 0 ] || { echo "All of it is in the official cache."; exit 0; }
