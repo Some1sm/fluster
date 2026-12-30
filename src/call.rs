@@ -105,6 +105,14 @@ impl Calls {
 		self.current.as_ref().is_some_and(|call| call.channel == channel)
 	}
 
+	/// Whether the others hear us right now.
+	pub fn is_speaking(&self) -> bool {
+		(self.current.as_ref()).is_some_and(|call| {
+			let ours = call.connection.as_ref();
+			ours.is_some_and(|connection| call.speaking.contains(connection))
+		})
+	}
+
 	/// For the start. Later, there are others who have to know about it.
 	pub fn start_with(&mut self, is_muted: bool, is_deaf: bool) {
 		(self.is_muted, self.is_deaf) = (is_muted, is_deaf);

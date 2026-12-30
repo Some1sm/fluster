@@ -52,7 +52,7 @@ small changes, are in [vendor](vendor). Each one has a Readme.md that says what 
 - **Desktop notifications** for messages, pokes and calls, with the picture of who it is. You can write an answer, mark the
   channel as read or mute it for an hour right there, and answer or decline calls. They follow the notification settings of
   your account, and the *Do not disturb* of your desktop.
-- **An icon in the tray** with the number of messages for you. A right click on it mutes the microphone, turns all sound
+- **An icon in the tray** with the number of messages for you. Its lines turn blue while others hear you speak. A right click on it mutes the microphone, turns all sound
   off, leaves the call or quits. Closing the window keeps Fluster running there, see [below](#start-and-tray).
 - **Your login in KWallet**, GNOME Keyring or whatever else your desktop has for passwords, see [below](#your-login).
 - **How good the connection is**: ping, lost packets, jitter and speed of the call. Click the line below *In a call*.

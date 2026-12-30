@@ -643,6 +643,7 @@ impl SceneState {
 					.map(|call| (store.channel(call.channel)).map_or(String::new(), |c| store.channel_name(c))),
 				is_muted: self.chat.calls.is_muted(),
 				is_deaf: self.chat.calls.is_deaf(),
+				is_speaking: self.chat.calls.is_speaking(),
 			}
 		});
 		if state != self.tray {

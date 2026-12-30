@@ -51,6 +51,8 @@ pub struct TrayState {
 	pub call: Option<String>,
 	pub is_muted: bool,
 	pub is_deaf: bool,
+	/// The others hear us right now.
+	pub is_speaking: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -179,7 +181,7 @@ impl Shared {
 			(std::mem::replace(&mut now.0, state.clone()), now.1)
 		};
 		let item = SignalEmitter::new(connection, ITEM_PATH)?;
-		if badge(&old) != badge(&state) {
+		if (badge(&old), old.is_speaking) != (badge(&state), state.is_speaking) {
 			Item::new_icon(&item).await?;
 		}
 		if about(&old) != about(&state) {
@@ -280,7 +282,8 @@ impl Item {
 
 	#[zbus(property)]
 	fn icon_pixmap(&self) -> Vec<Pixmap> {
-		draw(&badge(&self.0.state()))
+		let state = self.0.state();
+		draw(&badge(&state), state.is_speaking)
 	}
 
 	#[zbus(property)]
@@ -498,13 +501,14 @@ fn glyph(c: char) -> [u8; 5] {
 	}
 }
 
-/// The icon in the sizes that panels usually have.
-fn draw(badge: &Badge) -> Vec<Pixmap> {
+/// The icon in the sizes that panels usually have. Its lines are blue while we speak.
+fn draw(badge: &Badge, is_speaking: bool) -> Vec<Pixmap> {
 	static LOGO: &[u8] = include_bytes!("../../assets/images/fluster-logo-nocircle-128x128.png");
 	const SIZES: [u32; 5] = [22, 24, 32, 48, 64];
 	const CENTER: f32 = 90.0;
 	/// Panels can be bright or dark, so the logo needs its own background.
 	const GREEN: [u8; 3] = [0x52, 0x92, 0x8b];
+	const BLUE: [u8; 3] = [0x1e, 0x40, 0xff];
 	const EDGE: f32 = 4.0;
 	const ROUND: f32 = 28.0;
 
@@ -518,6 +522,7 @@ fn draw(badge: &Badge) -> Vec<Pixmap> {
 		let from_edge = |at: u32| ((at as f32 + 0.5 - middle).abs() - straight).max(0.0);
 		if from_edge(x).hypot(from_edge(y)) <= ROUND {
 			let [r, g, b, a] = pixel.0;
+			let [r, g, b] = if is_speaking { BLUE } else { [r, g, b] };
 			let mix = |front: u8, back: u8| {
 				((u32::from(front) * u32::from(a) + u32::from(back) * (255 - u32::from(a))) / 255) as u8
 			};
@@ -607,7 +612,8 @@ mod tests {
 			})
 		});
 		assert_eq!(badges[2..], [Badge::Text("3".into()), Badge::Text("9+".into())]);
-		let icons = badges.each_ref().map(draw);
+		let icons = badges.each_ref().map(|badge| draw(badge, false));
+		assert_ne!(draw(&Badge::Nothing, true), icons[0]);
 		for icon in &icons {
 			assert_eq!(icon.len(), 5);
 			for (width, height, pixels) in icon {
