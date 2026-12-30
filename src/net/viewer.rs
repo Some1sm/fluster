@@ -185,6 +185,8 @@ pub enum Look {
 		attachment: Option<Id>,
 		kind: Kind,
 	},
+	/// A sound or a video that isn't a file of a message, but that a link leads to.
+	Link { url: String },
 	/// Another page of the same PDF, counted from 1. The width is in pixels.
 	Page { pdf: Arc<Vec<u8>>, page: u32, width: u32 },
 }
@@ -217,6 +219,7 @@ pub async fn look(api: &Api, look: Look) -> Result<Content, ApiError> {
 			attachment,
 			kind,
 		} => (channel, message, attachment, kind),
+		Look::Link { url } => return probe(&url).await,
 		Look::Page { pdf, page, width } => {
 			let number = page.to_string();
 			let width = width.clamp(200, 2000).to_string();
@@ -276,24 +279,27 @@ pub async fn look(api: &Api, look: Look) -> Result<Content, ApiError> {
 			let pages = pages.and_then(|pages| pages.trim().parse().ok()).unwrap_or(1);
 			Ok(Content::Pdf { pdf, pages })
 		}
-		Kind::Media => {
-			let mut arguments = input_arguments(url);
-			arguments.extend(
-				[
-					"-v",
-					"error",
-					"-show_entries",
-					"stream=codec_type,width,height,avg_frame_rate:stream_disposition=attached_pic:stream_side_data=rotation:format=duration",
-					"-of",
-					"json",
-				]
-				.map(str::to_owned),
-			);
-			let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
-			let about = run("ffprobe", &arguments, None).await?;
-			read_media(url, &about).map(Content::Media)
-		}
+		Kind::Media => probe(url).await,
 	}
+}
+
+/// Find out what is in a sound or a video.
+async fn probe(url: &str) -> Result<Content, ApiError> {
+	let mut arguments = input_arguments(url);
+	arguments.extend(
+		[
+			"-v",
+			"error",
+			"-show_entries",
+			"stream=codec_type,width,height,avg_frame_rate:stream_disposition=attached_pic:stream_side_data=rotation:format=duration",
+			"-of",
+			"json",
+		]
+		.map(str::to_owned),
+	);
+	let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+	let about = run("ffprobe", &arguments, None).await?;
+	read_media(url, &about).map(Content::Media)
 }
 
 /// What FFmpeg's programs have to know about an address. It's followed by what they should do with it.

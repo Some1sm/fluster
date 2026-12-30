@@ -836,12 +836,21 @@ pub struct Attachment {
 	pub height: Option<f64>,
 	#[serde(default)]
 	pub nsfw: Option<bool>,
+	/// In seconds, for videos and sounds.
+	#[serde(default)]
+	pub duration: Option<f64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct EmbedMedia {
 	#[serde(default)]
+	pub url: Option<String>,
+	#[serde(default)]
 	pub proxy_url: Option<String>,
+	#[serde(default)]
+	pub content_type: Option<String>,
+	#[serde(default)]
+	pub duration: Option<f64>,
 	#[serde(default)]
 	pub width: Option<f64>,
 	#[serde(default)]
@@ -882,6 +891,8 @@ pub struct Embed {
 	pub image: Option<EmbedMedia>,
 	#[serde(default)]
 	pub thumbnail: Option<EmbedMedia>,
+	#[serde(default)]
+	pub video: Option<EmbedMedia>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

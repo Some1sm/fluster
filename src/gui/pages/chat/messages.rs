@@ -23,14 +23,17 @@
 //! doesn't move anything. Messages far outside of the screen are only drawn as empty space of the same
 //! size, which keeps long histories cheap.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+	collections::{HashMap, HashSet},
+	time::Duration,
+};
 
 use jiff::Zoned;
 use rust_i18n::t;
 use uing::{
 	UiContext, WidgetId, WidgetKey, WidgetReaction, WidgetRect,
 	components::ButtonColors,
-	glam::Vec4,
+	glam::{Vec2, Vec4, vec2},
 	parley::FontWeight,
 	prelude::{FILL, HUG_ROUND, fixed},
 	wk,
@@ -45,7 +48,7 @@ use super::{
 	markup::{self, link},
 	menu::About,
 	sidebar::user_avatar,
-	viewer::{Source, download},
+	viewer::{Link, Source, clock, download},
 };
 use crate::gui::components::label::Label;
 use crate::{
@@ -59,7 +62,7 @@ use crate::{
 		theme::*,
 	},
 	net::{
-		types::{Attachment, Channel, Embed, Emoji, Id, Message, channel_type, message_type},
+		types::{Attachment, Channel, Embed, EmbedMedia, Emoji, Id, Message, channel_type, message_type},
 		viewer::Kind,
 	},
 	store::{Log, Pending},
@@ -632,11 +635,11 @@ fn message_row(
 			note(view, ui, wk!([key]), parent, &t!("chat.edited"));
 		}
 		attachments(view, ui, wk!([key]), parent, message, &message.attachments);
-		embeds(view, ui, wk!([key]), parent, &message.embeds);
+		embeds(view, ui, wk!([key]), parent, message, &message.embeds);
 		if let Some(snapshot) = snapshot {
 			markup::draw(view, ui, wk!([key]), parent, &snapshot.content, Some(message.id));
 			attachments(view, ui, wk!([key]), parent, message, &snapshot.attachments);
-			embeds(view, ui, wk!([key]), parent, &snapshot.embeds);
+			embeds(view, ui, wk!([key]), parent, message, &snapshot.embeds);
 		}
 		for (i, sticker) in message.stickers.iter().enumerate() {
 			note(
@@ -826,13 +829,11 @@ fn attachments(
 ) {
 	for (i, attachment) in attachments.iter().enumerate() {
 		let key = wk!([key], i);
-		let is_image = attachment
-			.content_type
-			.as_deref()
-			.is_some_and(|t| t.starts_with("image/"));
+		let is_kind = |kind| attachment.content_type.as_deref().is_some_and(|t| t.starts_with(kind));
+		let (is_image, is_video) = (is_kind("image/"), is_kind("video/"));
 		let source = source(message, attachment);
 
-		if is_image && attachment.nsfw != Some(true) {
+		if (is_image || is_video) && attachment.nsfw != Some(true) {
 			let size = (
 				attachment.width.unwrap_or_default(),
 				attachment.height.unwrap_or_default(),
@@ -840,7 +841,11 @@ fn attachments(
 			if let Some(proxy_url) = &attachment.proxy_url
 				&& let Some(picture) = picture(view, ui, key, proxy_url, size)
 			{
-				if picture.l_clicked() {
+				if is_video {
+					play_mark(ui, wk!([key]), &picture, attachment.duration, view);
+				}
+				let is_saving = save_button(view, ui, wk!([key]), &picture, &source);
+				if picture.l_clicked() && !is_saving {
 					view.act(open_file(source));
 				}
 				ui.add_child(parent, picture);
@@ -848,7 +853,7 @@ fn attachments(
 			}
 		}
 
-		if is_image && attachment.nsfw == Some(true) {
+		if (is_image || is_video) && attachment.nsfw == Some(true) {
 			note(view, ui, wk!([key]), parent, &t!("chat.attachment_nsfw"));
 		}
 		let chip = attachment_chip(view, ui, key, source, attachment);
@@ -861,10 +866,75 @@ pub fn source(message: &Message, attachment: &Attachment) -> Source {
 		channel: message.channel_id,
 		message: message.id,
 		attachment: attachment.id,
+		link: None,
 		name: attachment.filename.clone(),
 		size: attachment.size,
 		kind: Kind::of(&attachment.filename, attachment.content_type.as_deref()),
 	}
+}
+
+/// The picture or the video of a preview, if Fluster can show it. Videos of websites like YouTube only play there.
+fn embed_source(message: &Message, embed: &Embed) -> Option<Source> {
+	let is_media = |media: &&EmbedMedia| {
+		let content_type = media.content_type.as_deref().unwrap_or_default();
+		content_type.starts_with("video/") || content_type.starts_with("audio/")
+	};
+	let (media, kind) = match &embed.video {
+		Some(video) => (Some(video).filter(is_media)?, Kind::Media),
+		None => (embed.image.as_ref().or(embed.thumbnail.as_ref())?, Kind::Image),
+	};
+	let url = media.proxy_url.clone()?;
+	let address = media.url.as_deref().unwrap_or(&url);
+	Some(Source {
+		channel: message.channel_id,
+		message: message.id,
+		attachment: None,
+		name: file_name(address, media.content_type.as_deref()),
+		size: 0,
+		kind: Some(kind),
+		link: Some(Link {
+			url,
+			width: media.width.unwrap_or_default(),
+			height: media.height.unwrap_or_default(),
+		}),
+	})
+}
+
+/// A name for what is at an address.
+fn file_name(address: &str, content_type: Option<&str>) -> String {
+	let path = address.split(['?', '#']).next().unwrap_or_default();
+	let name = path
+		.rsplit('/')
+		.next()
+		.filter(|name| !name.is_empty())
+		.unwrap_or("file");
+	// This is meant for something else that looks the same, apart from plus signs.
+	let name = name.replace('+', "%2B").replace('=', "%3D").replace('&', "%26");
+	let (name, _) = (url::form_urlencoded::parse(name.as_bytes()).next()).unwrap_or_default();
+	if Kind::of(&name, None).is_some() {
+		return name.into_owned();
+	}
+	let end = content_type.and_then(|content_type| content_type.split(['/', ';', '+']).nth(1));
+	match end {
+		Some("jpeg") => format!("{name}.jpg"),
+		Some(end) => format!("{name}.{end}"),
+		None => name.into_owned(),
+	}
+}
+
+/// The pictures and videos in a message, for going from one to the next.
+pub fn pictures(message: &Message) -> impl Iterator<Item = Source> {
+	let forwarded = message.message_snapshots.iter();
+	let attachments = message
+		.attachments
+		.iter()
+		.chain(forwarded.clone().flat_map(|s| &s.attachments));
+	let files = attachments
+		.filter(|file| file.nsfw != Some(true) && file.width.is_some())
+		.map(|file| source(message, file));
+	let embeds = message.embeds.iter().chain(forwarded.flat_map(|s| &s.embeds));
+	let links = embeds.filter_map(|embed| embed_source(message, embed));
+	(files.filter(|source| matches!(source.kind, Some(Kind::Image | Kind::Media)))).chain(links)
 }
 
 /// Show it if that's possible, and download it otherwise.
@@ -959,6 +1029,66 @@ fn picture(
 	})
 }
 
+/// Says that a picture is the beginning of a video.
+fn play_mark(ui: &mut UiContext, key: WidgetKey, picture: &WidgetReaction, seconds: Option<f64>, view: &View) {
+	const SIZE: f32 = 48.0;
+	let circle = (ui.build_widget(key))
+		.size_fixed(SIZE, SIZE)
+		.color(0x000000a0)
+		.border_radius(Vec4::splat(SIZE / 2.0))
+		.center()
+		.build();
+	let icon = phosphor_icon(ui, wk!([key]), PhosphorIcon::Play, 22.0, WHITE)
+		.center()
+		.build();
+	ui.add_child(circle, icon);
+	ui.add_child(picture.id(), circle);
+	let Some(length) = seconds.and_then(|seconds| Duration::try_from_secs_f64(seconds).ok()) else {
+		return;
+	};
+	let chip = (ui.build_widget(wk!([key])))
+		.size_hug_round()
+		.pad_hv(SPACING_1_5, 1.0)
+		.color(0x000000a0)
+		.border_radius(Vec4::splat(RADIUS_SM))
+		.anchorigin(uing::Anchor::BOTTOM_LEFT)
+		.pos(vec2(SPACING_2, -SPACING_2))
+		.build();
+	let tp = view.theme.tp_regular(FONT_SIZE_XS).color(WHITE);
+	let text = ui.label(wk!([key]), &clock(length), &tp).not_selectable().build();
+	ui.add_child(chip, text);
+	ui.add_child(picture.id(), chip);
+}
+
+/// Shown while the mouse is on a picture. Returns whether it was clicked, because the picture is, too, then.
+fn save_button(view: &View, ui: &mut UiContext, key: WidgetKey, picture: &WidgetReaction, source: &Source) -> bool {
+	const SIZE: f32 = 32.0;
+	if !picture.hovered() {
+		return false;
+	}
+	let colors = ButtonColors {
+		regular: (0x000000a0, TRANSPARENT_BLACK),
+		hovered: (0x000000e0, TRANSPARENT_BLACK),
+		pressed: (view.theme.brand_primary, TRANSPARENT_BLACK),
+	};
+	// At the bottom, because the buttons of the message are at the top.
+	let button = (ui.btn_box(key, colors))
+		.size_fixed(SIZE, SIZE)
+		.border_radius(Vec4::splat(RADIUS_MD))
+		.anchorigin(uing::Anchor::BOTTOM_RIGHT)
+		.pos(Vec2::splat(-SPACING_2))
+		.build();
+	let icon = phosphor_icon(ui, wk!([key]), PhosphorIcon::DownloadSimple, 18.0, WHITE)
+		.center()
+		.build();
+	ui.add_child(button, icon);
+	ui.add_child(picture.id(), button);
+	if button.l_clicked() {
+		view.act(Action::Tell(Box::new(download(source))));
+	}
+	button.hovered()
+}
+
 /// There's less space next to a call.
 fn max_width(view: &View) -> f32 {
 	const REGULAR: f32 = 440.0;
@@ -968,11 +1098,14 @@ fn max_width(view: &View) -> f32 {
 	}
 }
 
-fn embeds(view: &View, ui: &mut UiContext, key: WidgetKey, parent: WidgetId, embeds: &[Embed]) {
+fn embeds(view: &View, ui: &mut UiContext, key: WidgetKey, parent: WidgetId, message: &Message, embeds: &[Embed]) {
 	let theme = view.theme;
 	for (i, embed) in embeds.iter().enumerate() {
 		let key = wk!([key], i);
-		let media = embed.image.as_ref().or(embed.thumbnail.as_ref());
+		// A link to a video has nothing else, but the server can make a picture of its beginning.
+		let media = (embed.image.as_ref())
+			.or(embed.thumbnail.as_ref())
+			.or(embed.video.as_ref());
 		let media = media.and_then(|m| Some((m.proxy_url.as_ref()?, m.width?, m.height?)));
 
 		let provider = embed.provider.as_ref().or(embed.author.as_ref());
@@ -1037,10 +1170,17 @@ fn embeds(view: &View, ui: &mut UiContext, key: WidgetKey, parent: WidgetId, emb
 		if let Some((proxy_url, width, height)) = media
 			&& let Some(picture) = picture(view, ui, wk!([key]), proxy_url, (width, height))
 		{
-			if picture.l_clicked()
-				&& let Some(url) = &embed.url
-			{
-				view.act(Action::OpenUrl(url.clone()));
+			if let Some(video) = &embed.video {
+				play_mark(ui, wk!([key]), &picture, video.duration, view);
+			}
+			let source = embed_source(message, embed);
+			let is_saving = (source.as_ref()).is_some_and(|source| save_button(view, ui, wk!([key]), &picture, source));
+			if picture.l_clicked() && !is_saving {
+				match (source, &embed.url) {
+					(Some(source), _) => view.act(open_file(source)),
+					(None, Some(url)) => view.act(Action::OpenUrl(url.clone())),
+					(None, None) => {}
+				}
 			}
 			ui.add_child(card, picture);
 		}
@@ -1273,4 +1413,18 @@ pub fn system_text(message: &Message, name: &str) -> String {
 		_ => t!("chat.system.unknown"),
 	};
 	format!("{name} {what}")
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn names_of_links() {
+		let name = |address, content_type| file_name(address, content_type);
+		assert_eq!(name("https://a.example/b/My%20cat+1.jpg?size=2", None), "My cat+1.jpg");
+		assert_eq!(name("https://a.example/b/42", Some("image/jpeg")), "42.jpg");
+		assert_eq!(name("https://a.example/b/42", Some("image/svg+xml")), "42.svg");
+		assert_eq!(name("https://a.example/", Some("video/mp4")), "file.mp4");
+	}
 }

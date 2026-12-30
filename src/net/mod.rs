@@ -1204,7 +1204,7 @@ impl Online {
 				let task = tokio::spawn(async move {
 					let message = match &look {
 						Look::File { channel, message, .. } => Some((*channel, *message)),
-						Look::Page { .. } => None,
+						Look::Link { .. } | Look::Page { .. } => None,
 					};
 					let result = viewer::look(&api, look).await;
 					if let Some((channel, message)) = message

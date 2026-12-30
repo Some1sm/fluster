@@ -108,7 +108,10 @@ pub enum TransferCommand {
 		message: Id,
 		/// Messages can have several. Nothing means the first one.
 		attachment: Option<Id>,
+		/// Something that a link in the message leads to, instead of one of its files.
+		link: Option<String>,
 		name: String,
+		/// 0 if nobody knows.
 		size: u64,
 	},
 	Pause(u64),
@@ -132,6 +135,7 @@ enum Work {
 	Download {
 		message: Id,
 		attachment: Option<Id>,
+		link: Option<String>,
 		/// While someone thinks about it, there's nothing.
 		to: Option<PathBuf>,
 	},
@@ -273,6 +277,7 @@ impl Transfers {
 				channel,
 				message,
 				attachment,
+				link,
 				name,
 				size,
 			} => {
@@ -286,6 +291,7 @@ impl Transfers {
 				let work = Work::Download {
 					message,
 					attachment,
+					link,
 					to,
 				};
 				let id = self.add(Direction::Down, channel, name.clone(), size, work);
@@ -385,6 +391,9 @@ impl Transfers {
 				match result {
 					Ok(path) => {
 						job.shown.state = State::Done;
+						if job.shown.size == 0 {
+							job.shown.size = job.done.load(Ordering::Relaxed);
+						}
 						job.shown.done = job.shown.size;
 						job.shown.path = path;
 						if let Work::Upload { replaces, .. } = &job.work {
@@ -457,11 +466,16 @@ impl Transfers {
 						Work::Download {
 							message,
 							attachment,
+							link,
 							to,
 						} => {
 							let to = to.unwrap_or_default();
-							let result = download(&api, channel, message, attachment, to, &limits.down, &done).await;
-							if result.as_ref().is_err_and(ApiError::is_missing) {
+							let is_file = link.is_none();
+							let result = match link {
+								Some(url) => save(&api, &url, 0, to, &limits.down, &done).await,
+								None => download(&api, channel, message, attachment, to, &limits.down, &done).await,
+							};
+							if is_file && result.as_ref().is_err_and(ApiError::is_missing) {
 								events.send(Event::FileGone { channel, message });
 							}
 							result.map(Some)
@@ -558,7 +572,18 @@ async fn download(
 	let attachment = find_attachment(&message, attachment);
 	let url = (attachment.and_then(|file| file.url.as_deref())).ok_or(ApiError::Address("The file is gone."))?;
 	let size = attachment.map_or(0, |file| file.size);
+	save(api, url, size, to, limiter, done).await
+}
 
+/// The size is 0 if nobody knows it.
+async fn save(
+	api: &Api,
+	url: &str,
+	size: u64,
+	to: PathBuf,
+	limiter: &Limiter,
+	done: &AtomicU64,
+) -> Result<PathBuf, ApiError> {
 	let failed = |e: std::io::Error| ApiError::File(e.to_string());
 	if let Some(folder) = to.parent() {
 		fs::create_dir_all(folder).await.map_err(failed)?;

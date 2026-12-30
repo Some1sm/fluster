@@ -54,7 +54,10 @@ small changes, are in [vendor](vendor). Each one has a Readme.md that says what 
   screen sharing with sound, and watching what others share, also in fullscreen, all end-to-end encrypted if the server wants that.
 - **Sending files**: with the paperclip, by pasting files or a picture, or by dropping them on the window.
 - **Files of a channel**, with folders, next to the chat: the folder button at the top right. See [below](#files).
-- **Looking at files** without saving them first: pictures, videos, sound, PDFs, text, Markdown and code with colors.
+- **Looking at files** without saving them first: pictures, videos, sound, PDFs, text, Markdown and code with colors. In
+  pictures, the mouse wheel or a click zooms, and the arrow keys go to the next one of the channel. This also works for links
+  to pictures and videos. Videos of websites like YouTube open in the browser.
+- **Saving a picture or a video**: point at it and press the button in its corner.
 - **Uploads and downloads** with their speed, in the bar at the bottom. They can be paused, stopped, tried again and limited
   to a speed.
 - **Ctrl+K** goes to any channel, person or file: type a part of the name.

@@ -215,6 +215,7 @@ pub fn source(channel: Id, id: Id, file: &File) -> Source {
 		channel,
 		message: id,
 		attachment: None,
+		link: None,
 		name: file.name.clone(),
 		size: file.size,
 		kind: Kind::of(&file.name, file.content_type.as_deref()),
@@ -436,6 +437,7 @@ impl ChatState {
 				channel,
 				message,
 				attachment: None,
+				link: None,
 				name: file.name.clone(),
 				size: file.size,
 			}));

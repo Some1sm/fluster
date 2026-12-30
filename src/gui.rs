@@ -742,8 +742,12 @@ impl SceneState {
 			match key_event.logical_key {
 				Key::Named(NamedKey::Escape) => chat.close_viewer(&self.net),
 				Key::Named(NamedKey::Space) => chat.toggle_media(),
-				Key::Named(NamedKey::ArrowRight | NamedKey::PageDown) => chat.move_in_viewer(true),
-				Key::Named(NamedKey::ArrowLeft | NamedKey::PageUp) => chat.move_in_viewer(false),
+				Key::Named(NamedKey::ArrowRight | NamedKey::PageDown) => {
+					chat.move_in_viewer(true, &self.store, &self.net)
+				}
+				Key::Named(NamedKey::ArrowLeft | NamedKey::PageUp) => {
+					chat.move_in_viewer(false, &self.store, &self.net)
+				}
 				_ => return false,
 			}
 			self.settle_frames = SETTLE_FRAMES;
@@ -1036,7 +1040,7 @@ impl SceneState {
 				is_change,
 				result,
 			} => self.chat.on_channel_files(channel, is_change, result, &self.net),
-			Event::Transfers(transfers) => self.chat.transfers = transfers,
+			Event::Transfers(transfers) => self.chat.on_transfers(transfers, &self.net),
 			Event::Uploaded {
 				channel,
 				is_last,

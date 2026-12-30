@@ -22,14 +22,15 @@ use std::{sync::Arc, time::Duration};
 
 use rust_i18n::t;
 use uing::{
-	Anchor, TextProps, TextSpan, UiContext, WidgetId, WidgetKey, WidgetReaction,
+	Anchor, TextProps, TextSpan, UiContext, WidgetFlags, WidgetId, WidgetKey, WidgetReaction,
 	glam::{Vec2, Vec4, vec2},
 	parley::FontWeight,
 	prelude::{FILL, HUG_ROUND, fixed},
 	wk,
 };
+use winit::window::CursorIcon;
 
-use super::{Action, ChatState, View, composer::shorten, files::file_icon, markup};
+use super::{Action, ChatState, View, composer::shorten, files::file_icon, markup, messages::pictures};
 use crate::{
 	gui::{
 		components::{
@@ -50,6 +51,7 @@ use crate::{
 		viewer::{Content, Kind, Look},
 	},
 	settings::MAX_VOLUME,
+	store::Store,
 	voice::{Frames, MediaPlayer},
 };
 
@@ -60,6 +62,7 @@ const CHARACTER: f32 = 8.45;
 const LONGEST_LINE: usize = 2000;
 /// The server doesn't make bigger pictures than this.
 const LARGEST_PICTURE: f64 = 2048.0;
+const MAX_ZOOM: f32 = 10.0;
 const PAGE_WIDTH: f32 = 900.0;
 const READING_WIDTH: f32 = 760.0;
 /// How far the arrow keys go in a sound or a video.
@@ -72,10 +75,19 @@ pub struct Source {
 	pub message: Id,
 	/// Nothing means the first one.
 	pub attachment: Option<Id>,
+	/// If it isn't one of the files, but something that a link in the message leads to.
+	pub link: Option<Link>,
 	pub name: String,
 	pub size: u64,
 	/// If it can be shown at all.
 	pub kind: Option<Kind>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Link {
+	pub url: String,
+	pub width: f64,
+	pub height: f64,
 }
 
 enum Shown {
@@ -85,6 +97,7 @@ enum Shown {
 		proxy_url: String,
 		width: f64,
 		height: f64,
+		zoom: Zoom,
 	},
 	Text {
 		text: String,
@@ -118,6 +131,9 @@ pub enum ViewerAction {
 	CopyText,
 	/// Go this many pages forward.
 	Turn(i32),
+	/// To the next picture of the channel, or to the one before.
+	Next(bool),
+	Zoom(Zoom),
 	Toggle,
 	HoldKnob(u32),
 	LetGo,
@@ -147,15 +163,33 @@ impl ChatState {
 		let Some(kind) = source.kind else { return };
 		self.last_look += 1;
 		let id = self.last_look;
-		net.send(Command::Look(
-			id,
-			Look::File {
+		let look = match &source.link {
+			// There's nothing left to ask.
+			Some(link) if kind == Kind::Image => {
+				let shown = Shown::Image {
+					proxy_url: link.url.clone(),
+					width: link.width,
+					height: link.height,
+					zoom: Zoom::default(),
+				};
+				net.send(Command::StopLooking);
+				self.viewer = Some(Viewer {
+					id,
+					source,
+					shown,
+					seeking: None,
+				});
+				return;
+			}
+			Some(link) => Look::Link { url: link.url.clone() },
+			None => Look::File {
 				channel: source.channel,
 				message: source.message,
 				attachment: source.attachment,
 				kind,
 			},
-		));
+		};
+		net.send(Command::Look(id, look));
 		self.viewer = Some(Viewer {
 			id,
 			source,
@@ -189,6 +223,7 @@ impl ChatState {
 				proxy_url,
 				width,
 				height,
+				zoom: Zoom::default(),
 			},
 			Ok(Content::Text { text, is_cut }) => {
 				let name = viewer.source.name.to_lowercase();
@@ -239,7 +274,7 @@ impl ChatState {
 	}
 
 	/// The arrow keys, and the ones that are next to each other on most keyboards.
-	pub fn move_in_viewer(&mut self, is_forward: bool) {
+	pub fn move_in_viewer(&mut self, is_forward: bool, store: &Store, net: &NetHandle) {
 		let Some(viewer) = &mut self.viewer else { return };
 		match &mut viewer.shown {
 			Shown::Pdf { pages, page, .. } => {
@@ -256,7 +291,12 @@ impl ChatState {
 				};
 				player.seek(to);
 			}
-			_ => {}
+			Shown::Text { .. } => {}
+			Shown::Image { .. } | Shown::Loading | Shown::Failed(_) => {
+				if let Some(next) = neighbour(viewer, store, is_forward) {
+					self.look(next, net);
+				}
+			}
 		}
 	}
 
@@ -270,12 +310,19 @@ impl ChatState {
 		}
 	}
 
-	pub(super) fn act_on_viewer(&mut self, action: ViewerAction, net: &NetHandle, ui: &mut UiContext) {
+	pub(super) fn act_on_viewer(&mut self, action: ViewerAction, store: &Store, net: &NetHandle, ui: &mut UiContext) {
 		if let ViewerAction::Close = action {
 			return self.close_viewer(net);
 		}
 		let Some(viewer) = &mut self.viewer else { return };
+		if let ViewerAction::Next(is_forward) = action {
+			if let Some(next) = neighbour(viewer, store, is_forward) {
+				self.look(next, net);
+			}
+			return;
+		}
 		match (action, &mut viewer.shown) {
+			(ViewerAction::Zoom(new), Shown::Image { zoom, .. }) => *zoom = new,
 			(ViewerAction::Download, _) => net.send(download(&viewer.source)),
 			(ViewerAction::ToggleFormatted, Shown::Text { is_formatted, .. }) => *is_formatted = !*is_formatted,
 			(ViewerAction::CopyText, Shown::Text { text, .. }) => {
@@ -304,11 +351,27 @@ impl ChatState {
 	}
 }
 
+/// The next picture or video of the same channel, from what is loaded of its messages.
+fn neighbour(viewer: &Viewer, store: &Store, is_forward: bool) -> Option<Source> {
+	let source = &viewer.source;
+	let log = store.shown_log(source.channel)?;
+	let all: Vec<Source> = log.messages.iter().flat_map(pictures).collect();
+	let is_it = |other: &Source| {
+		// The list of files doesn't know the number of the attachment.
+		let is_same_file = source.attachment.is_none() || source.attachment == other.attachment;
+		other.message == source.message && other.link == source.link && is_same_file
+	};
+	let at = all.iter().position(is_it)?;
+	let to = if is_forward { at + 1 } else { at.checked_sub(1)? };
+	all.into_iter().nth(to)
+}
+
 pub fn download(source: &Source) -> Command {
 	Command::Transfer(TransferCommand::Download {
 		channel: source.channel,
 		message: source.message,
 		attachment: source.attachment,
+		link: source.link.as_ref().map(|link| link.url.clone()),
 		name: source.name.clone(),
 		size: source.size,
 	})
@@ -351,11 +414,13 @@ pub fn overlay(view: &View, ui: &mut UiContext, viewer: &Viewer) -> WidgetReacti
 	let name = ui.label(wk!(), &shorten(&viewer.source.name), &tp).center().build();
 	ui.add_child(title, name);
 	let tp = theme.tp_regular(FONT_SIZE_SM).color(theme.text_tertiary);
-	let size = ui
-		.label(wk!(), &text::file_size(viewer.source.size), &tp)
-		.center()
-		.build();
-	ui.add_child(title, size);
+	if viewer.source.size > 0 {
+		let size = ui
+			.label(wk!(), &text::file_size(viewer.source.size), &tp)
+			.center()
+			.build();
+		ui.add_child(title, size);
+	}
 	ui.add_child(bar, title);
 
 	let buttons = ui
@@ -399,6 +464,17 @@ pub fn overlay(view: &View, ui: &mut UiContext, viewer: &Viewer) -> WidgetReacti
 			act(ViewerAction::Turn(1));
 		}
 	}
+	if matches!(viewer.source.kind, Some(Kind::Image | Kind::Media)) {
+		for (i, icon) in [PhosphorIcon::CaretLeft, PhosphorIcon::CaretRight]
+			.into_iter()
+			.enumerate()
+		{
+			let is_forward = i == 1;
+			if neighbour(viewer, view.store, is_forward).is_some() && tool(ui, wk!(i), icon, None) {
+				act(ViewerAction::Next(is_forward));
+			}
+		}
+	}
 	if tool(ui, wk!(), PhosphorIcon::DownloadSimple, Some(&t!("files.download"))) {
 		act(ViewerAction::Download);
 	}
@@ -407,14 +483,17 @@ pub fn overlay(view: &View, ui: &mut UiContext, viewer: &Viewer) -> WidgetReacti
 	}
 	ui.add_child(bar, buttons);
 	ui.add_child(cover, bar);
+	// The usual place for it is behind this.
+	super::toast(view, ui, wk!(), cover.id());
 
 	let area_key = wk!();
 	let space = (ui.widgets.get_from_key_hash(area_key.hash()))
 		.map(|widget| widget.solved_rect().size)
 		.filter(|size| size.x > 0.0 && size.y > 0.0);
 	let area = (ui.build_widget(area_key)).size_fill().clip_content().build();
+	let mut is_on_picture = false;
 	if let Some(space) = space {
-		content(view, ui, viewer, area.id(), space);
+		is_on_picture = content(view, ui, viewer, area.id(), space);
 	} else {
 		ui.request_next_frame();
 	}
@@ -422,13 +501,14 @@ pub fn overlay(view: &View, ui: &mut UiContext, viewer: &Viewer) -> WidgetReacti
 
 	// A click next to a picture closes it, but not one on something that belongs to it.
 	let is_picture = matches!(viewer.shown, Shown::Image { .. } | Shown::Failed(_));
-	if cover.l_clicked() && !bar.l_clicked() && is_picture {
+	if cover.l_clicked() && !bar.l_clicked() && !is_on_picture && is_picture {
 		act(ViewerAction::Close);
 	}
 	cover
 }
 
-fn content(view: &View, ui: &mut UiContext, viewer: &Viewer, area: WidgetId, space: Vec2) {
+/// Returns whether the mouse is on a picture.
+fn content(view: &View, ui: &mut UiContext, viewer: &Viewer, area: WidgetId, space: Vec2) -> bool {
 	let theme = view.theme;
 	let note = |ui: &mut UiContext, text: &str| {
 		let tp = theme.tp_regular(FONT_SIZE_MD).color(theme.text_secondary);
@@ -442,26 +522,72 @@ fn content(view: &View, ui: &mut UiContext, viewer: &Viewer, area: WidgetId, spa
 			proxy_url,
 			width,
 			height,
+			zoom,
 		} => {
 			let margin = 2.0 * SPACING_4;
 			let most = space - margin;
-			let Some((width, height)) = fit(*width, *height, most.x.into(), most.y.into()) else {
-				return;
+			let full = (*width, *height);
+			let Some(fitting) = fit(full.0, full.1, most.x.into(), most.y.into()) else {
+				return false;
 			};
-			let largest = LARGEST_PICTURE as f32;
-			let scale = ui.scale_factor().min(largest / width.max(height));
-			let url = thumbnail_url(proxy_url, (width * scale).round(), (height * scale).round());
-			match view.images.get(&url) {
-				Some(image) => {
-					let picture = (ui.build_widget(wk!()))
-						.size_fixed(width, height)
-						.center()
-						.image(image)
-						.build();
-					ui.add_child(area, picture);
+			let address = |(width, height): (f32, f32)| {
+				let scale = ui.scale_factor().min(LARGEST_PICTURE as f32 / width.max(height));
+				thumbnail_url(proxy_url, (width * scale).round(), (height * scale).round())
+			};
+			let small = view.images.get(&address(fitting));
+			// Until the better one is there, the small one is good enough.
+			let image = match zoom.scale > 1.0 {
+				true => view.images.get(&address((full.0 as f32, full.1 as f32))).or(small),
+				false => small,
+			};
+			let Some(image) = image else {
+				note(ui, &t!("chat.loading"));
+				return false;
+			};
+
+			let fitting = vec2(fitting.0, fitting.1);
+			let size = fitting * zoom.scale;
+			let cursor = match zoom.scale > 1.0 {
+				true => CursorIcon::ZoomOut,
+				false => CursorIcon::ZoomIn,
+			};
+			let picture = (ui.build_widget(wk!()))
+				.size_fixed(size.x, size.y)
+				.center()
+				.pos(zoom.offset)
+				.image(image)
+				.cursor_icons(cursor, CursorIcon::Grabbing)
+				// Dragging it isn't a click.
+				.add_flags(WidgetFlags::BYPASS_ACT_ON_PRESS)
+				.clickable()
+				.build();
+			ui.add_child(area, picture);
+
+			let mouse = ui.mouse();
+			let rect = ui.widgets[area].solved_rect();
+			let place = mouse.pos - rect.pos - rect.size / 2.0;
+			let act = |zoom: Zoom| view.act(Action::Viewer(ViewerAction::Zoom(zoom)));
+			if picture.l_clicked() {
+				act(match zoom.scale > 1.0 {
+					true => Zoom::default(),
+					false => zoom.to(enlarged(full.0 as f32, fitting.x), place, fitting, space),
+				});
+			} else if mouse.is_scrolling() && place.abs().cmplt(rect.size / 2.0).all() {
+				let step = (mouse.scroll_delta.0.y / 200.0).clamp(-0.3, 0.3).exp();
+				act(zoom.to(zoom.scale * step, place, fitting, space));
+			} else if picture.l_pressed() {
+				act(Zoom {
+					grabbed_at: zoom.offset,
+					..*zoom
+				});
+			} else if picture.l_held() {
+				let offset = zoom.grabbed_at + mouse.offset_from_start_press_pos();
+				let offset = within(offset, size, space);
+				if offset != zoom.offset {
+					act(Zoom { offset, ..*zoom });
 				}
-				None => note(ui, &t!("chat.loading")),
 			}
+			return picture.hovered();
 		}
 		Shown::Text {
 			text,
@@ -516,6 +642,7 @@ fn content(view: &View, ui: &mut UiContext, viewer: &Viewer, area: WidgetId, spa
 		}
 		Shown::Media(player) => media(view, ui, viewer, player, area, space),
 	}
+	false
 }
 
 /// Markdown the way it's meant.
@@ -601,7 +728,7 @@ fn code(
 	ui.add_child(area, list);
 }
 
-fn clock(time: Duration) -> String {
+pub fn clock(time: Duration) -> String {
 	let seconds = time.as_secs();
 	match seconds / 3600 {
 		0 => format!("{}:{:02}", seconds / 60, seconds % 60),
@@ -732,6 +859,53 @@ fn media(view: &View, ui: &mut UiContext, viewer: &Viewer, player: &MediaPlayer,
 	ui.add_child(area, bar);
 }
 
+/// How a picture is looked at.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Zoom {
+	/// 1 if it fits into the window.
+	scale: f32,
+	/// How far its middle is from the middle of the window.
+	offset: Vec2,
+	/// Where that was when the mouse took it.
+	grabbed_at: Vec2,
+}
+
+impl Default for Zoom {
+	fn default() -> Self {
+		Self {
+			scale: 1.0,
+			offset: Vec2::ZERO,
+			grabbed_at: Vec2::ZERO,
+		}
+	}
+}
+
+impl Zoom {
+	/// Make the picture bigger or smaller, while what is at a place stays there.
+	fn to(self, scale: f32, place: Vec2, fitting: Vec2, space: Vec2) -> Self {
+		let scale = scale.clamp(1.0, MAX_ZOOM);
+		let offset = place - (place - self.offset) * (scale / self.scale);
+		let offset = within(offset, fitting * scale, space);
+		Self {
+			scale,
+			offset,
+			grabbed_at: offset,
+		}
+	}
+}
+
+/// Pictures that are bigger than the window can be moved until their edge is there, and others stay in the middle.
+fn within(offset: Vec2, size: Vec2, space: Vec2) -> Vec2 {
+	let most = ((size - space) / 2.0).max(Vec2::ZERO);
+	offset.clamp(-most, most)
+}
+
+/// How much bigger a click makes it: all of its pixels, or twice as big if that isn't much more than what fits.
+fn enlarged(full: f32, fitting: f32) -> f32 {
+	let scale = full / fitting;
+	if scale > 1.5 { scale } else { 2.0 }
+}
+
 /// Small videos are made bigger, but not so much that there's nothing but blocks.
 fn fit_up(picture: Vec2, space: Vec2) -> Option<(f32, f32)> {
 	let scale = (space / picture).min_element().min(3.0);
@@ -746,6 +920,21 @@ mod tests {
 	fn clocks() {
 		assert_eq!(clock(Duration::from_secs(65)), "1:05");
 		assert_eq!(clock(Duration::from_secs(3 * 3600 + 7)), "3:00:07");
+	}
+
+	#[test]
+	fn zooming() {
+		assert_eq!(enlarged(1600.0, 800.0), 2.0);
+		assert_eq!(enlarged(8000.0, 800.0), 10.0);
+		assert_eq!(enlarged(100.0, 100.0), 2.0);
+
+		let (fitting, space) = (vec2(400.0, 200.0), vec2(500.0, 300.0));
+		let zoom = Zoom::default().to(2.0, vec2(100.0, 0.0), fitting, space);
+		assert_eq!((zoom.scale, zoom.offset), (2.0, vec2(-100.0, 0.0)));
+		// It can't go further than its edges.
+		let zoom = Zoom::default().to(2.0, vec2(200.0, 100.0), fitting, space);
+		assert_eq!(zoom.offset, vec2(-150.0, -50.0));
+		assert_eq!(zoom.to(0.1, Vec2::ZERO, fitting, space), Zoom::default());
 	}
 
 	#[test]

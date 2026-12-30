@@ -84,6 +84,9 @@ fn colored(view: &View, spans: &[TextSpan]) -> Vec<TextSpan> {
 		.collect()
 }
 
+/// At least as wide as most characters of a link are.
+const LINK_CHARACTER: f32 = 9.0;
+
 fn paragraph(view: &View, ui: &mut UiContext, key: WidgetKey, parent: WidgetId, text: &Styled, tp: TextProps) {
 	let spans = colored(view, &text.1);
 	let tp = TextProps {
@@ -250,7 +253,15 @@ pub fn link(view: &View, ui: &mut UiContext, key: WidgetKey, parent: WidgetId, l
 		.widgets
 		.get_from_key_hash(text_key.hash())
 		.is_some_and(|w| w.reaction().hovered());
-	let text = (ui.label(text_key, label, &tp))
+	// Long ones need several lines, and then they take up all of the width.
+	let is_long = label.chars().count() as f32 * LINK_CHARACTER > width_of(ui, key);
+	tp.multiline = is_long;
+	let text = ui.label(text_key, label, &tp);
+	let text = match is_long {
+		true => text.size_wh(FILL, HUG_ROUND),
+		false => text,
+	};
+	let text = text
 		// It can be selected too, so only letting go in the same place opens it.
 		.add_flags(WidgetFlags::BYPASS_ACT_ON_PRESS)
 		.cursor_icons(CursorIcon::Pointer, CursorIcon::Pointer)

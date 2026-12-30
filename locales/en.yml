@@ -758,6 +758,7 @@ transfers:
   waiting: Waiting
   paused: Paused
   done: Done
+  saved: "Saved: %{path}"
 
 writing:
   title: Text editing

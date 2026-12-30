@@ -311,6 +311,7 @@ fn transfer_row(view: &View, ui: &mut UiContext, transfer: &Transfer) -> WidgetR
 	}
 	let (done, size) = (text::file_size(transfer.done), text::file_size(transfer.size));
 	let about = match &transfer.state {
+		State::Running if transfer.size == 0 => done,
 		State::Waiting => t!("transfers.waiting").into_owned(),
 		State::Running if transfer.speed > 0.0 => {
 			let left = transfer.size.saturating_sub(transfer.done) as f64 / transfer.speed;

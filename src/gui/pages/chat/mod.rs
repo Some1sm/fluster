@@ -30,7 +30,7 @@ use std::{
 
 use rust_i18n::t;
 use uing::{
-	TextInputAction, UiContext, WidgetId, WidgetKeyHash, WidgetReaction,
+	TextInputAction, UiContext, WidgetId, WidgetKey, WidgetKeyHash, WidgetReaction,
 	glam::{Vec2, Vec4},
 	prelude::{FILL, HUG_ROUND},
 	wk,
@@ -55,7 +55,7 @@ use crate::{
 		new_nonce,
 		notifications::{Notification, NotificationAction, NotificationKind},
 		open_in_browser,
-		transfers::{Transfer, TransferCommand},
+		transfers::{Direction, State, Transfer, TransferCommand},
 		types::{Channel, Emoji, Id, Message, Overwrite, Quiet, Status, Update, channel_type, message_type},
 		upload::{MAX_FILES, Upload},
 	},
@@ -768,20 +768,26 @@ fn banners(view: &View, ui: &mut UiContext, main: WidgetId) {
 		ui.add_child(main, banner);
 	}
 
-	if let Some((text, until)) = &view.chat.toast
-		&& *until > Instant::now()
-	{
-		let banner = (ui.build_widget(wk!()))
-			.size_wh(FILL, HUG_ROUND)
-			.pad_hv(SPACING_4, SPACING_1_5)
-			.color(theme.background_tertiary)
-			.border(theme.brand_primary, Vec4::new(0.0, 0.0, 2.0, 0.0), Vec4::ZERO)
-			.build();
-		let tp = theme.tp_regular(FONT_SIZE_SM).multiline();
-		let text = ui.label(wk!(), text, &tp).size_wh(FILL, HUG_ROUND).build();
-		ui.add_child(banner, text);
-		ui.add_child(main, banner);
-	}
+	toast(view, ui, wk!(), main);
+}
+
+/// Something that is good to know for a moment.
+fn toast(view: &View, ui: &mut UiContext, key: WidgetKey, parent: WidgetId) {
+	let theme = view.theme;
+	let toast = view.chat.toast.as_ref();
+	let Some((text, _)) = toast.filter(|(_, until)| *until > Instant::now()) else {
+		return;
+	};
+	let banner = (ui.build_widget(key))
+		.size_wh(FILL, HUG_ROUND)
+		.pad_hv(SPACING_4, SPACING_1_5)
+		.color(theme.background_tertiary)
+		.border(theme.brand_primary, Vec4::new(0.0, 0.0, 2.0, 0.0), Vec4::ZERO)
+		.build();
+	let tp = theme.tp_regular(FONT_SIZE_SM).multiline();
+	let text = ui.label(wk!([key]), text, &tp).size_wh(FILL, HUG_ROUND).build();
+	ui.add_child(banner, text);
+	ui.add_child(parent, banner);
 }
 
 impl ChatState {
@@ -1553,6 +1559,18 @@ impl ChatState {
 		});
 	}
 
+	pub fn on_transfers(&mut self, transfers: Vec<Transfer>, net: &NetHandle) {
+		let is_done = |transfer: &&Transfer| transfer.direction == Direction::Down && transfer.state == State::Done;
+		let known: Vec<u64> = (self.transfers.iter().filter(is_done))
+			.map(|transfer| transfer.id)
+			.collect();
+		let new = (transfers.iter().filter(is_done)).rfind(|transfer| !known.contains(&transfer.id));
+		if let Some(path) = new.and_then(|transfer| transfer.path.as_ref()) {
+			self.show_toast(t!("transfers.saved", path => path.display()).into_owned(), net);
+		}
+		self.transfers = transfers;
+	}
+
 	pub fn show_toast(&mut self, text: String, net: &NetHandle) {
 		self.toast = Some((text, Instant::now() + TOAST_DURATION));
 		net.send(Command::TickIn(TOAST_DURATION));
@@ -1908,7 +1926,7 @@ impl ChatState {
 				ui.focus_on(None);
 				self.look(source, net);
 			}
-			Action::Viewer(action) => self.act_on_viewer(action, net, ui),
+			Action::Viewer(action) => self.act_on_viewer(action, store, net, ui),
 			Action::Inbox(action) => {
 				if self.act_on_inbox(action) {
 					let channels = sidebar::all_channels(store).into_iter();
