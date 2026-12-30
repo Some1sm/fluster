@@ -166,6 +166,7 @@ pub struct UiContext {
 	global_selection: Option<((WidgetId, Vec2), (WidgetId, Vec2))>,
 	global_selection_modified_this_frame: bool,
 	selections: FxHashMap<WidgetId, Selection>,
+	selected_text: String,
 
 	pub(crate) text_context: TextContext,
 	pub(crate) text_layouts: FxHashMap<WidgetTextKey, TextLayoutState>,
@@ -282,6 +283,7 @@ impl UiContext {
 			global_selection: None,
 			global_selection_modified_this_frame: false,
 			selections: FxHashMap::default(),
+			selected_text: String::new(),
 
 			focus_current: None,
 			focus_pressed: (false, false),
@@ -807,7 +809,8 @@ impl UiContext {
 				ideal_reaction |= (Re::MOUSE_BTN_R | Re::PRESSED) & r_pressed;
 				ideal_reaction |= (Re::MOUSE_BTN_R | Re::HELD) & r_held;
 				ideal_reaction |= (Re::MOUSE_BTN_R | Re::RELEASED) & r_released;
-				ideal_reaction |= (Re::MOUSE_BTN_R | Re::CLICKED) & if act_on_press { r_pressed } else { r_released };
+				// Nothing is dragged with this button, so letting go doesn't matter for the ones that wait for it.
+				ideal_reaction |= (Re::MOUSE_BTN_R | Re::CLICKED) & if self.act_on_press { r_pressed } else { r_released };
 
 				ideal_reaction |= (Re::MOUSE_BTN_M | Re::PRESSED) & m_pressed;
 				ideal_reaction |= (Re::MOUSE_BTN_M | Re::HELD) & m_held;
@@ -937,7 +940,8 @@ impl UiContext {
 				}
 			}
 
-			if any_l_pressed {
+			// Text can be inside of something clickable, like everything that scrolls.
+			if any_l_pressed && !select_hovered {
 				self.clear_global_selected_text();
 			}
 
@@ -966,6 +970,13 @@ impl UiContext {
 
 		if self.mouse.l_pressed_end() && self.had_focus_before_frame && !self.got_focus_since_press {
 			self.focus_current = None;
+		}
+
+		self.selected_text.clear();
+		if !self.selections.is_empty() {
+			let mut selected = self.get_global_selected_text();
+			selected.retain(|text| !text.is_empty());
+			self.selected_text = selected.join("\n");
 		}
 	}
 
@@ -1638,6 +1649,11 @@ impl UiContext {
 					self.anim_states.remove(&w.key.hash());
 				}
 
+				// Its place can go to another widget, which has nothing to do with the selected text.
+				self.selections.remove(&wid);
+				if (self.global_selection).is_some_and(|(start, end)| start.0 == wid || end.0 == wid) {
+					self.global_selection = None;
+				}
 				self.widgets.free_widget(wid);
 			}
 		}
@@ -1937,6 +1953,13 @@ impl UiContext {
 		selected
 	}
 
+	/// What was selected with the cursor at the end of the last frame.
+	///
+	/// [`UiContext::get_global_selected_text`] doesn't know about it while the interface is built.
+	pub fn selected_text(&self) -> &str {
+		&self.selected_text
+	}
+
 	/// Clear the global UI text selection.
 	///
 	/// This does not apply to text selection inside text inputs.
@@ -1967,18 +1990,12 @@ impl UiContext {
 	///
 	/// This does not apply to text selection inside text inputs.
 	pub fn copy_global_selected_text_to_clipboard(&mut self) {
-		let selected = self.get_global_selected_text();
-		if selected.is_empty() {
-			return;
-		}
-
-		let selected_text = selected.join("\n");
-		if selected.is_empty() {
+		if self.selected_text.is_empty() {
 			return;
 		}
 
 		if let Some(clipboard) = &mut self.clipboard {
-			if let Err(e) = clipboard.set_text(selected_text) {
+			if let Err(e) = clipboard.set_text(self.selected_text.as_str()) {
 				tracing::error!("Cannot copy to clipboard: {e}");
 			}
 		}

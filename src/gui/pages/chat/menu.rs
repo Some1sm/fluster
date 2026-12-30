@@ -32,7 +32,7 @@ use uing::{
 };
 use winit::window::CursorIcon;
 
-use super::{Action, View, channel_menu, person};
+use super::{Action, View, channel_menu, message_menu, person};
 use crate::{
 	gui::{
 		components::{
@@ -67,6 +67,8 @@ pub struct Menu {
 pub enum About {
 	Person(Id),
 	Channel(Id),
+	/// One in the channel that is open.
+	Message(Id),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -85,6 +87,8 @@ pub enum Page {
 	RolesOfChannel,
 	/// What a role or a person can do in a channel.
 	Permissions(Id),
+	// About messages.
+	Emojis,
 }
 
 /// Things that nobody should do by accident.
@@ -95,6 +99,7 @@ pub enum Serious {
 	Kick,
 	Ban,
 	DeleteChannel,
+	DeleteMessage,
 }
 
 impl View<'_> {
@@ -128,7 +133,7 @@ pub fn menu(view: &View, ui: &mut UiContext, menu: &Menu) -> WidgetReaction {
 	let cover_key = wk!();
 	let cover = ui.build_widget(cover_key).size_fill().clickable().build();
 	let key = match menu.about {
-		About::Person(id) | About::Channel(id) => wk!(id.0),
+		About::Person(id) | About::Channel(id) | About::Message(id) => wk!(id.0),
 	};
 	// Its size is only known once it was there.
 	let size = |key: WidgetKey| Some(ui.widgets.get_from_key_hash(key.hash())?.solved_rect().size);
@@ -161,6 +166,13 @@ pub fn menu(view: &View, ui: &mut UiContext, menu: &Menu) -> WidgetReaction {
 			// It was deleted just now.
 			None => view.act(Action::CloseMenu),
 		},
+		About::Message(message) => {
+			let channel = view.chat.channel.and_then(|id| view.store.channel(id));
+			match channel.and_then(|channel| Some((channel, view.store.message(channel.id, message)?))) {
+				Some((channel, message)) => message_menu::menu(&card, ui, channel, message, &view.chat.menu_text),
+				None => view.act(Action::CloseMenu),
+			}
+		}
 	}
 	ui.add_child(cover, widget);
 	cover

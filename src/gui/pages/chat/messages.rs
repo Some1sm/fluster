@@ -28,7 +28,7 @@ use std::collections::{HashMap, HashSet};
 use jiff::Zoned;
 use rust_i18n::t;
 use uing::{
-	UiContext, WidgetId, WidgetKey, WidgetReaction, WidgetRect,
+	UiContext, WidgetFlags, WidgetId, WidgetKey, WidgetReaction, WidgetRect,
 	components::ButtonColors,
 	glam::Vec4,
 	parley::FontWeight,
@@ -37,7 +37,7 @@ use uing::{
 };
 use winit::window::CursorIcon;
 
-use super::{Action, View, has_hash, sidebar::user_avatar};
+use super::{Action, View, has_hash, menu::About, sidebar::user_avatar};
 use crate::gui::components::label::Label;
 use crate::{
 	gui::{
@@ -425,7 +425,8 @@ pub fn message_list(view: &View, ui: &mut UiContext, channel: &Channel) -> Widge
 	ui.add_child(area, list);
 
 	if is_at_bottom && context.is_none() {
-		if view.is_window_focused && view.store.has_unread(channel) {
+		let is_kept = view.chat.kept_unread == Some(channel.id);
+		if view.is_window_focused && view.store.has_unread(channel) && !is_kept {
 			view.act(Action::MarkRead);
 		}
 	} else {
@@ -525,12 +526,13 @@ fn message_row(
 		&& message.guild_id.or(view.chat.guild).is_some()
 		&& (message.mention_everyone || message.mentions.iter().any(|user| user.id == me));
 	let is_target = [view.chat.reply_to, view.chat.editing].contains(&Some(message.id))
+		|| (view.chat.menu).is_some_and(|menu| menu.about == About::Message(message.id))
 		|| (view.store.context.as_ref()).is_some_and(|context| context.target == message.id);
 	let body_key = wk!([key]);
 	let body = (ui.build_widget(body_key))
 		.size_wh(FILL, HUG_ROUND)
 		.pad_trbl(if shape.has_header { SPACING_3 } else { 2.0 }, 0.0, 2.0, 0.0)
-		.hoverable();
+		.clickable();
 	let is_hovered = body.reaction().hovered();
 	let body = match () {
 		_ if is_target => body.color(theme.background_modifier_selected),
@@ -558,6 +560,11 @@ fn message_row(
 		ui.add_child(body, line);
 		ui.add_child(row, body);
 		return row;
+	}
+
+	// Before the menus of what is inside of it, so that those win.
+	if !is_copy {
+		view.offer_menu_about(ui, &body, About::Message(message.id));
 	}
 
 	if shape.has_header {
@@ -707,7 +714,7 @@ fn date_divider(view: &View, ui: &mut UiContext, key: WidgetKey, time: &Zoned) -
 				.color(theme.text_tertiary)
 				.font_weight(FontWeight::SEMI_BOLD);
 			let date = time.strftime("%-d %B %Y").to_string();
-			let date = ui.label(wk!([key]), &date, &tp).center().build();
+			let date = ui.label(wk!([key]), &date, &tp).not_selectable().center().build();
 			ui.add_child(divider, date);
 		}
 	}
@@ -750,7 +757,7 @@ fn message_header(view: &View, ui: &mut UiContext, key: WidgetKey, message: &Mes
 	}
 
 	let tp = theme.tp_regular(FONT_SIZE_XS).color(theme.text_tertiary);
-	let time = ui.label(wk!([key]), time, &tp).center().build();
+	let time = ui.label(wk!([key]), time, &tp).not_selectable().center().build();
 	ui.add_child(header, time);
 	header
 }
@@ -776,14 +783,14 @@ fn quoted_message(view: &View, ui: &mut UiContext, key: WidgetKey, message: &Mes
 		None => t!("chat.original_deleted").into_owned(),
 	};
 	let tp = theme.tp_regular(FONT_SIZE_SM).color(theme.text_tertiary);
-	let text = ui.label(wk!([key]), &text, &tp).center().build();
+	let text = ui.label(wk!([key]), &text, &tp).not_selectable().center().build();
 	ui.add_child(quote, text);
 	quote
 }
 
 fn note(view: &View, ui: &mut UiContext, key: WidgetKey, parent: WidgetId, text: &str) {
 	let tp = view.theme.tp_regular(FONT_SIZE_XS).color(view.theme.text_tertiary);
-	let note = ui.label(key, text, &tp).build();
+	let note = ui.label(key, text, &tp).not_selectable().build();
 	ui.add_child(parent, note);
 }
 
@@ -865,7 +872,8 @@ fn link(view: &View, ui: &mut UiContext, key: WidgetKey, parent: WidgetId, label
 		.get_from_key_hash(text_key.hash())
 		.is_some_and(|w| w.reaction().hovered());
 	let text = (ui.label(text_key, label, &tp))
-		.not_selectable()
+		// It can be selected too, so only letting go in the same place opens it.
+		.add_flags(WidgetFlags::BYPASS_ACT_ON_PRESS)
 		.cursor_icons(CursorIcon::Pointer, CursorIcon::Pointer)
 		.clickable()
 		.build();
@@ -1024,7 +1032,7 @@ fn embeds(view: &View, ui: &mut UiContext, key: WidgetKey, parent: WidgetId, emb
 	}
 }
 
-fn replace_names(view: &View, text: &str) -> String {
+pub fn replace_names(view: &View, text: &str) -> String {
 	text::replace_tags(text, &view.names())
 }
 
@@ -1083,7 +1091,8 @@ fn toolbar(
 	let theme = view.theme;
 	let holder = ui
 		.build_widget(key)
-		.size_hug_round()
+		// Short messages are lower than the tools, and shouldn't grow when the mouse gets there.
+		.size_wh(HUG_ROUND, fixed(0.0))
 		.pad_hv(SPACING_4, 0.0)
 		.top_right()
 		.build();

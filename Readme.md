@@ -34,6 +34,10 @@ small changes, are in [vendor](vendor). Each one has a Readme.md that says what 
   something new.
 - **Formatting**: select text and choose code, bold, italic and more, see [below](#formatting).
 - **Who is there**: the members of a community, next to the chat. The button at the top right hides them.
+- **Selecting text** in the chat with the mouse, over several messages too, and copying it with Ctrl+C. A double click
+  selects a word.
+- **A right click on a message**: react, copy what you selected, the text, the code or the link in it, reply, start a
+  thread, mark everything from there as unread, pin it, copy a link to it, edit it, or delete it.
 - **A right click on someone**, anywhere: make their voice or their shared screen louder or quieter, mute them only for
   yourself, hide their camera, write to them, send or answer a friend request, or block them. With the permission for it,
   also: move them to another channel, mute or deafen them for everyone, take them out of the call, time out, kick, ban, and
@@ -215,6 +219,7 @@ fill it in.
 | <kbd>Enter</kbd> | Send |
 | <kbd>Shift</kbd>+<kbd>Enter</kbd> | New line |
 | <kbd>↑</kbd> in an empty box | Edit your last message |
+| <kbd>Ctrl</kbd>+<kbd>C</kbd> | Copy the selected text |
 | <kbd>Ctrl</kbd>+<kbd>V</kbd> | Paste text, files or a picture |
 | <kbd>Ctrl</kbd>+<kbd>F</kbd> | Search |
 | <kbd>Ctrl</kbd>+<kbd>+</kbd>, <kbd>−</kbd> or <kbd>0</kbd> | Zoom in, out, or back to 100 % |

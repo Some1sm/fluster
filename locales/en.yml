@@ -376,6 +376,21 @@ settings:
   zoom: Zoom
   zoom_about: Ctrl and +, − or 0 work everywhere in Fluster.
 
+message:
+  react: React
+  copy: Copy the text
+  copy_selected: Copy what is selected
+  copy_code: Copy the code
+  copy_url: Copy the link in it
+  copy_link: Copy a link to this message
+  reply: Reply
+  thread: Start a thread
+  mark_unread: Unread from here
+  pin: Pin
+  unpin: Unpin
+  edit: Edit
+  delete: Delete
+
 person:
   volume: Volume
   screen_volume: Volume of the screen

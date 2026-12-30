@@ -76,6 +76,7 @@ mod home;
 mod members;
 pub use home::invite_key;
 mod menu;
+mod message_menu;
 mod messages;
 mod search;
 pub use search::search_key;
@@ -232,6 +233,10 @@ pub enum Action {
 	AskToDelete(Id),
 	Delete(Id),
 	React(Id, Emoji),
+	/// Pin a message, or take it down again.
+	Pin(Id, bool),
+	/// This message and what came after it.
+	MarkUnread(Id),
 	RevealSpoilers(Id),
 
 	/// These places of a member list are on the screen.
@@ -325,6 +330,10 @@ pub struct ChatState {
 	pub share: Option<Programs>,
 	/// The menu after a right click on someone or something.
 	pub menu: Option<menu::Menu>,
+	/// What was selected when it opened. The first click in it takes the selection away.
+	pub menu_text: String,
+	/// Someone wants this channel to be unread, although they're looking at it.
+	pub kept_unread: Option<Id>,
 	/// Move the cursor to the text field in the menu.
 	focus_menu: bool,
 	/// The dialog that changes a channel.
@@ -1527,6 +1536,7 @@ impl ChatState {
 		}
 		store.trim_log(channel);
 		store.context = None;
+		self.kept_unread = None;
 		self.reply_to = None;
 		self.editing = None;
 		self.confirm_delete = None;
@@ -1639,6 +1649,9 @@ impl ChatState {
 			}
 			Action::OpenChannel(channel) => self.open_channel(channel, store, ui),
 			Action::OpenMenu(menu) => {
+				if self.menu.is_none() {
+					self.menu_text = ui.selected_text().to_owned();
+				}
 				self.focus_menu = menu.page == menu::Page::Poke;
 				if let menu::About::Person(user) = menu.about
 					&& let Some(guild) = self.guild
@@ -2084,6 +2097,22 @@ impl ChatState {
 					emoji,
 					add,
 				});
+			}
+			Action::Pin(message, pin) => {
+				let Some(channel) = self.channel else { return };
+				net.send(Command::Pin { channel, message, pin });
+			}
+			Action::MarkUnread(message) => {
+				if let Some(channel) = self.channel
+					&& let Some((last_read, mentions)) = store.mark_unread(channel, message)
+				{
+					self.kept_unread = Some(channel);
+					net.send(Command::MarkUnread {
+						channel,
+						last_read,
+						mentions,
+					});
+				}
 			}
 			Action::RevealSpoilers(message) => {
 				self.revealed.insert(message);

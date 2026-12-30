@@ -479,6 +479,21 @@ impl Api {
 		Ok(())
 	}
 
+	pub async fn pin(&self, channel: Id, message: Id, pin: bool) -> Result<(), ApiError> {
+		let method = if pin { Method::PUT } else { Method::DELETE };
+		let path = format!("/channels/{channel}/pins/{message}");
+		self.request(method, &path, None, None).await?;
+		Ok(())
+	}
+
+	/// Everything after this message is unread again.
+	pub async fn mark_unread(&self, channel: Id, last_read: Id, mentions: u32) -> Result<(), ApiError> {
+		let path = format!("/channels/{channel}/messages/{last_read}/ack");
+		let body = json!({"manual": true, "mention_count": mentions});
+		self.request(Method::POST, &path, Some(&body), None).await?;
+		Ok(())
+	}
+
 	pub async fn typing(&self, channel: Id) -> Result<(), ApiError> {
 		self.request(Method::POST, &format!("/channels/{channel}/typing"), None, None)
 			.await?;

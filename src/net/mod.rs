@@ -129,10 +129,21 @@ pub enum Command {
 		emoji: Emoji,
 		add: bool,
 	},
+	Pin {
+		channel: Id,
+		message: Id,
+		pin: bool,
+	},
 	Typing(Id),
 	Ack {
 		channel: Id,
 		message: Id,
+	},
+	/// Everything after this message.
+	MarkUnread {
+		channel: Id,
+		last_read: Id,
+		mentions: u32,
 	},
 	SetStatus(Status),
 	OpenDm(Id),
@@ -1071,6 +1082,20 @@ impl Online {
 			} => drop(tokio::spawn(async move {
 				if let Err(e) = api.react(channel, message, &emoji.api_name(), add).await {
 					report(&events, "Could not change the reaction", e);
+				}
+			})),
+			Command::Pin { channel, message, pin } => drop(tokio::spawn(async move {
+				if let Err(e) = api.pin(channel, message, pin).await {
+					report(&events, "Could not pin the message", e);
+				}
+			})),
+			Command::MarkUnread {
+				channel,
+				last_read,
+				mentions,
+			} => drop(tokio::spawn(async move {
+				if let Err(e) = api.mark_unread(channel, last_read, mentions).await {
+					report(&events, "Could not mark it as unread", e);
 				}
 			})),
 			// Nobody needs to know when these two fail.

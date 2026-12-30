@@ -583,6 +583,35 @@ impl Store {
 		Some(last_message)
 	}
 
+	/// Whether we have the message in front of this one. The server only takes real messages as the last one that was read.
+	pub fn has_message_before(&self, channel: Id, message: Id) -> bool {
+		self.message_before(channel, message).is_some()
+	}
+
+	fn message_before(&self, channel: Id, message: Id) -> Option<Id> {
+		let messages = &self.shown_log(channel)?.messages;
+		let index = messages.partition_point(|m| m.id < message);
+		Some(messages[index.checked_sub(1)?].id)
+	}
+
+	/// Make this message and everything after it unread. Returns the last one that still is read, and how many of
+	/// the others mention us.
+	pub fn mark_unread(&mut self, channel: Id, message: Id) -> Option<(Id, u32)> {
+		let last_read = self.message_before(channel, message)?;
+		let messages = &self.shown_log(channel)?.messages;
+		let mentions = (messages.iter())
+			.filter(|m| m.id >= message && self.is_mentioned(m))
+			.count() as u32;
+		self.read_marks.insert(
+			channel,
+			ReadMark {
+				last_read: Some(last_read),
+				mentions,
+			},
+		);
+		Some((last_read, mentions))
+	}
+
 	/// Who else is typing in a channel right now.
 	pub fn typing(&self, channel: Id) -> Vec<Id> {
 		let now = Instant::now();
@@ -592,11 +621,16 @@ impl Store {
 			.collect()
 	}
 
+	/// Messages from the history don't say it themselves.
+	fn guild_of(&self, message: &Message) -> Option<Id> {
+		(message.guild_id).or_else(|| self.channel(message.channel_id)?.guild_id)
+	}
+
 	fn is_mentioned(&self, message: &Message) -> bool {
 		if message.author.id == self.me.id {
 			return false;
 		}
-		match message.guild_id {
+		match self.guild_of(message) {
 			Some(_) => self.is_named_in(message),
 			None => {
 				(self.channel(message.channel_id)).is_none_or(|channel| !self.is_muted(channel))
@@ -607,14 +641,15 @@ impl Store {
 
 	/// Whether a message is addressed at us, as far as we want that.
 	pub fn is_named_in(&self, message: &Message) -> bool {
-		let settings = self.guild_settings.get(&message.guild_id);
+		let guild = self.guild_of(message);
+		let settings = self.guild_settings.get(&guild);
 		let minds_everyone = !settings.is_some_and(|settings| settings.suppress_everyone);
 		let minds_roles = !settings.is_some_and(|settings| settings.suppress_roles);
 
 		message.mentions.iter().any(|user| user.id == self.me.id)
 			|| (message.mention_everyone && minds_everyone)
 			|| (minds_roles
-				&& (message.guild_id)
+				&& guild
 					.and_then(|id| self.guild(id)?.members.get(&self.me.id))
 					.is_some_and(|me| me.roles.iter().any(|role| message.mention_roles.contains(role))))
 	}
@@ -1819,6 +1854,42 @@ mod tests {
 		assert_eq!(state(&store), [(1, false)]);
 		apply(&mut store, "MESSAGE_REACTION_REMOVE", event(BOB));
 		assert_eq!(state(&store), []);
+	}
+
+	#[test]
+	fn unread_from_here() {
+		let mut store = store();
+		store.open_log(Id(20));
+		// Messages from the history don't have this.
+		let mut history = page((900..950).rev()).unwrap();
+		history.iter_mut().for_each(|message| message.guild_id = None);
+		store.add_page(Id(20), Page::Latest, Ok(history));
+		store.mark_read(Id(20));
+
+		assert_eq!(store.mark_unread(Id(20), Id(940)), Some((Id(939), 0)));
+		assert_eq!(store.read_marks[&Id(20)].last_read, Some(Id(939)));
+
+		// Only what is for us counts, which is everything in a direct message.
+		let mention = |id: u64| {
+			let mut message = message(id, BOB);
+			message["mentions"] = json!([{"id": "1", "username": "me"}]);
+			serde_json::from_value(message).unwrap()
+		};
+		store.add_page(Id(20), Page::Latest, Ok(vec![mention(951), mention(950)]));
+		assert_eq!(store.mark_unread(Id(20), Id(951)), Some((Id(950), 1)));
+		store.open_log(Id(30));
+		let mut direct = page((900..950).rev()).unwrap();
+		for message in &mut direct {
+			(message.channel_id, message.guild_id) = (Id(30), None);
+		}
+		store.add_page(Id(30), Page::Latest, Ok(direct));
+		assert_eq!(store.mark_unread(Id(30), Id(947)), Some((Id(946), 3)));
+		assert_eq!(store.dm_mentions(), 3);
+
+		// Nobody knows what's in front of the oldest one.
+		assert!(!store.has_message_before(Id(20), Id(900)));
+		assert_eq!(store.mark_unread(Id(20), Id(900)), None);
+		assert_eq!(store.read_marks[&Id(20)].last_read, Some(Id(950)));
 	}
 
 	#[test]

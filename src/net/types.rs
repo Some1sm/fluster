@@ -198,6 +198,7 @@ pub mod permission {
 	pub const STREAM: u64 = 1 << 9;
 	pub const VIEW_CHANNEL: u64 = 1 << 10;
 	pub const SEND_MESSAGES: u64 = 1 << 11;
+	pub const MANAGE_MESSAGES: u64 = 1 << 13;
 	pub const ATTACH_FILES: u64 = 1 << 15;
 	pub const READ_HISTORY: u64 = 1 << 16;
 	pub const CONNECT: u64 = 1 << 20;
@@ -207,6 +208,7 @@ pub mod permission {
 	pub const MOVE_MEMBERS: u64 = 1 << 24;
 	pub const MANAGE_ROLES: u64 = 1 << 28;
 	pub const MODERATE_MEMBERS: u64 = 1 << 40;
+	pub const PIN_MESSAGES: u64 = 1 << 51;
 }
 
 /// What is different in one channel, for a role or for one person.
@@ -931,6 +933,8 @@ pub struct Message {
 	pub edited_timestamp: Option<jiff::Timestamp>,
 	#[serde(default, deserialize_with = "nullable")]
 	pub mention_everyone: bool,
+	#[serde(default, deserialize_with = "nullable")]
+	pub pinned: bool,
 	#[serde(default, deserialize_with = "lenient")]
 	pub mentions: Vec<User>,
 	#[serde(default, deserialize_with = "nullable")]

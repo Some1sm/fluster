@@ -418,7 +418,7 @@ impl UingApp<KeyEvent> for MainScene {
 			(ElementState::Released, Key::Named(NamedKey::Escape)) => {
 				ui.focus_on(None);
 			}
-			(ElementState::Released, Key::Character("c")) if ui.modifier_ctrl() => {
+			(ElementState::Pressed, Key::Character("c")) if ui.modifier_ctrl() => {
 				ui.copy_global_selected_text_to_clipboard();
 			}
 			(ElementState::Released, Key::Named(NamedKey::F12)) => {
